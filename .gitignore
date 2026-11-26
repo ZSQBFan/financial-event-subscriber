@@ -1,0 +1,30 @@
+# Run outputs and databases
+/artifacts/
+/demo_superagent1/artifacts/
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.log
+
+# Local credentials and environment files
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.pem
+*.key
+
+# Caches, dependencies, and local leftovers
+.DS_Store
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+node_modules/
+*.orig
+*.swp

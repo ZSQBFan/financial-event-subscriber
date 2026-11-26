@@ -1,0 +1,15 @@
+{
+  "note": "预先标注；不传入模型。数据为 synthetic，不代表真实新闻。",
+  "expected": {
+    "terra-c01": ["NVDA", "HBM"],
+    "terra-c02": ["NVDA", "HBM"],
+    "terra-c03": ["液冷CDU"],
+    "terra-c04": ["冷却液分配单元"],
+    "terra-c05": ["铜价"],
+    "terra-c06": ["混合键合"],
+    "terra-f01": ["NVDA", "HBM"],
+    "terra-f02": ["液冷CDU", "浸没式液冷"]
+  },
+  "same_domain": [["液冷CDU", "冷却液分配单元"]],
+  "different_domains": [["NVDA", "HBM"], ["液冷CDU", "浸没式液冷"], ["铜价", "混合键合"]]
+}

@@ -1,0 +1,3 @@
+{"id":"m-001","origin":"fixture","etype":"market_event","title":"Acme raises guidance","body":"Acme announced a revised outlook for cloud revenue."}
+{"id":"m-002","origin":"fixture","etype":"market_event","title":"Acme cloud demand","body":"Acme cloud revenue remains resilient."}
+{"id":"m-003","origin":"fixture","etype":"market_event","title":"No known tag","body":"A neutral item without a seeded index."}

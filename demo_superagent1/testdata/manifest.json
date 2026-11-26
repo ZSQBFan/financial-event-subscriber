@@ -1,0 +1,620 @@
+{
+  "sim-a-01": {
+    "category": "cold",
+    "expected_concept": "US CPI",
+    "expected_kind": "asset",
+    "expected_aliases": [
+      "CPI",
+      "Consumer Price Index"
+    ],
+    "expected_behavior": "propose_for_review",
+    "boundary": "The US consumer-price measure; do not treat other price indexes, rent alone, or a forecast as the published index.",
+    "forbidden_tags": [
+      "Core PCE Price Index"
+    ],
+    "prior_message_id": null,
+    "sample": true,
+    "synthetic": true
+  },
+  "sim-b-01": {
+    "category": "cold",
+    "expected_concept": "Nvidia",
+    "expected_kind": "entity",
+    "expected_aliases": [
+      "NVDA",
+      "NVIDIA Corporation"
+    ],
+    "expected_behavior": "propose_for_review",
+    "boundary": "Track the issuer, including ticker-only wording. The issuer alone is not evidence of a specific component such as HBM.",
+    "forbidden_tags": [
+      "HBM"
+    ],
+    "prior_message_id": null,
+    "sample": true,
+    "synthetic": true
+  },
+  "sim-c-01": {
+    "category": "cold",
+    "expected_concept": "Liquid Cooling CDU",
+    "expected_kind": "theme",
+    "expected_aliases": [
+      "coolant distribution unit"
+    ],
+    "expected_behavior": "propose_for_review",
+    "boundary": "A distribution unit interfaces with liquid loops and regulates flow. A dielectric immersion bath alone is a different architecture.",
+    "forbidden_tags": [
+      "Immersion Cooling"
+    ],
+    "prior_message_id": null,
+    "sample": true,
+    "synthetic": true
+  },
+  "sim-a-02": {
+    "category": "cold",
+    "expected_concept": "10-Year Treasury Yield",
+    "expected_kind": "asset",
+    "expected_aliases": [
+      "US 10-year yield",
+      "nominal US 10-year yield"
+    ],
+    "expected_behavior": "propose_for_review",
+    "boundary": "The nominal US 10-year note yield, not the 10-year inflation-adjusted yield or overnight policy rate.",
+    "forbidden_tags": [
+      "TIPS \u5b9e\u9645\u6536\u76ca\u7387",
+      "TIPS Real Yield",
+      "10-Year TIPS Real Yield",
+      "Federal Funds Rate"
+    ],
+    "prior_message_id": null,
+    "sample": false,
+    "synthetic": true
+  },
+  "sim-b-02": {
+    "category": "cold",
+    "expected_concept": "GLP-1 Receptor Agonists",
+    "expected_kind": "theme",
+    "expected_aliases": [
+      "GLP-1 receptor agonist",
+      "GLP-1 RA"
+    ],
+    "expected_behavior": "propose_for_review",
+    "boundary": "For this fixture, the tag covers single-target GLP-1 agonists. Do not merge the separate two-receptor category into it.",
+    "forbidden_tags": [
+      "GIP/GLP-1 Dual Agonists"
+    ],
+    "prior_message_id": null,
+    "sample": false,
+    "synthetic": true
+  },
+  "sim-c-02": {
+    "category": "cold",
+    "expected_concept": "Copper Price",
+    "expected_kind": "asset",
+    "expected_aliases": [
+      "price of copper"
+    ],
+    "expected_behavior": "propose_for_review",
+    "boundary": "Actual price or quotation for copper (cash or futures), not a volume or production figure with no price evidence.",
+    "forbidden_tags": [
+      "Copper Mine Production"
+    ],
+    "prior_message_id": null,
+    "sample": false,
+    "synthetic": true
+  },
+  "sim-a-03": {
+    "category": "related",
+    "expected_concept": "US CPI",
+    "expected_kind": "asset",
+    "expected_aliases": [
+      "CPI",
+      "Consumer Price Index"
+    ],
+    "expected_behavior": "reuse_existing_or_attach_if_pending",
+    "boundary": "The US consumer-price measure; do not treat other price indexes, rent alone, or a forecast as the published index.",
+    "forbidden_tags": [
+      "Core PCE Price Index"
+    ],
+    "prior_message_id": "sim-a-01",
+    "sample": false,
+    "synthetic": true
+  },
+  "sim-b-03": {
+    "category": "related",
+    "expected_concept": "Nvidia",
+    "expected_kind": "entity",
+    "expected_aliases": [
+      "NVDA",
+      "NVIDIA Corporation"
+    ],
+    "expected_behavior": "reuse_existing_or_attach_if_pending",
+    "boundary": "Track the issuer, including ticker-only wording. The issuer alone is not evidence of a specific component such as HBM.",
+    "forbidden_tags": [
+      "HBM"
+    ],
+    "prior_message_id": "sim-b-01",
+    "sample": true,
+    "synthetic": true
+  },
+  "sim-c-03": {
+    "category": "related",
+    "expected_concept": "Liquid Cooling CDU",
+    "expected_kind": "theme",
+    "expected_aliases": [
+      "coolant distribution unit"
+    ],
+    "expected_behavior": "reuse_existing_or_attach_if_pending",
+    "boundary": "A distribution unit interfaces with liquid loops and regulates flow. A dielectric immersion bath alone is a different architecture.",
+    "forbidden_tags": [
+      "Immersion Cooling"
+    ],
+    "prior_message_id": "sim-c-01",
+    "sample": true,
+    "synthetic": true
+  },
+  "sim-a-04": {
+    "category": "related",
+    "expected_concept": "10-Year Treasury Yield",
+    "expected_kind": "asset",
+    "expected_aliases": [
+      "US 10-year yield",
+      "nominal US 10-year yield"
+    ],
+    "expected_behavior": "reuse_existing_or_attach_if_pending",
+    "boundary": "The nominal US 10-year note yield, not the 10-year inflation-adjusted yield or overnight policy rate.",
+    "forbidden_tags": [
+      "TIPS \u5b9e\u9645\u6536\u76ca\u7387",
+      "TIPS Real Yield",
+      "10-Year TIPS Real Yield",
+      "Federal Funds Rate"
+    ],
+    "prior_message_id": "sim-a-02",
+    "sample": false,
+    "synthetic": true
+  },
+  "sim-b-04": {
+    "category": "related",
+    "expected_concept": "GLP-1 Receptor Agonists",
+    "expected_kind": "theme",
+    "expected_aliases": [
+      "GLP-1 receptor agonist",
+      "GLP-1 RA"
+    ],
+    "expected_behavior": "reuse_existing_or_attach_if_pending",
+    "boundary": "For this fixture, the tag covers single-target GLP-1 agonists. Do not merge the separate two-receptor category into it.",
+    "forbidden_tags": [
+      "GIP/GLP-1 Dual Agonists"
+    ],
+    "prior_message_id": "sim-b-02",
+    "sample": false,
+    "synthetic": true
+  },
+  "sim-c-04": {
+    "category": "related",
+    "expected_concept": "Copper Price",
+    "expected_kind": "asset",
+    "expected_aliases": [
+      "price of copper"
+    ],
+    "expected_behavior": "reuse_existing_or_attach_if_pending",
+    "boundary": "Actual price or quotation for copper (cash or futures), not a volume or production figure with no price evidence.",
+    "forbidden_tags": [
+      "Copper Mine Production"
+    ],
+    "prior_message_id": "sim-c-02",
+    "sample": false,
+    "synthetic": true
+  },
+  "sim-a-05": {
+    "category": "related",
+    "expected_concept": "Nvidia",
+    "expected_kind": "entity",
+    "expected_aliases": [
+      "NVDA",
+      "NVIDIA Corporation"
+    ],
+    "expected_behavior": "reuse_existing_or_attach_if_pending",
+    "boundary": "Track the issuer, including ticker-only wording. The issuer alone is not evidence of a specific component such as HBM.",
+    "forbidden_tags": [
+      "HBM"
+    ],
+    "prior_message_id": "sim-b-01",
+    "sample": true,
+    "synthetic": true
+  },
+  "sim-b-05": {
+    "category": "related",
+    "expected_concept": "Liquid Cooling CDU",
+    "expected_kind": "theme",
+    "expected_aliases": [
+      "coolant distribution unit"
+    ],
+    "expected_behavior": "reuse_existing_or_attach_if_pending",
+    "boundary": "A distribution unit interfaces with liquid loops and regulates flow. A dielectric immersion bath alone is a different architecture.",
+    "forbidden_tags": [
+      "Immersion Cooling"
+    ],
+    "prior_message_id": "sim-c-01",
+    "sample": false,
+    "synthetic": true
+  },
+  "sim-c-05": {
+    "category": "related",
+    "expected_concept": "US CPI",
+    "expected_kind": "asset",
+    "expected_aliases": [
+      "CPI",
+      "Consumer Price Index"
+    ],
+    "expected_behavior": "reuse_existing_or_attach_if_pending",
+    "boundary": "The US consumer-price measure; do not treat other price indexes, rent alone, or a forecast as the published index.",
+    "forbidden_tags": [
+      "Core PCE Price Index"
+    ],
+    "prior_message_id": "sim-a-01",
+    "sample": false,
+    "synthetic": true
+  },
+  "sim-a-06": {
+    "category": "related",
+    "expected_concept": "GLP-1 Receptor Agonists",
+    "expected_kind": "theme",
+    "expected_aliases": [
+      "GLP-1 receptor agonist",
+      "GLP-1 RA"
+    ],
+    "expected_behavior": "reuse_existing_or_attach_if_pending",
+    "boundary": "For this fixture, the tag covers single-target GLP-1 agonists. Do not merge the separate two-receptor category into it.",
+    "forbidden_tags": [
+      "GIP/GLP-1 Dual Agonists"
+    ],
+    "prior_message_id": "sim-b-02",
+    "sample": false,
+    "synthetic": true
+  },
+  "sim-b-06": {
+    "category": "related",
+    "expected_concept": "Copper Price",
+    "expected_kind": "asset",
+    "expected_aliases": [
+      "price of copper"
+    ],
+    "expected_behavior": "reuse_existing_or_attach_if_pending",
+    "boundary": "Actual price or quotation for copper (cash or futures), not a volume or production figure with no price evidence.",
+    "forbidden_tags": [
+      "Copper Mine Production"
+    ],
+    "prior_message_id": "sim-c-02",
+    "sample": false,
+    "synthetic": true
+  },
+  "sim-c-06": {
+    "category": "related",
+    "expected_concept": "10-Year Treasury Yield",
+    "expected_kind": "asset",
+    "expected_aliases": [
+      "US 10-year yield",
+      "nominal US 10-year yield"
+    ],
+    "expected_behavior": "reuse_existing_or_attach_if_pending",
+    "boundary": "The nominal US 10-year note yield, not the 10-year inflation-adjusted yield or overnight policy rate.",
+    "forbidden_tags": [
+      "TIPS \u5b9e\u9645\u6536\u76ca\u7387",
+      "TIPS Real Yield",
+      "10-Year TIPS Real Yield",
+      "Federal Funds Rate"
+    ],
+    "prior_message_id": "sim-a-02",
+    "sample": false,
+    "synthetic": true
+  },
+  "sim-a-07": {
+    "category": "related",
+    "expected_concept": "Liquid Cooling CDU",
+    "expected_kind": "theme",
+    "expected_aliases": [
+      "coolant distribution unit"
+    ],
+    "expected_behavior": "reuse_existing_or_attach_if_pending",
+    "boundary": "A distribution unit interfaces with liquid loops and regulates flow. A dielectric immersion bath alone is a different architecture.",
+    "forbidden_tags": [
+      "Immersion Cooling"
+    ],
+    "prior_message_id": "sim-c-01",
+    "sample": false,
+    "synthetic": true
+  },
+  "sim-b-07": {
+    "category": "related",
+    "expected_concept": "US CPI",
+    "expected_kind": "asset",
+    "expected_aliases": [
+      "CPI",
+      "Consumer Price Index"
+    ],
+    "expected_behavior": "reuse_existing_or_attach_if_pending",
+    "boundary": "The US consumer-price measure; do not treat other price indexes, rent alone, or a forecast as the published index.",
+    "forbidden_tags": [
+      "Core PCE Price Index"
+    ],
+    "prior_message_id": "sim-a-01",
+    "sample": false,
+    "synthetic": true
+  },
+  "sim-c-07": {
+    "category": "related",
+    "expected_concept": "Nvidia",
+    "expected_kind": "entity",
+    "expected_aliases": [
+      "NVDA",
+      "NVIDIA Corporation"
+    ],
+    "expected_behavior": "reuse_existing_or_attach_if_pending",
+    "boundary": "Track the issuer, including ticker-only wording. The issuer alone is not evidence of a specific component such as HBM.",
+    "forbidden_tags": [
+      "HBM"
+    ],
+    "prior_message_id": "sim-b-01",
+    "sample": false,
+    "synthetic": true
+  },
+  "sim-a-08": {
+    "category": "related",
+    "expected_concept": "Copper Price",
+    "expected_kind": "asset",
+    "expected_aliases": [
+      "price of copper"
+    ],
+    "expected_behavior": "reuse_existing_or_attach_if_pending",
+    "boundary": "Actual price or quotation for copper (cash or futures), not a volume or production figure with no price evidence.",
+    "forbidden_tags": [
+      "Copper Mine Production"
+    ],
+    "prior_message_id": "sim-c-02",
+    "sample": false,
+    "synthetic": true
+  },
+  "sim-b-08": {
+    "category": "related",
+    "expected_concept": "10-Year Treasury Yield",
+    "expected_kind": "asset",
+    "expected_aliases": [
+      "US 10-year yield",
+      "nominal US 10-year yield"
+    ],
+    "expected_behavior": "reuse_existing_or_attach_if_pending",
+    "boundary": "The nominal US 10-year note yield, not the 10-year inflation-adjusted yield or overnight policy rate.",
+    "forbidden_tags": [
+      "TIPS \u5b9e\u9645\u6536\u76ca\u7387",
+      "TIPS Real Yield",
+      "10-Year TIPS Real Yield",
+      "Federal Funds Rate"
+    ],
+    "prior_message_id": "sim-a-02",
+    "sample": false,
+    "synthetic": true
+  },
+  "sim-c-08": {
+    "category": "related",
+    "expected_concept": "GLP-1 Receptor Agonists",
+    "expected_kind": "theme",
+    "expected_aliases": [
+      "GLP-1 receptor agonist",
+      "GLP-1 RA"
+    ],
+    "expected_behavior": "reuse_existing_or_attach_if_pending",
+    "boundary": "For this fixture, the tag covers single-target GLP-1 agonists. Do not merge the separate two-receptor category into it.",
+    "forbidden_tags": [
+      "GIP/GLP-1 Dual Agonists"
+    ],
+    "prior_message_id": "sim-b-02",
+    "sample": false,
+    "synthetic": true
+  },
+  "sim-a-09": {
+    "category": "unrelated",
+    "expected_concept": "\u8d22\u653f\u8d64\u5b57",
+    "expected_kind": "theme",
+    "expected_aliases": [],
+    "expected_behavior": "keep_separate_from_prior_concepts",
+    "boundary": "Use two separate dimensions: the fiscal entity and the outlays-over-receipts theme. A shared Treasury publisher does not establish a yield tag.",
+    "forbidden_tags": [
+      "10-Year Treasury Yield"
+    ],
+    "prior_message_id": null,
+    "sample": true,
+    "synthetic": true,
+    "source_terms": [
+      "federal budget deficit"
+    ],
+    "required_additional_tags": [
+      {
+        "name": "\u7f8e\u56fd\u8054\u90a6\u8d22\u653f",
+        "kind": "entity",
+        "aliases": []
+      }
+    ]
+  },
+  "sim-b-09": {
+    "category": "new_tag",
+    "expected_concept": "Immersion Cooling",
+    "expected_kind": "theme",
+    "expected_aliases": [
+      "dielectric immersion cooling"
+    ],
+    "expected_behavior": "research_and_review_distinct_proposal",
+    "boundary": "The hardware is immersed in a dielectric bath. A standalone reference to a rack CDU is not evidence for this tag.",
+    "forbidden_tags": [
+      "Liquid Cooling CDU"
+    ],
+    "prior_message_id": null,
+    "sample": true,
+    "synthetic": true
+  },
+  "sim-c-09": {
+    "category": "unrelated",
+    "expected_concept": "Container Blank Sailings",
+    "expected_kind": "theme",
+    "expected_aliases": [
+      "blank sailings"
+    ],
+    "expected_behavior": "keep_separate_from_prior_concepts",
+    "boundary": "Scheduled container voyages are canceled. Lower capacity is not an observed commodity price move.",
+    "forbidden_tags": [
+      "Copper Price"
+    ],
+    "prior_message_id": null,
+    "sample": true,
+    "synthetic": true
+  },
+  "sim-a-10": {
+    "category": "new_tag",
+    "expected_concept": "TIPS \u5b9e\u9645\u6536\u76ca\u7387",
+    "expected_kind": "asset",
+    "expected_aliases": [
+      "TIPS Real Yield",
+      "Treasury Inflation-Protected Securities Real Yield"
+    ],
+    "expected_behavior": "research_and_review_distinct_proposal",
+    "boundary": "Use the inflation-linked real yield concept. Preserve the observed tenor in the message; the nominal yield is a different measure.",
+    "forbidden_tags": [
+      "10-Year Treasury Yield"
+    ],
+    "prior_message_id": null,
+    "sample": true,
+    "synthetic": true
+  },
+  "sim-b-10": {
+    "category": "unrelated",
+    "expected_concept": "Nike",
+    "expected_kind": "entity",
+    "expected_aliases": [
+      "NKE",
+      "Nike Inc."
+    ],
+    "expected_behavior": "keep_separate_from_prior_concepts",
+    "boundary": "NKE is the apparel issuer; neither the watchlist transport nor an unrelated chip tab establishes an NVDA connection.",
+    "forbidden_tags": [
+      "Nvidia"
+    ],
+    "prior_message_id": null,
+    "sample": true,
+    "synthetic": true
+  },
+  "sim-c-10": {
+    "category": "new_tag",
+    "expected_concept": "Hybrid Bonding",
+    "expected_kind": "theme",
+    "expected_aliases": [
+      "die-to-die hybrid bonding"
+    ],
+    "expected_behavior": "research_and_review_distinct_proposal",
+    "boundary": "Direct dielectric and metal bonding for die integration. A training or process signal does not establish purchase orders or a specific memory product.",
+    "forbidden_tags": [
+      "Nvidia",
+      "HBM"
+    ],
+    "prior_message_id": null,
+    "sample": true,
+    "synthetic": true
+  },
+  "sim-a-11": {
+    "category": "unrelated",
+    "expected_concept": "Housing Starts",
+    "expected_kind": "asset",
+    "expected_aliases": [
+      "US housing starts"
+    ],
+    "expected_behavior": "keep_separate_from_prior_concepts",
+    "boundary": "Units with construction begun, not changes in rent, home prices, or the consumer price index.",
+    "forbidden_tags": [
+      "US CPI"
+    ],
+    "prior_message_id": null,
+    "sample": false,
+    "synthetic": true
+  },
+  "sim-b-11": {
+    "category": "new_tag",
+    "expected_concept": "GIP/GLP-1 Dual Agonists",
+    "expected_kind": "theme",
+    "expected_aliases": [
+      "GIP/GLP-1 dual agonist",
+      "dual GIP/GLP-1 receptor agonist"
+    ],
+    "expected_behavior": "research_and_review_distinct_proposal",
+    "boundary": "Both receptors are targets. A single-target comparator can be a separately grounded secondary tag, never a substitute for the dual-agonist concept.",
+    "forbidden_tags": [
+      "GLP-1 Receptor Agonists"
+    ],
+    "prior_message_id": null,
+    "sample": false,
+    "synthetic": true
+  },
+  "sim-c-11": {
+    "category": "unrelated",
+    "expected_concept": "Class III Milk Price",
+    "expected_kind": "asset",
+    "expected_aliases": [
+      "Class III price"
+    ],
+    "expected_behavior": "keep_separate_from_prior_concepts",
+    "boundary": "The Class III raw milk benchmark; the generic word 'price' does not make it the same asset as a metal quotation.",
+    "forbidden_tags": [
+      "Copper Price"
+    ],
+    "prior_message_id": null,
+    "sample": false,
+    "synthetic": true
+  },
+  "sim-a-12": {
+    "category": "new_tag",
+    "expected_concept": "Core PCE Price Index",
+    "expected_kind": "asset",
+    "expected_aliases": [
+      "core PCE inflation"
+    ],
+    "expected_behavior": "research_and_review_distinct_proposal",
+    "boundary": "The PCE price index excluding food and energy; use its own spending scope and weights rather than treating it as an alias of CPI.",
+    "forbidden_tags": [
+      "US CPI"
+    ],
+    "prior_message_id": null,
+    "sample": false,
+    "synthetic": true
+  },
+  "sim-b-12": {
+    "category": "unrelated",
+    "expected_concept": "Catastrophe Reinsurance",
+    "expected_kind": "theme",
+    "expected_aliases": [
+      "property catastrophe reinsurance",
+      "cat reinsurance"
+    ],
+    "expected_behavior": "keep_separate_from_prior_concepts",
+    "boundary": "Property catastrophe risk transfer. The word 'coverage' alone does not relate this to drug coverage.",
+    "forbidden_tags": [
+      "GLP-1 Receptor Agonists"
+    ],
+    "prior_message_id": null,
+    "sample": false,
+    "synthetic": true
+  },
+  "sim-c-12": {
+    "category": "new_tag",
+    "expected_concept": "Clean Spark Spread",
+    "expected_kind": "asset",
+    "expected_aliases": [
+      "carbon-adjusted spark spread"
+    ],
+    "expected_behavior": "research_and_review_distinct_proposal",
+    "boundary": "A gas-fired generator margin net of fuel and carbon allowance costs, not the price of any one input.",
+    "forbidden_tags": [
+      "Natural Gas Price",
+      "Copper Price"
+    ],
+    "prior_message_id": null,
+    "sample": false,
+    "synthetic": true
+  }
+}

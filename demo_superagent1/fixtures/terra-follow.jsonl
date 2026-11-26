@@ -1,0 +1,2 @@
+{"id":"terra-f01","origin":"synthetic","etype":"market_event","title":"NVDA披露HBM供货进展","body":"NVDA披露HBM供货进展，HBM验证完成后将按计划交付。","entities":["NVDA"],"urls":[],"t_event":"2026-11-14T03:10:00+08:00","t_ingest":"2026-11-14T03:31:00+08:00","why":"synthetic workflow fixture"}
+{"id":"terra-f02","origin":"synthetic","etype":"market_event","title":"液冷CDU与浸没式液冷项目推进","body":"液冷CDU订单继续增长，浸没式液冷项目则进入介质兼容性验证阶段。","entities":[],"urls":[],"t_event":"2026-11-14T03:11:00+08:00","t_ingest":"2026-11-14T03:31:01+08:00","why":"synthetic workflow fixture"}
