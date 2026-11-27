@@ -1,66 +1,16 @@
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
-from demo_superagent1.db import Database
-from demo_superagent1.model import ModelAdapter, ModelResult
-from demo_superagent1.pipeline import ingest_message, list_pending_tickets, review_pending
+from demo_superagent1.tests.worker_fixtures import WorkerFixture
 from scripts.run_live import estimate, preflight, pricing
 
 
-class WorkerRepairTests(unittest.TestCase):
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.db = Database(Path(tmp.name) / 'worker.sqlite')
-        self.addCleanup(self.db.close)
-        self.fake = ModelAdapter('fake')
-
-    def queue(self, mid, name, title, quote=None, kind='theme'):
-        proposal = {'name': name, 'kind': kind, 'quote': title if quote is None else quote}
-        with patch.object(self.fake, 'tag', return_value=ModelResult({'proposals': [proposal]}, 'fake', 'fake', '', 0)):
-            ingest_message(self.db, {'id': mid, 'title': title}, self.fake)
-        return next(ticket['id'] for ticket in list_pending_tickets(self.db) if ticket['proposed_name'] == name)
-
-    @staticmethod
-    def decision(**overrides):
-        return {'decision': 'approve', 'kind': 'theme', 'aliases': [], 'research_body': 'Scope and applicability checked',
-                'one_liner': 'Contribution to inflation', 'scope_hint': '命中住房分项对通胀的贡献，排除单个楼盘的价格变化。',
-                **overrides}
-
-    @staticmethod
-    def reply(protocol, *, decision=None, tool=None, turn=1):
-        if protocol == 'openai-responses':
-            output = ([{'type': 'function_call', 'call_id': f'call-{turn}', 'name': tool[0], 'arguments': json.dumps(tool[1])}]
-                      if tool else [{'type': 'message', 'content': [{'type': 'output_text', 'text': json.dumps(decision)}]}])
-            usage = {'input_tokens': turn, 'output_tokens': 2}
-            return {'output': output, 'usage': usage}, None, usage
-        message = {'content': None, 'tool_calls': [{'id': f'call-{turn}', 'type': 'function',
-                   'function': {'name': tool[0], 'arguments': json.dumps(tool[1])}}]} if tool else {'content': json.dumps(decision)}
-        usage = {'prompt_tokens': turn, 'completion_tokens': 2}
-        return {'choices': [{'message': message}], 'usage': usage}, None, usage
-
-    def run_worker(self, replies, protocol='openai-chat', cap=None, retry_failed=False):
-        sent = []
-        env = {'LLM_API': protocol, 'LLM_BASE_URL': 'https://model.example.test/v1',
-               'LLM_API_KEY': 'test-key', 'LLM_MODEL': 'mock'}
-        if cap is not None:
-            env['LLM_MAX_TOOL_TURNS'] = str(cap)
-        def request(url, key, body):
-            sent.append(json.loads(json.dumps(body)))
-            return next(replies)
-        with patch.dict(os.environ, env, clear=True), patch.object(ModelAdapter, '_request_once', side_effect=request), \
-                patch('demo_superagent1.tools.execute_tool', side_effect=lambda name, args, *_: {'content': 'Independent definition', 'args': args}), \
-                patch('demo_superagent1.tools.deepseek_fetch', return_value={'content': 'Independent definition'}):
-            return review_pending(self.db, ModelAdapter('live'), retry_failed=retry_failed), sent
-
+class WorkerRepairTests(WorkerFixture, unittest.TestCase):
     def test_fiscal_kind_conflict_stops_before_repair_or_commit(self):
-        audit = Path(__file__).resolve().parents[1] / 'artifacts/sa1-four-case-fixtures-20261120/fiscal-entity-audit.json'
+        audit = Path(__file__).resolve().parents[2] / 'artifacts/sa1-four-case-fixtures-20261120/fiscal-entity-audit.json'
         original, repaired = [row['response']['payload'] for row in json.loads(audit.read_text())['model_runs']]
         mid = original['citations'][0]['message_id']
         tid = self.queue(mid, '美国联邦财政', original['citations'][0]['quote'], kind='entity')

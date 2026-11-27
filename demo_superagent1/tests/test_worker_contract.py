@@ -3,41 +3,12 @@ from __future__ import annotations
 import json
 import unittest
 
-from demo_superagent1 import test_worker_repair as fixtures
 from demo_superagent1.model import ModelResult
 from demo_superagent1.pipeline import apply_worker_decision, stage_row
+from demo_superagent1.tests.worker_fixtures import HousingWorkerFixture
 
 
-class WorkerContractTests(unittest.TestCase):
-    setUp = fixtures.WorkerRepairTests.setUp
-    queue = fixtures.WorkerRepairTests.queue
-    run_worker = fixtures.WorkerRepairTests.run_worker
-    reply = staticmethod(fixtures.WorkerRepairTests.reply)
-    decision = staticmethod(fixtures.WorkerRepairTests.decision)
-
-    @staticmethod
-    def assessments(second='does_not_apply'):
-        return [{'message_id': 'cpi', 'applicability': 'applies', 'reason': 'Shelter is a CPI component'},
-                {'message_id': 'building', 'applicability': second, 'reason': 'Only one building'}]
-
-    def valid(self, **overrides):
-        return self.decision(tag_name='住房分项贡献', aliases=['住房贡献'],
-                             citations=[{'message_id': 'cpi', 'quote': 'Shelter pushed CPI higher'}],
-                             external_citations=[{'source_url': 'https://example.test/definition', 'quote': 'Independent definition'}],
-                             **overrides)
-
-    def queue_housing(self):
-        tid = self.queue('cpi', '住房分项贡献', 'Shelter pushed CPI higher')
-        self.assertEqual(self.queue('building', '住房分项贡献', 'One building changed price'), tid)
-        return tid
-
-    def counts(self):
-        return [self.db.one(f'SELECT count(*) FROM {table}')[0]
-                for table in ('tags', 'message_tags', 'worker_decisions', 'external_citations')]
-
-    def chat(self, decision):
-        return self.reply('openai-chat', decision=decision)
-
+class WorkerContractTests(HousingWorkerFixture, unittest.TestCase):
     def test_missing_assessments_are_repaired_before_any_write(self):
         tid = self.queue_housing()
         valid = self.valid(message_assessments=self.assessments())

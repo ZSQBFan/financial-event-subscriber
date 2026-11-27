@@ -1,15 +1,10 @@
 import json
 import unittest
-from unittest.mock import patch
 
-from .test_worker_repair import WorkerRepairTests as _Fixture
+from demo_superagent1.tests.worker_fixtures import WorkerFixture
 
 
-class ReuseResearchTests(unittest.TestCase):
-    setUp = _Fixture.setUp
-    queue = _Fixture.queue
-    run_worker = _Fixture.run_worker
-    reply = staticmethod(_Fixture.reply)
+class ReuseResearchTests(WorkerFixture, unittest.TestCase):
 
     def test_empty_history_can_research_a_synonym_without_creating_a_duplicate(self):
         with self.db.transaction() as c:
@@ -58,6 +53,3 @@ class ReuseResearchTests(unittest.TestCase):
             self.assertEqual([x['arguments']['query'] for x in calls[1:]], queries)
             self.assertIn(f'old{i}', json.dumps(sent[1]))
             self.assertIn('observed_tags', json.dumps(sent[0]))
-
-# Reuse just the helpers, not the fixture test suite during discovery.
-del _Fixture

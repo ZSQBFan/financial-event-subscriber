@@ -8,25 +8,13 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from demo_superagent1 import cli, test_worker_contract as fixtures
+from demo_superagent1 import cli
 from demo_superagent1.model import ModelAdapter, ModelResult
 from demo_superagent1.pipeline import apply_worker_decision, receive_handoff, record_model, set_stage, stage_row
+from demo_superagent1.tests.worker_fixtures import HousingWorkerFixture
 
 
-class FollowupFixture:
-    setUp = fixtures.WorkerContractTests.setUp
-    queue = fixtures.WorkerContractTests.queue
-    queue_housing = fixtures.WorkerContractTests.queue_housing
-    run_worker = fixtures.WorkerContractTests.run_worker
-    reply = staticmethod(fixtures.WorkerContractTests.reply)
-    decision = staticmethod(fixtures.WorkerContractTests.decision)
-    assessments = staticmethod(fixtures.WorkerContractTests.assessments)
-    valid = fixtures.WorkerContractTests.valid
-    counts = fixtures.WorkerContractTests.counts
-    chat = fixtures.WorkerContractTests.chat
-
-
-class MultiFieldRepairTests(FollowupFixture, unittest.TestCase):
+class MultiFieldRepairTests(HousingWorkerFixture, unittest.TestCase):
     def test_invalid_action_and_scope_are_repaired_together(self):
         tid = self.queue('cpi', '住房分项贡献', 'Shelter pushed CPI higher')
         valid = self.valid()
@@ -127,7 +115,7 @@ class MultiFieldRepairTests(FollowupFixture, unittest.TestCase):
         self.assertEqual(outcomes[0]['action'], 'new')
 
 
-class MessageRecoveryTests(FollowupFixture, unittest.TestCase):
+class MessageRecoveryTests(HousingWorkerFixture, unittest.TestCase):
     def snapshot(self, mid):
         return {'tags': [r[0] for r in self.db.all('SELECT tag_name FROM message_tags WHERE message_id=? ORDER BY tag_name', (mid,))],
                 'events': [tuple(r) for r in self.db.all('SELECT event_id,revision,status FROM handoffs WHERE message_id=? ORDER BY revision', (mid,))],

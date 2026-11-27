@@ -1,4 +1,6 @@
-# Synthetic tag workflow fixture
+# Synthetic tag workflow fixtures
+
+This directory holds the 36-message batch, its evaluator manifest, and the A/B/C source generators. [`examples/`](examples/) holds the three-message quickstart input and the Terra evaluation inputs and labels. The [fixture contract tests](../tests/test_fixtures.py) live with the other SA1 tests.
 
 Run these commands from the repository root. The scripts use only the Python standard library and make no network requests.
 
@@ -7,7 +9,7 @@ python3 -m demo_superagent1.testdata.generate
 python3 demo_superagent1/testdata/sim_source_a.py
 python3 demo_superagent1/testdata/sim_source_b.py
 python3 demo_superagent1/testdata/sim_source_c.py
-python3 -B -m unittest demo_superagent1.testdata.test_fixtures -v
+python3 -B -m unittest -v demo_superagent1.tests.test_fixtures
 ```
 
 The generation command replaces [messages.jsonl](messages.jsonl) and [manifest.json](manifest.json) with deterministic output. The [A](sim_source_a.py), [B](sim_source_b.py), and [C](sim_source_c.py) commands each print their own 12 JSONL messages to stdout: structured release and filing records, watchlist search excerpts, and unscreened trade or local reporting, respectively. All events, release values, and URLs are fictional; company names, tickers, and research concepts can be real. The reserved `.example` URLs identify fixture records, not external evidence for the fictional events.

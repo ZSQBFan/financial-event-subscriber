@@ -6,7 +6,7 @@ import sys
 import unittest
 from urllib.parse import urlsplit
 
-HERE = Path(__file__).resolve().parent
+HERE = Path(__file__).resolve().parents[1] / 'testdata'
 FIELDS = {"message_id", "source", "title", "body", "published_at", "url", "tickers"}
 
 

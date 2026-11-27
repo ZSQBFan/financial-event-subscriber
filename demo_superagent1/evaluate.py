@@ -27,7 +27,7 @@ def snapshot(path: str) -> dict:
             totals['cached_tokens']+=usage.get('input_tokens_details',{}).get('cached_tokens',0);totals['elapsed_ms']+=r['elapsed_ms']
         data['usage']=totals
         data['query_counts']={r['operation']:r['n'] for r in db.all('SELECT operation,count(*) n FROM query_audit GROUP BY operation')}
-        expected=json.loads(Path(__file__).with_name('fixtures').joinpath('terra-expected.json').read_text())['expected']
+        expected=json.loads(Path(__file__).with_name('testdata').joinpath('examples', 'terra-expected.json').read_text())['expected']
         tag_lookup={r['name']:[r['name'],*json.loads(r['aliases_json'])] for r in db.all('SELECT name,aliases_json FROM tags')}
         coverage=[];bad_quotes=[]
         for message in data['messages']:
