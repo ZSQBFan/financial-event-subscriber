@@ -43,8 +43,8 @@ def gate(message: dict[str, Any], payload: dict[str, Any], index: list[dict[str,
         if not isinstance(item, dict): errors.append('invalid tag object'); continue
         name, quote, kind = item.get('name'), item.get('quote'), item.get('kind')
         known = by_name.get(name) if isinstance(name, str) else None
-        if (known and known['kind'] == kind and valid_quote(message, quote) and isinstance(item.get('why', ''), str)
-                and any(a and a in quote for a in [name, *known.get('aliases', [])])):
+        if (known and known['kind'] == kind and valid_quote(message, quote)
+                and isinstance(item.get('why', ''), str)):
             tags.append(item)
         else:
             errors.append(f'tag downgraded: {name}')
@@ -56,7 +56,7 @@ def gate(message: dict[str, Any], payload: dict[str, Any], index: list[dict[str,
         name = item.get('proposed_name') or item.get('name')
         quote, kind = item.get('quote'), item.get('kind')
         if (isinstance(name, str) and name.strip() and isinstance(kind, str) and kind in KINDS
-                and isinstance(quote, str) and quote.strip() and isinstance(item.get('why', ''), str)
+                and valid_quote(message, quote) and isinstance(item.get('why', ''), str)
                 and isinstance(item.get('source', 'model'), str)):
             identity = (name, kind, quote)
             if identity not in seen:

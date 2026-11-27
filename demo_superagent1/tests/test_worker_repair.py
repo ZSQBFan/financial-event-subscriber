@@ -82,7 +82,11 @@ class WorkerRepairTests(WorkerFixture, unittest.TestCase):
         self.db.conn.commit()
         self.queue('en', 'Shelter contribution', 'Shelter contributed to CPI')
         self.queue('empty', 'Housing contribution', 'Housing contributed to CPI')
-        forged = self.queue('forged', 'Shelter CPI effect', 'Core CPI rose', quote='Shelter contributed to CPI')
+        forged = self.queue('forged', 'Shelter CPI effect', 'Core CPI rose')
+        # Reproduce a legacy pending ticket written before intake checked literal evidence.
+        self.db.conn.execute('UPDATE ticket_evidence SET quote=? WHERE ticket_id=?',
+                             ('Shelter contributed to CPI', forged))
+        self.db.conn.commit()
         citation = {'source_url': 'https://example.test/definition', 'quote': 'Independent definition'}
         merge = self.decision(decision='approve_with_changes', change='merge_to_existing', merge_to_existing='住房分项贡献',
                               external_citations=[citation], research_body='中文别名与目标概念同义。逐条核对贡献表述。')

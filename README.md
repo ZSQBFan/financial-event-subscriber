@@ -20,6 +20,7 @@ python3 -B -m demo_superagent1.cli --db "$sa1_demo_dir/sa1.sqlite" export "$sa1_
 - `demo_superagent1/` 顶层放 CLI、模型适配、业务流水线和 SQLite 存储等实现。
 - [`demo_superagent1/tests/`](demo_superagent1/tests/) 放单元测试、集成测试和共享测试辅助代码。
 - [`demo_superagent1/testdata/`](demo_superagent1/testdata/README.md) 放 36 条合成消息、生成器和评估标注，`examples/` 子目录放快速试跑和 Terra 评估样例。
+- [`demo_superagent1_singel/`](demo_superagent1_singel/README.md) 是 MVP2 实验入口。它用 Router 和单 Worker 试验按事件组织消息的流程。对照范围和结果见 [MVP1 与 MVP2 实验记录](docs/sa1-mvp-comparison.md)。
 
 ## 离线验证
 

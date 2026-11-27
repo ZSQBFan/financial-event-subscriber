@@ -46,9 +46,23 @@ class MvpTests(unittest.TestCase):
         result, errors = gate({'title':'Acme','body':'growth'},{'tags':[{'name':'Acme','kind':'entity','quote':'Acme'}]},[])
         self.assertEqual(result['proposals'][0]['source'],'gate')
         result, _ = gate({'title':'Acme','body':'growth'},{'proposals':[{'proposed_name':'Acme','kind':'entity','quote':'Acme growth'}]},[])
-        self.assertEqual([p['name'] for p in result['proposals']],['Acme'])
+        self.assertEqual(result['proposals'], [])
         result, _ = gate({'title':'Acme','body':'growth'},{'proposals':[{'proposed_name':'Acme','kind':'entity','quote':''}]},[])
         self.assertFalse(result['proposals'])
+    def test_gate_accepts_known_tag_with_literal_evidence_without_exact_alias(self):
+        message = {'title': 'Pharmacy visit', 'body': 'Patients taking a GLP-1 agonist returned for follow-up.'}
+        index = [{'name': 'GLP-1受体激动剂', 'kind': 'theme', 'aliases': ['GLP-1 receptor agonist']}]
+        tag = {'name': 'GLP-1受体激动剂', 'kind': 'theme', 'quote': message['body'], 'why': 'Reports follow-up for the drug class.'}
+        result, errors = gate(message, {'tags': [tag]}, index)
+        self.assertEqual((result, errors), ({'tags': [tag], 'proposals': []}, []))
+
+    def test_gate_rejects_nonliteral_proposal_evidence(self):
+        message = {'title': 'Pharmacy visit', 'body': 'Patients returned for follow-up.'}
+        proposal = {'proposed_name': 'GLP-1受体激动剂', 'kind': 'theme', 'quote': 'GLP-1 agonist'}
+        result, errors = gate(message, {'proposals': [proposal]}, [])
+        self.assertEqual(result['proposals'], [])
+        self.assertTrue(errors)
+
     def test_worker_four_decisions_and_receipt(self):
         self.db.conn.execute('INSERT INTO tags VALUES(?,?,?,?,?,?,?,?,?)',('Existing','entity','[]','existing company','only company','active','seed','now',None));self.db.conn.commit()
         changes = [ {'decision':'approve'}, {'decision':'approve_with_changes','change':'rename','tag_name':'Renamed','aliases':['Thing11']},
