@@ -1,0 +1,267 @@
+from __future__ import annotations
+
+import json
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from demo_superagent1.db import Database, now
+from demo_superagent1.model import ModelAdapter, ModelResult
+from demo_superagent1.pipeline import ingest_message, review_pending
+
+
+class ObjectPipelineTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = Path(self.enterContext(TemporaryDirectory()))
+        self.db = Database(self.directory / 'source.sqlite')
+        self.addCleanup(self.db.close)
+
+    def seed(self, name, parents=()):
+        from demo_superagent1.objects import apply_placement, ensure_object
+        with self.db.transaction() as conn:
+            conn.execute('INSERT INTO tags VALUES(?,?,?,?,?,?,?,?,?)',
+                         (name, 'object', '[]', name, name, 'active', 'fixture', now(), None))
+            identity = ensure_object(conn, name)
+            if parents:
+                apply_placement(conn, identity, {'parent_ids': list(parents)}, 'fixture')
+        return identity
+
+    def test_live_prompt_batches_children_without_attaching_subtypes(self):
+        nvidia = self.seed('NVIDIA')
+        amd = self.seed('AMD')
+        accelerators = self.seed('NVIDIA accelerators', [nvidia])
+        self.seed('Blackwell', [accelerators])
+        self.seed('AMD accelerators', [amd])
+        model = ModelAdapter('live', taxonomy='hierarchical')
+        message = {'id': 'wide', 'title': 'NVIDIA accelerators in demand', 'body': ''}
+
+        def reply(prompt, context, tools=None, **options):
+            self.assertEqual({amd, nvidia}, {tag['id'] for tag in context['root_objects']})
+            self.assertNotIn('full_tag_index', context)
+            self.assertNotIn('Blackwell', json.dumps(context))
+            lookup = options['local_tool']
+            groups = lookup('object_children', {'parent_ids': [amd, nvidia]})['children']
+            self.assertEqual([accelerators], [tag['id'] for tag in groups[nvidia]])
+            self.assertEqual(['Blackwell'], [tag['name'] for tag in lookup(
+                'object_children', {'parent_ids': [accelerators]})['children'][accelerators]])
+            self.assertEqual(['Blackwell'], [tag['name'] for tag in lookup(
+                'object_lookup', {'queries': ['blackwell']})['matches']['blackwell']])
+            return ModelResult({'tags': [{'object_id': accelerators, 'quote': 'NVIDIA accelerators'}]},
+                               'live', 'fixture', prompt, 0)
+
+        with patch.object(model, 'request', side_effect=reply):
+            ingest_message(self.db, message, model)
+        self.assertEqual(['NVIDIA accelerators'], [row[0] for row in self.db.all('SELECT tag_name FROM message_tags')])
+
+    def test_tagger_regenerates_then_patches_object_id_in_original_context(self):
+        copper = self.seed('Copper')
+        zinc = self.seed('Zinc')
+        model = ModelAdapter('live', taxonomy='hierarchical')
+        message = {'id': 'repair', 'title': 'Copper rose; Zinc fell'}
+        draft = {'tags': [
+            {'object_id': copper, 'quote': 'Copper rose'},
+            {'object_id': 'unknown', 'quote': 'Zinc fell',
+             'observations': [{'status': 'fell', 'quote': 'Zinc fell'}]},
+        ], 'proposals': []}
+        responses = iter([
+            ModelResult(None, 'live', 'fixture', 'initial', 0, error='invalid model JSON: fixture',
+                        raw={'text': '{broken'}, tool_calls=[{'name': 'object_lookup', 'arguments': {'queries': ['Zinc']},
+                                                             'result': {'matches': {'Zinc': [{'id': zinc}]}}}]),
+            ModelResult(draft, 'live', 'fixture', 'regen', 0),
+            ModelResult({'patches': [{'path': '/tags/1/object_id', 'value': zinc}]},
+                        'live', 'fixture', 'patch', 0),
+        ])
+        requests = []
+
+        def reply(prompt, context, tools=None, **options):
+            requests.append((context, tools))
+            return next(responses)
+
+        with patch.object(model, 'request', side_effect=reply):
+            ingest_message(self.db, message, model)
+        self.assertEqual(len(requests), 3)
+        for context, tools in requests[1:]:
+            self.assertEqual(context['message'], requests[0][0]['message'])
+            self.assertEqual(context['root_objects'], requests[0][0]['root_objects'])
+            self.assertIn('Zinc', json.dumps(context['previous_directory_results']))
+            self.assertIsNone(tools)
+        self.assertEqual(requests[1][0]['repair_mode'], 'regenerate')
+        self.assertEqual(requests[2][0]['repair_mode'], 'fields')
+        self.assertIn('assignable', requests[2][0]['validation_feedback']['/tags/1/object_id'])
+        self.assertEqual([tuple(row) for row in self.db.all('SELECT tag_name, quote FROM message_tags ORDER BY tag_name')],
+                         [('Copper', 'Copper rose'), ('Zinc', 'Zinc fell')])
+        runs = [json.loads(row['response_json']) for row in self.db.all('SELECT response_json FROM model_runs')]
+        self.assertEqual(runs[0]['raw'], {'text': '{broken'})
+        self.assertEqual(runs[1]['payload'], draft)
+        self.assertEqual([row['repair']['mode'] for row in runs[1:]], ['regenerate', 'fields'])
+
+    def test_object_history_returns_original_text_without_state_contract(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from demo_superagent1.cli import main
+
+        parent = self.seed('Copper market')
+        spread = self.seed('Copper cash-futures spread', [parent])
+        message = {'id': 'spread', 'title': 'Copper cash-futures spread',
+                   'body': 'The local copper cash price moved further above the futures benchmark.'}
+        model = ModelAdapter('fake', taxonomy='hierarchical')
+        result = ModelResult({'tags': [{'object_id': spread, 'quote': message['body'],
+                                        'observations': [{'status': 'widened', 'quote': message['body']}]}]},
+                             'fake', 'fixture', '', 0)
+        with patch.object(model, 'tag', return_value=result):
+            ingest_message(self.db, message, model)
+        text = StringIO()
+        argv = ['sa1', '--db', str(self.directory / 'source.sqlite'), 'object-history', parent, '--include-descendants']
+        with redirect_stdout(text), patch('sys.argv', argv):
+            self.assertEqual(main(), 0)
+        history = json.loads(text.getvalue())
+        self.assertEqual(set(history), {'object_id', 'messages'})
+        self.assertEqual([(row['id'], row['body']) for row in history['messages']], [('spread', message['body'])])
+        self.assertIsNone(self.db.one("SELECT name FROM sqlite_master WHERE name='object_observations'"))
+        checkpoint = self.db.one("SELECT result_json FROM stage_ledger WHERE message_id='spread' AND stage='tagger'")[0]
+        self.assertNotIn('observations', json.loads(checkpoint)['tags'][0])
+
+    def test_hierarchical_prompts_and_directory_tools_only_index_objects(self):
+        from demo_superagent1.model import worker_prompt
+
+        tagger = Path(__file__).parents[1].joinpath('object-tagging-prompt.txt').read_text(encoding='utf-8')
+        self.assertIn('铜现货-期货价差', tagger)
+        self.assertNotIn('"observations"', tagger)
+        self.assertNotIn('observations', worker_prompt({'kind': 'object'}))
+        for taxonomy, expected in (('hierarchical', {'object_children', 'object_lookup'}),
+                                   ('hierarchical-full', set())):
+            with self.subTest(taxonomy=taxonomy):
+                model = ModelAdapter('live', taxonomy=taxonomy)
+                with patch.object(model, 'request') as request:
+                    model.tag_objects({'id': 'probe', 'body': 'Copper spread widened.'}, [], None)
+                tools = request.call_args.kwargs['tools'] or []
+                self.assertEqual(expected, {tool['function']['name'] for tool in tools})
+
+    def test_review_uses_original_text_and_drops_legacy_state_fields(self):
+        from demo_superagent1.objects import query_messages
+        from demo_superagent1.pipeline import apply_worker_decision, ticket_detail
+
+        class FixtureModel(ModelAdapter):
+            def tag(self, message, index, feedback=None):
+                return ModelResult({'proposals': [{
+                    'name': 'CDU lead time', 'quote': message['title'],
+                    'scope_hint': 'Delivery lead time of liquid cooling CDUs',
+                    'observations': [{'status': 'rose', 'quote': message['title']}],
+                }]}, 'fake', 'fixture', '', 0)
+
+        model = FixtureModel(taxonomy='hierarchical')
+        source = {'id': 'start', 'title': 'CDU lead time rose', 'body': 'It rose by two weeks.'}
+        ingest_message(self.db, source, model)
+        tid = self.db.one('SELECT id FROM tickets')[0]
+        stage = self.db.one("SELECT result_json FROM stage_ledger WHERE message_id='start' AND stage='tagger'")
+        saved = json.loads(stage[0])
+        saved['proposals'][0]['observations'] = [{'status': 'rose'}]
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE stage_ledger SET result_json=? WHERE message_id='start' AND stage='tagger'",
+                         (json.dumps(saved),))
+        detail = ticket_detail(self.db, tid)
+        self.assertNotIn('observations', detail['evidence'][0]['candidate'])
+        reply = model.review(detail, detail['evidence'], []).payload
+        reply['message_assessments'] = [{'message_id': 'start', 'applicability': 'applies',
+                                         'reason': 'The message discusses CDU lead time.',
+                                         'quote': source['title'], 'observations': [{'status': 'rose'}]}]
+        outcome = apply_worker_decision(self.db, tid, reply)
+        self.assertEqual(outcome['action'], 'new')
+        decision = json.loads(self.db.one('SELECT decision_json FROM tickets')[0])
+        self.assertNotIn('observations', decision['message_assessments'][0])
+        self.assertTrue(apply_worker_decision(self.db, tid, reply)['idempotent'])
+        identity = self.db.one('SELECT id FROM object_nodes WHERE tag_name=?', ('CDU lead time',))[0]
+        self.assertEqual([row['body'] for row in query_messages(self.db, identity)], [source['body']])
+
+    def test_durable_review_regroups_and_keeps_direct_evidence(self):
+        from demo_superagent1.durable_pipeline import enqueue, run_pipeline, sqlite_delivery
+        from demo_superagent1.objects import load_object_index, query_messages
+        from demo_superagent1.pipeline import apply_worker_decision
+
+        nvidia = self.seed('NVIDIA')
+        blackwell = self.seed('Blackwell', [nvidia])
+
+        class FixtureModel(ModelAdapter):
+            def tag(self, message, index, feedback=None):
+                return ModelResult({
+                    'tags': [{'object_id': blackwell, 'quote': 'Blackwell'}],
+                    'proposals': [{'name': 'NVIDIA ARM CPU', 'quote': 'NVIDIA ARM CPU',
+                                   'scope_hint': 'NVIDIA ARM CPUs for data centers'}],
+                }, 'fake', 'fixture', '', 0)
+
+            def review(self, ticket, evidence, index, feedback=None, history_lookup=None):
+                result = super().review(ticket, evidence, index, feedback, history_lookup)
+                result.payload['placement'] = {
+                    'parent_ids': ['new:dc'],
+                    'new_nodes': [{'ref': 'new:dc', 'name': 'Data center products', 'parent_ids': [nvidia]}],
+                    'reparent': [{'child_id': blackwell, 'remove_parent_ids': [nvidia], 'add_parent_ids': ['new:dc']}],
+                }
+                return result
+
+        model = FixtureModel(taxonomy='hierarchical')
+        enqueue(self.db, {'id': 'combined', 'title': 'NVIDIA ARM CPU and Blackwell roadmap'})
+        deliveries = []
+
+        def deliver(payload):
+            deliveries.append(payload)
+            return sqlite_delivery(self.directory / 'sink.sqlite', payload)
+
+        stats = run_pipeline(self.db, model, deliver, taggers=1, reviewers=1, batch_ordered=True)
+        self.assertEqual(1, stats['delivered'])
+        self.assertEqual(['Blackwell', 'NVIDIA ARM CPU'], sorted(tag['tag_name'] for tag in deliveries[0]['tags']))
+        ticket = self.db.one('SELECT id, decision_json FROM tickets')
+        self.assertTrue(apply_worker_decision(self.db, ticket['id'], json.loads(ticket['decision_json']))['idempotent'])
+        index = {row['name']: row for row in load_object_index(self.db)}
+        group = index['Data center products']
+        self.assertFalse(group['assignable'])
+        self.assertEqual(index['Blackwell']['id'], blackwell)
+        self.assertEqual(index['Blackwell']['parents'], [group['id']])
+        self.assertEqual(index['NVIDIA ARM CPU']['parents'], [group['id']])
+        self.assertEqual([row['id'] for row in query_messages(self.db, nvidia, True)], ['combined'])
+        self.assertEqual(query_messages(self.db, nvidia), [])
+        self.assertEqual(self.db.one('SELECT quote FROM message_tags WHERE tag_name=?', ('Blackwell',))[0], 'Blackwell')
+
+    def test_review_must_not_create_object_without_applicable_evidence(self):
+        from demo_superagent1.pipeline import apply_worker_decision
+
+        class FixtureModel(ModelAdapter):
+            def tag(self, message, index, feedback=None):
+                return ModelResult({'proposals': [{
+                    'name': 'CDU lead time', 'scope_hint': 'CDU delivery lead time',
+                    'quote': message['title'],
+                }]}, 'fake', 'fixture', '', 0)
+
+        model = FixtureModel(taxonomy='hierarchical')
+        ingest_message(self.db, {'id': 'weak', 'title': 'CDU trade show opened'}, model)
+        ticket = self.db.one('SELECT id FROM tickets')
+        decision = {
+            'decision': 'approve', 'kind': 'object', 'research_body': 'The quote covers an exhibition.',
+            'scope_hint': 'CDU delivery lead time', 'one_liner': 'Lead time of CDUs', 'aliases': [],
+            'message_assessments': [{'message_id': 'weak', 'applicability': 'does_not_apply',
+                                     'reason': 'No delivery detail'}],
+            'external_citations': [{'source_url': 'https://example.test/definition', 'quote': 'Delivery lead time'}],
+        }
+        with self.assertRaisesRegex(ValueError, 'approval requires at least one applicable message'):
+            apply_worker_decision(self.db, ticket['id'], decision)
+        self.assertEqual([], self.db.all('SELECT id FROM object_nodes'))
+        self.assertEqual([], self.db.all('SELECT id FROM worker_decisions'))
+        self.assertEqual('pending', self.db.one('SELECT status FROM tag_proposals')[0])
+        rejection = {'decision': 'reject', 'research_body': decision['research_body'],
+                     'message_assessments': decision['message_assessments']}
+        self.assertEqual('reject', apply_worker_decision(self.db, ticket['id'], rejection)['action'])
+
+    def test_invalid_quote_and_group_cannot_create_attachments(self):
+        from demo_superagent1.object_tagging import gate_objects
+        message = {'title': 'Copper futures rose', 'body': 'Copper mines expanded'}
+        index = [
+            {'id': 'copper', 'name': 'Copper', 'assignable': False},
+            {'id': 'futures', 'name': 'Copper futures', 'assignable': True},
+        ]
+        gated, errors = gate_objects(message, {'tags': [
+            {'object_id': 'copper', 'quote': 'Copper futures rose'},
+            {'object_id': 'futures', 'quote': 'Copper futures rose'},
+            {'object_id': 'futures', 'quote': 'Copper futures fell'},
+        ]}, index)
+        self.assertEqual(['Copper futures'], [tag['name'] for tag in gated['tags']])
+        self.assertEqual(2, len(errors))

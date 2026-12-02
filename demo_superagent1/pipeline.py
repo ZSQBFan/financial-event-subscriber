@@ -5,7 +5,7 @@ import hashlib
 import os
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any
 
@@ -13,6 +13,8 @@ from .citation_audit import store_citations
 from .tag_history import tag_history
 from .db import Database, content_hash, now, stable_id
 from .model import ModelAdapter, ModelResult, PROMPT_VERSION
+from .object_tagging import OBJECT_TAXONOMIES, gate_objects, load_tagger_index
+from .output_repair import REPAIR_LIMIT, apply_field_patches, format_error as _format_error, legacy_pointer
 
 KINDS = {'entity', 'theme', 'asset'}
 
@@ -20,7 +22,8 @@ def _json(v: Any) -> str:
     return json.dumps(v, ensure_ascii=False, sort_keys=True)
 
 def load_index(db: Database) -> list[dict[str, Any]]:
-    return [{**dict(r), 'aliases': json.loads(r['aliases_json'])} for r in db.all("SELECT * FROM tags WHERE status='active' ORDER BY name")]
+    return [{**dict(r), 'aliases': json.loads(r['aliases_json'])} for r in db.all(
+        "SELECT * FROM tags WHERE status='active' AND kind!='object' ORDER BY name")]
 
 def fixed_match(message: dict[str, Any], index: list[dict[str, Any]]) -> list[dict[str, Any]]:
     fields = [message.get('title', ''), message.get('body', '')]
@@ -115,7 +118,15 @@ def ticket_detail(db: Database, tid: str) -> dict[str, Any]:
     if not ticket: raise ValueError(f'unknown ticket: {tid}')
     evidence = []
     for ev in db.all('SELECT e.*,m.raw_json,p.proposed_name,p.kind FROM ticket_evidence e JOIN messages m ON m.id=e.message_id JOIN tag_proposals p ON p.id=e.proposal_id WHERE ticket_id=? ORDER BY e.created_at,e.message_id,e.proposal_id', (tid,)):
-        row = dict(ev); row['message'] = json.loads(row.pop('raw_json')); evidence.append(row)
+        row = dict(ev)
+        row['message'] = json.loads(row.pop('raw_json'))
+        if row['kind'] == 'object':
+            stage = stage_row(db, row['message_id'], 'tagger') or {}
+            candidates = json.loads(stage.get('result_json') or '{}').get('proposals', [])
+            key = (row['proposed_name'], row['kind'], row['quote'])
+            candidate = next((item for item in candidates if _proposal_key(item) == key), {})
+            row['candidate'] = {field: value for field, value in candidate.items() if field != 'observations'}
+        evidence.append(row)
     return {**dict(ticket), 'evidence':evidence}
 
 def ticket_outline(db: Database, tid: str) -> dict[str, Any]:
@@ -244,15 +255,73 @@ class TaggerWork:
 
 
 def _tagger_attempts(model, message, index):
+    if getattr(model, 'taxonomy', 'legacy') in OBJECT_TAXONOMIES:
+        yield from _object_tagger_attempts(model, message, index)
+        return
     errors = []
     for attempt in range(2):
         result = model.tag(message, index, errors) if attempt else model.tag(message, index)
         if result.error:
-            yield result, None, []
+            yield result, None, [], None
             return
         gated, errors = gate(message, result.payload or {}, index)
-        yield result, gated, errors
+        yield result, gated, errors, None
         if gated['tags'] or gated['proposals']:
+            return
+
+
+def _object_tagger_attempts(model, message, index):
+    original = model.tag(message, index)
+    draft, feedback, patch_error = None, {}, None
+    visible_ids = {obj['id'] for obj in index if not obj['parents'] or model.taxonomy == 'hierarchical-full'}
+    for call in original.tool_calls or []:
+        result = call.get('result', {})
+        key = {'object_children': 'children', 'object_lookup': 'matches'}.get(call.get('name'))
+        if key and isinstance(result, dict):
+            for entries in result.get(key, {}).values():
+                visible_ids.update(entry['id'] for entry in entries)
+    for attempt in range(REPAIR_LIMIT + 1):
+        repair = None
+        previous = draft
+        if attempt:
+            repair = {'attempt': attempt, 'mode': 'fields' if draft is not None else 'regenerate',
+                      'validation_feedback': feedback, 'fields': [path for path in feedback if path],
+                      'previous_error': patch_error}
+            result = model.repair_tag(message, index, original, feedback, draft=draft)
+        else:
+            result = original
+        if result.error and not _format_error(result.error):
+            yield result, None, [result.error], repair
+            return
+        patch_error = None
+        if result.error:
+            patch_error = result.error
+        elif draft is None:
+            if isinstance(result.payload, dict):
+                draft = result.payload
+            else:
+                patch_error = 'Expected a JSON object.'
+        else:
+            try:
+                draft = apply_field_patches(draft, result.payload, [path for path in feedback if path])
+            except ValueError as exc:
+                patch_error = str(exc)
+        if draft is None:
+            feedback = {'': patch_error}
+            yield result, None, [patch_error], repair
+            continue
+        violations = {}
+        # Durable live responses carry the request trace; fixture adapters can supply a pre-vetted object.
+        checked_ids = visible_ids if original.mode == 'live' and (attempt or original.requests is not None) else None
+        gated, warnings = gate_objects(message, draft, index, feedback=violations, visible_ids=checked_ids)
+        if patch_error:
+            feedback = {**violations, '': patch_error}
+            yield result, None, [patch_error, *warnings], repair
+        elif violations:
+            feedback = violations
+            yield result, None, warnings, repair
+        else:
+            yield result, gated, warnings, repair
             return
 
 
@@ -292,7 +361,7 @@ def ingest_batch(db, messages, model, *, concurrency=None, on_error=None):
         for message in messages:
             yield process(message)
         return
-    index = load_index(db)
+    index = load_tagger_index(db, model)
     pending = deque()
     source = iter(messages)
     with ThreadPoolExecutor(max_workers=concurrency) as pool:
@@ -329,12 +398,18 @@ def ingest_message(db: Database, message: dict[str, Any], model: ModelAdapter, w
                       (mid,message.get('origin','fixture'),message.get('etype','event'),message.get('title',''),message.get('body',''),_json(message),input_fp,now()))
     if not stage_row(db, mid, 'intake'):
         set_stage(db, mid, 'intake', 'completed', input_fingerprint=input_fp, result={'message_id':mid})
-    index = load_index(db); pref = fixed_match(message,index)
-    audit(db,mid,'fixed_match',{'index_size':len(index)},pref)
+    index = load_tagger_index(db, model)
+    use_objects = getattr(model, 'taxonomy', 'legacy') in OBJECT_TAXONOMIES
+    pref = [] if use_objects else fixed_match(message, index)
+    if not use_objects:
+        audit(db, mid, 'fixed_match', {'index_size': len(index)}, pref)
     tag_stage = stage_row(db, mid, 'tagger')
     gated, errors = None, []
     if tag_stage and tag_stage['status'] == 'completed' and tag_stage.get('result_json'):
         gated = json.loads(tag_stage['result_json'])
+        if use_objects:
+            gated = {key: [{field: value for field, value in row.items() if field != 'observations'}
+                           for row in gated[key]] for key in ('tags', 'proposals')}
     else:
         set_stage(db, mid, 'tagger', 'running', input_fingerprint=input_fp)
         if prepared and prepared.index_version == _payload_fingerprint(index):
@@ -344,15 +419,16 @@ def ingest_message(db: Database, message: dict[str, Any], model: ModelAdapter, w
                 audit(db, mid, 'tagger_snapshot_conflict', {'old': prepared.index_version},
                       {'current': _payload_fingerprint(index), 'action': 'retag'})
             attempts = _tagger_attempts(model, message, index)
-        for attempt, (result, gated, errors) in enumerate(attempts, 1):
-            record_model(db,f'superagent-1:{mid}:attempt-{attempt}',result)
-            if result.error:
-                db.conn.execute("UPDATE messages SET status='failed' WHERE id=?",(mid,)); db.conn.commit()
-                set_stage(db, mid, 'tagger', 'failed', input_fingerprint=input_fp, error=result.error)
-                archive_session(db, mid)
-                return {'message_id':mid,'status':'model_failed','error':result.error}
-            audit(db,mid,'gate',{'attempt':attempt},{'output':gated,'errors':errors})
-        if not gated or (not gated['tags'] and not gated['proposals']):
+        for attempt, (result, gated, errors, repair) in enumerate(attempts, 1):
+            record_model(db, f'superagent-1:{mid}:attempt-{attempt}', result, repair=repair)
+            audit(db, mid, 'gate', {'attempt': attempt}, {'output': gated, 'errors': errors})
+        if result.error and (not use_objects or not _format_error(result.error) or
+                             (repair or {}).get('mode') == 'regenerate'):
+            db.conn.execute("UPDATE messages SET status='failed' WHERE id=?", (mid,)); db.conn.commit()
+            set_stage(db, mid, 'tagger', 'failed', input_fingerprint=input_fp, error=result.error)
+            archive_session(db, mid)
+            return {'message_id': mid, 'status': 'model_failed', 'error': result.error}
+        if not gated or (not gated['tags'] and not gated['proposals'] and (errors or not use_objects)):
             db.conn.execute("UPDATE messages SET status='needs_review' WHERE id=?",(mid,)); db.conn.commit()
             set_stage(db, mid, 'tagger', 'failed', input_fingerprint=input_fp, result=gated or {}, error='; '.join(errors))
             archive_session(db, mid)
@@ -360,10 +436,10 @@ def ingest_message(db: Database, message: dict[str, Any], model: ModelAdapter, w
         set_stage(db, mid, 'tagger', 'completed', input_fingerprint=input_fp, result=gated)
     set_stage(db, mid, 'manifest', 'completed', input_fingerprint=input_fp,
               result={'manifest_ref':stable_id('manifest',mid), 'proposal_count':len(gated['proposals'])})
-    for item in gated['tags']:
-        db.conn.execute('INSERT OR IGNORE INTO message_tags(message_id,tag_name,source,why,quote) VALUES(?,?,?,?,?)',
-                        (mid,item['name'],'superagent-1',item.get('why',''),item['quote']))
-    db.conn.commit()
+    with db.transaction() as conn:
+        for item in gated['tags']:
+            conn.execute('INSERT OR IGNORE INTO message_tags(message_id,tag_name,source,why,quote) VALUES(?,?,?,?,?)',
+                         (mid,item['name'],'superagent-1',item.get('why',''),item['quote']))
     set_stage(db, mid, 'route', 'running', input_fingerprint=input_fp)
     routed = {_proposal_key(row): row['ticket_id'] for row in _routed_evidence(db, mid)
               if row['ticket_id'] is not None}
@@ -476,11 +552,11 @@ class MissingMaterials(ValueError):
 
 
 class WorkerFormatError(ValueError):
-    """A field-shape error eligible for one model repair."""
+    """Shape errors eligible for bounded model repair."""
 
-    def __init__(self, message: str, fields=()):
+    def __init__(self, message: str, feedback=None):
         super().__init__(message)
-        self.fields = tuple(fields)
+        self.feedback = feedback or {'': message}
 
 
 class WorkerKindConflict(ValueError):
@@ -516,15 +592,15 @@ def _worker_action(db: Database, ticket, decision: dict, *, live: bool, multiple
     return action, target, existing, required
 
 
-def validate_worker_decision(db: Database, ticket, decision, *, live: bool = False,
-                             required_fields: set[str] | None = None):
+def validate_worker_decision(db: Database, ticket, decision, *, live: bool = False):
     errors = {}
 
     def fail(path, message):
         errors[path] = message
 
     def raise_errors():
-        raise WorkerFormatError('；'.join(errors.values()), errors)
+        raise WorkerFormatError('；'.join(errors.values()),
+                                {legacy_pointer(path): reason for path, reason in errors.items()})
 
     def expect(field, value, description, ok):
         if ok:
@@ -570,10 +646,10 @@ def validate_worker_decision(db: Database, ticket, decision, *, live: bool = Fal
         expect('change', change, 'rename 或 merge_to_existing', change in ('rename', 'merge_to_existing'))
     if 'kind' in decision or 'kind' in required:
         kind = decision.get('kind')
-        valid_kind = isinstance(kind, str) and kind in KINDS
+        valid_kind = isinstance(kind, str) and kind in (KINDS | {'object'})
         if valid_kind and kind != ticket['kind']:
             raise WorkerKindConflict(ticket['kind'], kind, decision.get('research_body'))
-        expect('kind', kind, 'entity、theme 或 asset', valid_kind)
+        expect('kind', kind, 'object' if ticket['kind'] == 'object' else 'entity、theme 或 asset', valid_kind)
     if 'aliases' in decision or 'aliases' in required:
         aliases = decision.get('aliases')
         expect('aliases', aliases, '字符串数组', isinstance(aliases, list))
@@ -592,13 +668,14 @@ def validate_worker_decision(db: Database, ticket, decision, *, live: bool = Fal
                 continue
             path = f'message_assessments[{i}].message_id'
             if mid not in message_ids:
-                fail(path, f'{path}: unknown message_id {mid!r}')
+                fail(path, f'{path}: unknown message_id {mid!r}; expected one of {sorted(message_ids)}')
             elif mid in seen:
-                fail(path, f'{path}: duplicate message_id {mid!r}')
+                fail(path, f'{path}: duplicate message_id {mid!r}; use a missing message ID from {sorted(message_ids)}')
             else:
                 seen.add(mid)
         if missing := sorted(message_ids - seen):
-            fail('message_assessments.coverage', f'message_assessments 缺少 message_id: {missing}')
+            for i in range(len(assessments), len(message_ids)):
+                fail(f'message_assessments[{i}]', f'message_assessments 缺少 message_id: {missing}; append one missing judgment')
     for i, row in enumerate(decision['message_assessments'] if isinstance(decision.get('message_assessments'), list) else []):
         if isinstance(row, dict) and nonblank(row.get('applicability')):
             value = row['applicability']
@@ -607,65 +684,7 @@ def validate_worker_decision(db: Database, ticket, decision, *, live: bool = Fal
 
     if errors:
         raise_errors()
-    if required_fields is not None:
-        required_fields.update(required)
     return action, target, existing
-
-
-def _check_repair_changes(original: dict, repaired: dict, fields: tuple[str, ...],
-                          required_fields: set[str]) -> None:
-    """Lock original valid values, even inside an array that needs a partial repair."""
-    editable = set(fields)
-    differences = []
-    missing = object()
-
-    def show(value):
-        return '<missing>' if value is missing else repr(value)[:240]
-
-    def compare(old, new, path):
-        if path in editable:
-            return
-        nested = any(field.startswith((path + '.', path + '[')) for field in editable) if path else True
-        if nested and isinstance(old, dict) and isinstance(new, dict):
-            for name in sorted(old.keys() | new.keys()):
-                compare(old.get(name, missing), new.get(name, missing), f'{path}.{name}' if path else name)
-        elif nested and isinstance(old, list) and isinstance(new, list):
-            if path == 'message_assessments':
-                by_id = {row['message_id']: row for row in new}
-                known_ids = {row['message_id'] for i, row in enumerate(old)
-                             if f'{path}[{i}]' not in editable and f'{path}[{i}].message_id' not in editable}
-                remaining = [row for row in new if row['message_id'] not in known_ids]
-                for i, row in enumerate(old):
-                    row_path = f'{path}[{i}]'
-                    if row_path in editable:
-                        continue
-                    if row_path + '.message_id' not in editable:
-                        compare(row, by_id.get(row['message_id'], missing), row_path)
-                        continue
-                    # Match a corrected ID by its original valid sibling fields.
-                    for candidate in remaining:
-                        before = len(differences)
-                        compare(row, candidate, row_path)
-                        if len(differences) == before:
-                            remaining.remove(candidate)
-                            break
-                        del differences[before:]
-                    else:
-                        differences.append(f'{row_path}: corrected message_id must preserve the other valid fields')
-            else:
-                for i, value in enumerate(old):
-                    compare(value, new[i] if i < len(new) else missing, f'{path}[{i}]')
-                if len(new) > len(old):
-                    differences.append(f'{path}: added entries beyond the invalid fields')
-        elif old is missing and path in required_fields:
-            # Some required fields are knowable only after correcting the action.
-            return
-        elif old is missing or new is missing or _json(old) != _json(new):
-            differences.append(f'{path}: {show(old)} -> {show(new)}')
-
-    compare(original, repaired, '')
-    if differences:
-        raise WorkerFormatError('format repair changed valid fields: ' + '; '.join(differences))
 
 
 def _binary_assessments(decision):
@@ -679,15 +698,35 @@ def _binary_assessments(decision):
         for row in rows]}
 
 
+def _object_index_decision(decision):
+    """Normalize older object replies without changing the model trace."""
+    if not isinstance(decision, dict):
+        return decision
+    clean = {key: value for key, value in decision.items() if key != 'observations'}
+    rows = clean.get('message_assessments')
+    if isinstance(rows, list):
+        clean['message_assessments'] = [
+            {key: value for key, value in row.items() if key != 'observations'} if isinstance(row, dict) else row
+            for row in rows
+        ]
+    return clean
+
+
 def apply_worker_decision(db: Database, ticket_id: str, decision: dict[str, Any],
                           model_result: ModelResult | None = None, *, write_guard=None) -> dict[str, Any]:
     ticket = db.one('SELECT * FROM tickets WHERE id=?',(ticket_id,))
     if not ticket: raise KeyError(ticket_id)
     decision = _binary_assessments(decision)
+    if ticket['kind'] == 'object':
+        decision = _object_index_decision(decision)
     if ticket['status'] == 'completed':
         if write_guard:
             write_guard()
-        if _binary_assessments(json.loads(ticket['decision_json'])) != decision: raise ValueError('conflicting decision on completed ticket')
+        saved = _binary_assessments(json.loads(ticket['decision_json']))
+        if ticket['kind'] == 'object':
+            saved = _object_index_decision(saved)
+        if saved != decision:
+            raise ValueError('conflicting decision on completed ticket')
         for row in db.all('SELECT DISTINCT message_id FROM ticket_evidence WHERE ticket_id=?',(ticket_id,)): refresh_handoff(db,row['message_id'])
         return {'ticket_id':ticket_id,'idempotent':True}
     action, target, existing = validate_worker_decision(
@@ -717,10 +756,20 @@ def apply_worker_decision(db: Database, ticket_id: str, decision: dict[str, Any]
     external = _complete_materials(decision.get('external_citations'))
     existing_aliases = json.loads(existing['aliases_json']) if existing else []
     aliases = list(dict.fromkeys(existing_aliases + decision.get('aliases', []))) if action != 'reject' else []
+    is_object = ticket['kind'] == 'object'
+    if is_object and action != 'reject' and not applicable:
+        raise ValueError('object approval requires at least one applicable message')
+    placement = decision.get('placement') if is_object else None
+    if placement is not None and (action != 'new' or existing or not applicable):
+        raise ValueError('placement requires a new object and an applicable message')
     changes_tag = action != 'reject' and (action != 'attach' or set(aliases) != set(existing_aliases))
     if changes_tag and (missing := _missing_materials(decision.get('external_citations'))):
         raise MissingMaterials(missing)
     did = stable_id('decision',ticket_id,decision)
+    object_assessments = {row['message_id']: row for row in assessments or []} if is_object else {}
+    if is_object:
+        from .objects import apply_placement, ensure_object
+
     with db.transaction(immediate=write_guard is not None) as c:
         if write_guard:
             write_guard()
@@ -729,13 +778,23 @@ def apply_worker_decision(db: Database, ticket_id: str, decision: dict[str, Any]
                 c.execute('INSERT INTO tags VALUES(?,?,?,?,?,?,?,?,?)',(target,ticket['kind'],_json(aliases),decision['one_liner'],decision['scope_hint'],'active','worker',now(),evidence[0]['proposal_id']))
             elif set(aliases) != set(existing_aliases):
                 c.execute('UPDATE tags SET aliases_json=? WHERE name=?', (_json(aliases), target))
+        c.execute('INSERT INTO worker_decisions VALUES(?,?,?,?,?,?,?,?,?,?)',(did,ticket_id,dtype,action,target if action!='reject' else None,ticket['proposed_name'],decision['research_body'],_json(decision.get('citations',[])),_json(decision),now()))
+        if is_object and action != 'reject':
+            object_id = ensure_object(c, target)
+            if placement is not None:
+                apply_placement(c, object_id, placement, did)
         for ev in evidence:
             c.execute('UPDATE tag_proposals SET status=? WHERE id=?',('rejected' if action=='reject' else 'approved',ev['proposal_id']))
-            if action != 'reject' and ev['message_id'] in applicable:
-                c.execute('INSERT OR IGNORE INTO message_tags VALUES(?,?,?,?,?,?,?)',
-                          (ev['message_id'],target,'worker',decision['research_body'],ev['quote'],ev['proposal_id'],did))
+            mid = ev['message_id']
+            if action == 'reject' or mid not in applicable:
+                continue
+            assessment = object_assessments.get(mid, {})
+            quote = assessment.get('quote', ev['quote'])
+            if not valid_quote(ev['message'], quote):
+                raise ValueError('invalid worker attachment quote')
+            c.execute('INSERT OR IGNORE INTO message_tags VALUES(?,?,?,?,?,?,?)',
+                      (mid,target,'worker',decision['research_body'],quote,ev['proposal_id'],did))
         store_citations(c, ticket_id, external)
-        c.execute('INSERT INTO worker_decisions VALUES(?,?,?,?,?,?,?,?,?,?)',(did,ticket_id,dtype,action,target if action!='reject' else None,ticket['proposed_name'],decision['research_body'],_json(decision.get('citations',[])),_json(decision),now()))
         c.execute("UPDATE tickets SET status='completed',decision_json=?,research_body=?,completed_at=?,last_activity_at=? WHERE id=?",(_json(decision),decision['research_body'],now(),now(),ticket_id))
         if write_guard:
             for mid in messages:
@@ -744,13 +803,15 @@ def apply_worker_decision(db: Database, ticket_id: str, decision: dict[str, Any]
     output = {'ticket_id':ticket_id,'decision_id':did,'action':action,'tag_name':target if action!='reject' else None}
     return output
 
-def _stored_worker_result(db: Database, role: str, *, original_id: str | None = None):
+def _stored_worker_result(db: Database, role: str, *, original_id: str | None = None, repair_attempt=None):
     for row in db.all('SELECT * FROM model_runs WHERE role=? ORDER BY created_at DESC', (role,)):
         response = json.loads(row['response_json'] or '{}')
         if 'result_error' not in response:
             continue  # Pre-policy runs do not contain a replayable checkpoint.
         metadata = response.get('repair') or {}
         if original_id is not None and metadata.get('original_model_run_id') != original_id:
+            continue
+        if repair_attempt is not None and metadata.get('attempt') != repair_attempt:
             continue
         result = ModelResult(response.get('payload'), row['mode'], row['model'], row['prompt_text'],
                              row['elapsed_ms'], json.loads(row['usage_json'] or 'null'), response['result_error'],
@@ -763,10 +824,6 @@ def _stored_worker_result(db: Database, role: str, *, original_id: str | None = 
 def _transport_exhausted(result: ModelResult) -> bool:
     return (any(row.get('exhausted') for row in result.requests or [])
             or any(row.get('exhausted') for call in result.tool_calls or [] for row in call.get('requests', [])))
-
-
-def _format_error(error: str) -> bool:
-    return error.startswith(('invalid model JSON:', 'empty model response'))
 
 
 def review_pending(db: Database, model: ModelAdapter, retry_failed: bool = False, *,
@@ -826,35 +883,50 @@ def _review_tickets(db, model, tickets, *, prepared=None, write_guard=None):
                 return apply_worker_decision(db, tid, revised, model_result=result, write_guard=write_guard)
 
         try:
-            try:
-                result_item = apply_or_supplement(original)
-            except WorkerFormatError as exc:
-                db.conn.execute('UPDATE model_runs SET error=COALESCE(error,?) WHERE id=?',
-                                ('worker validation: ' + str(exc), original_id))
-                db.conn.commit()
-                repair_mode = 'fields' if isinstance(original.payload, dict) else 'regenerate'
-                repair_fields = list(exc.fields)
-                repair_audit = {'original_model_run_id': original_id, 'mode': repair_mode, 'fields': repair_fields,
-                                'validation_feedback': str(exc)}
-                saved = _stored_worker_result(db, role + ':format-repair', original_id=original_id) if resume else None
-                if saved and not saved[1].error:
-                    repair_id, repaired, _ = saved
-                else:
-                    repaired = model.repair_review(dict(ticket), detail['evidence'], index, original, str(exc),
-                                                    repair_mode=repair_mode, repair_fields=repair_fields)
-                current = repaired
+            draft = original.payload if isinstance(original.payload, dict) else None
+            candidate = original
+            patch_error = None
+            for attempt in range(REPAIR_LIMIT + 1):
                 try:
-                    if repair_mode == 'fields' and not repaired.error:
-                        required_fields = set()
-                        validate_worker_decision(db, ticket, _binary_assessments(repaired.payload), live=repaired.mode == 'live',
-                                                 required_fields=required_fields)
-                        repair_audit['allowed_required_additions'] = sorted(required_fields - original.payload.keys())
-                        _check_repair_changes(_binary_assessments(original.payload), _binary_assessments(repaired.payload), exc.fields, required_fields)
-                finally:
-                    if not repair_id:
+                    if patch_error:
+                        raise patch_error
+                    result_item = apply_or_supplement(candidate)
+                    break
+                except WorkerFormatError as exc:
+                    db.conn.execute('UPDATE model_runs SET error=COALESCE(error,?) WHERE id=?',
+                                    ('worker validation: ' + str(exc), rid))
+                    db.conn.commit()
+                    if attempt == REPAIR_LIMIT:
+                        raise
+                    feedback = exc.feedback if patch_error is None else {**feedback, '': str(exc)}
+                    repair_mode = 'fields' if draft is not None else 'regenerate'
+                    repair_fields = [path for path in feedback if path]
+                    repair_audit = {'original_model_run_id': original_id, 'mode': repair_mode, 'fields': repair_fields,
+                                    'attempt': attempt + 1, 'validation_feedback': feedback}
+                    saved = (_stored_worker_result(db, role + ':format-repair', original_id=original_id,
+                                                   repair_attempt=attempt + 1) if resume else None)
+                    if saved and (not saved[1].error or _format_error(saved[1].error)):
+                        repair_id, repaired, _ = saved
+                    else:
+                        repaired = model.repair_review(dict(ticket), detail['evidence'], index, original, feedback,
+                                                       draft=draft)
                         repair_id = record_model(db, role + ':format-repair', repaired, repair=repair_audit)
-                    rid = repair_id
-                result_item = apply_or_supplement(repaired)
+                    rid, current = repair_id, repaired
+                    patch_error = None
+                    if repaired.error and not _format_error(repaired.error):
+                        raise ValueError(repaired.error)
+                    if draft is None:
+                        if isinstance(repaired.payload, dict) and not repaired.error:
+                            draft = repaired.payload
+                        candidate = repaired
+                    else:
+                        try:
+                            if repaired.error:
+                                raise ValueError(repaired.error)
+                            draft = apply_field_patches(draft, repaired.payload, repair_fields)
+                        except ValueError as error:
+                            patch_error = WorkerFormatError(str(error))
+                        candidate = replace(repaired, payload=draft, error=None)
             result_item.update(model_run_id=rid)
             if repair_id:
                 result_item.update(original_model_run_id=original_id, repair_mode=repair_mode, repair_fields=repair_fields)
@@ -946,7 +1018,8 @@ def refresh_handoff(db: Database, mid: str) -> dict[str, Any] | None:
 
 
 def create_handoff(db: Database, message: dict[str, Any]) -> dict[str, Any] | None:
-    with db.transaction():
+    # Reserve the writer before taking the snapshot used to construct the handoff.
+    with db.transaction(immediate=True):
         return _persist_handoff(db, message)
 
 

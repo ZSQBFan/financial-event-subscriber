@@ -11,7 +11,8 @@ from pathlib import Path
 from threading import Event
 
 from .db import Database, content_hash, now
-from .pipeline import (finish_intake, handoff_is_eligible, ingest_message, load_index, needs_tagger,
+from .object_tagging import load_tagger_index
+from .pipeline import (finish_intake, handoff_is_eligible, ingest_message, needs_tagger,
                        prepare_tagger, refresh_worker_handoff, stage_row, ticket_review_state)
 from .review_batch import ReviewCoordinator
 
@@ -127,7 +128,7 @@ class Pipeline:
                 conn.execute("UPDATE pipeline_inbox SET status='running',attempts=attempts+1,updated_at=? WHERE sequence=?",
                              (now(), row['sequence']))
             message = json.loads(row['payload_json'])
-            future = executor.submit(prepare_tagger, self.model, message, load_index(db)) if needs_tagger(db, message) else None
+            future = executor.submit(prepare_tagger, self.model, message, load_tagger_index(db, self.model)) if needs_tagger(db, message) else None
             self.intake_jobs.append((row, message, future))
         self.stats['peak_intake_jobs'] = max(self.stats['peak_intake_jobs'], len(self.intake_jobs))
         return bool(rows)

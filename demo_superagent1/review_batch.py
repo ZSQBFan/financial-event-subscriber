@@ -48,7 +48,11 @@ class Review:
 
 def _snapshot(db: Database, tid: str):
     detail = ticket_detail(db, tid)
-    index = load_index(db)
+    if detail['kind'] == 'object':
+        from .objects import load_object_index
+        index = load_object_index(db)
+    else:
+        index = load_index(db)
     for evidence in detail['evidence']:
         evidence['observed_tags'] = [row['tag_name'] for row in db.all(
             'SELECT mt.tag_name FROM message_tags mt JOIN tags t ON t.name=mt.tag_name '

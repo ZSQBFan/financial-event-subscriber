@@ -8,7 +8,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-SCHEMA = """
+TAG_COLUMNS = """(
+  name TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('entity','theme','asset','object')),
+  aliases_json TEXT NOT NULL DEFAULT '[]', one_liner TEXT NOT NULL DEFAULT '',
+  scope_hint TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'active',
+  created_by TEXT NOT NULL, created_at TEXT NOT NULL, source_proposal_id TEXT
+)"""
+
+SCHEMA = f"""
 PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS messages (
   id TEXT PRIMARY KEY, origin TEXT NOT NULL, etype TEXT NOT NULL,
@@ -16,12 +23,7 @@ CREATE TABLE IF NOT EXISTS messages (
   content_hash TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
   revision INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS tags (
-  name TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('entity','theme','asset')),
-  aliases_json TEXT NOT NULL DEFAULT '[]', one_liner TEXT NOT NULL DEFAULT '',
-  scope_hint TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'active',
-  created_by TEXT NOT NULL, created_at TEXT NOT NULL, source_proposal_id TEXT
-);
+CREATE TABLE IF NOT EXISTS tags {TAG_COLUMNS};
 CREATE TABLE IF NOT EXISTS tag_proposals (
   id TEXT PRIMARY KEY, proposed_name TEXT NOT NULL, kind TEXT NOT NULL,
   why TEXT NOT NULL, quote TEXT NOT NULL, source TEXT NOT NULL,
@@ -52,6 +54,35 @@ CREATE TABLE IF NOT EXISTS message_tags (
   source TEXT NOT NULL, why TEXT NOT NULL, quote TEXT NOT NULL,
   proposal_id TEXT, decision_id TEXT, PRIMARY KEY(message_id, tag_name)
 );
+CREATE TABLE IF NOT EXISTS object_nodes (
+  id TEXT PRIMARY KEY NOT NULL,
+  tag_name TEXT UNIQUE REFERENCES tags(name),
+  group_name TEXT,
+  group_scope_hint TEXT NOT NULL DEFAULT '', group_one_liner TEXT NOT NULL DEFAULT '',
+  created_by_decision_id TEXT,
+  CHECK ((tag_name IS NULL) != (group_name IS NULL)),
+  UNIQUE(id, tag_name)
+);
+CREATE TABLE IF NOT EXISTS object_edges (
+  child_id TEXT NOT NULL REFERENCES object_nodes(id),
+  parent_id TEXT NOT NULL REFERENCES object_nodes(id),
+  decision_id TEXT NOT NULL,
+  CHECK (child_id != parent_id),
+  PRIMARY KEY(child_id, parent_id)
+);
+CREATE INDEX IF NOT EXISTS idx_object_edges_parent ON object_edges(parent_id, child_id);
+CREATE INDEX IF NOT EXISTS idx_message_tags_tag ON message_tags(tag_name, message_id);
+CREATE TRIGGER IF NOT EXISTS object_edges_no_cycle BEFORE INSERT ON object_edges
+BEGIN
+  SELECT RAISE(ABORT, 'Object placement would create a cycle') WHERE EXISTS (
+    WITH RECURSIVE ancestors(id) AS (
+      SELECT NEW.parent_id
+      UNION
+      SELECT e.parent_id FROM object_edges e JOIN ancestors a ON e.child_id = a.id
+    )
+    SELECT 1 FROM ancestors WHERE id = NEW.child_id
+  );
+END;
 CREATE TABLE IF NOT EXISTS worker_decisions (
   id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL REFERENCES tickets(id), decision TEXT NOT NULL,
   action TEXT, tag_name TEXT, original_proposal TEXT NOT NULL, research_body TEXT NOT NULL,
@@ -160,10 +191,38 @@ class Database:
         self.conn = sqlite3.connect(self.path)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
+        self._migrate_tag_kind()
         self.conn.executescript(SCHEMA)
         self._migrate_existing()
         migrate_external_citations(self)
         self.conn.commit()
+
+    def _migrate_tag_kind(self) -> None:
+        def needs_upgrade() -> bool:
+            row = self.one("SELECT sql FROM sqlite_master WHERE type='table' AND name='tags'")
+            return row is not None and "'object'" not in row['sql']
+
+        if not needs_upgrade():
+            return
+        # Rebuild the CHECK constraint without renaming the referenced parent table.
+        self.conn.execute('PRAGMA foreign_keys = OFF')
+        try:
+            with self.transaction(immediate=True) as conn:
+                if not needs_upgrade():
+                    return
+                extras = self.all("""SELECT sql FROM sqlite_master WHERE tbl_name='tags'
+                    AND type IN ('index','trigger') AND sql IS NOT NULL""")
+                conn.execute(f'CREATE TABLE tags_kind_upgrade {TAG_COLUMNS}')
+                conn.execute('INSERT INTO tags_kind_upgrade(rowid, name, kind, aliases_json, one_liner, '
+                             'scope_hint, status, created_by, created_at, source_proposal_id) '
+                             'SELECT rowid, name, kind, aliases_json, one_liner, scope_hint, status, '
+                             'created_by, created_at, source_proposal_id FROM tags')
+                conn.execute('DROP TABLE tags')
+                conn.execute('ALTER TABLE tags_kind_upgrade RENAME TO tags')
+                for row in extras:
+                    conn.execute(row['sql'])
+        finally:
+            self.conn.execute('PRAGMA foreign_keys = ON')
 
     def _migrate_existing(self) -> None:
         # Existing MVP databases keep their rows; additive columns/tables make the

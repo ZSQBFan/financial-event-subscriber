@@ -10,6 +10,7 @@ from threading import Event
 from .db import Database
 from .durable_pipeline import coordinator_lock, enqueue, run_pipeline, sqlite_delivery
 from .model import ModelAdapter
+from .object_tagging import OBJECT_TAXONOMIES, DirectoryView
 from .pipeline import (apply_worker_decision, ingest_batch, ingest_message, list_pending_tickets, list_tags,
                        receive_handoff, search_tags, load_index,
                        record_model, review_pending, refresh_handoff)
@@ -19,11 +20,19 @@ def main() -> int:
     parser = argparse.ArgumentParser(description='Superagent-1 tag MVP')
     parser.add_argument('--db', default='demo_superagent1/artifacts/demo.sqlite')
     parser.add_argument('--mode', choices=['fake','live'], default='fake')
+    parser.add_argument('--taxonomy', choices=OBJECT_TAXONOMIES, default='hierarchical')
     sub = parser.add_subparsers(dest='cmd', required=True)
     p = sub.add_parser('ingest'); p.add_argument('jsonl')
     p.add_argument('--concurrency', type=int, help='override LLM_TAGGER_CONCURRENCY')
     sub.add_parser('tickets')
     p = sub.add_parser('tags'); p.add_argument('--search', default='')
+    p = sub.add_parser('objects', help='browse the object directory')
+    browse = p.add_mutually_exclusive_group()
+    browse.add_argument('--children', metavar='PARENT_ID', nargs='+')
+    browse.add_argument('--lookup', metavar='NAME', nargs='+')
+    p = sub.add_parser('object-history', help='read original messages for an object')
+    p.add_argument('object_id')
+    p.add_argument('--include-descendants', action='store_true')
     p = sub.add_parser('worker'); p.add_argument('ticket_id'); p.add_argument('decision_json')
     p = sub.add_parser('review', help='review pending tickets')
     p.add_argument('--retry-failed', action='store_true')
@@ -63,7 +72,7 @@ def main() -> int:
 
 
 def dispatch(args, db):
-    model = ModelAdapter(args.mode)
+    model = ModelAdapter(args.mode, taxonomy=getattr(args, 'taxonomy', 'hierarchical'))
     output, code = None, 0
     if args.cmd == 'enqueue':
         with Path(args.jsonl).open(encoding='utf-8') as source:
@@ -92,6 +101,25 @@ def dispatch(args, db):
             code = int(any(x['status'] in ('model_failed','route_failed','needs_review') for x in output))
         elif args.cmd == 'tickets': output = list_pending_tickets(db)
         elif args.cmd == 'tags': output = search_tags(db,args.search) if args.search else list_tags(db)
+        elif args.cmd == 'objects':
+            from .objects import load_object_index
+
+            directory = DirectoryView(load_object_index(db))
+            if args.children:
+                output = directory.invoke('object_children', {'parent_ids': args.children})
+            elif args.lookup:
+                output = directory.invoke('object_lookup', {'queries': args.lookup})
+            else:
+                output = {'root_objects': directory.roots()}
+            code = int('error' in output)
+        elif args.cmd == 'object-history':
+            from .objects import load_object_index, query_messages
+
+            directory = DirectoryView(load_object_index(db))
+            if args.object_id not in directory.by_id:
+                raise ValueError(f'unknown object: {args.object_id}')
+            output = {'object_id': args.object_id,
+                      'messages': query_messages(db, args.object_id, args.include_descendants)}
         elif args.cmd == 'worker': output = apply_worker_decision(db,args.ticket_id,json.loads(args.decision_json))
         elif args.cmd == 'review':
             output = review_pending(db, model, args.retry_failed, concurrency=args.concurrency)

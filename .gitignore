@@ -28,3 +28,8 @@ __pycache__/
 node_modules/
 *.orig
 *.swp
+
+# Local working copies and archives
+/archive/
+/.agents/
+/AGENTS.md

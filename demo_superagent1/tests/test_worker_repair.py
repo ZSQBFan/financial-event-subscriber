@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import unittest
-from pathlib import Path
 
 from demo_superagent1.tests.worker_fixtures import WorkerFixture
 from scripts.run_live import estimate, preflight, pricing
@@ -10,10 +9,16 @@ from scripts.run_live import estimate, preflight, pricing
 
 class WorkerRepairTests(WorkerFixture, unittest.TestCase):
     def test_fiscal_kind_conflict_stops_before_repair_or_commit(self):
-        audit = Path(__file__).resolve().parents[2] / 'artifacts/sa1-four-case-fixtures-20261120/fiscal-entity-audit.json'
-        original, repaired = [row['response']['payload'] for row in json.loads(audit.read_text())['model_runs']]
-        mid = original['citations'][0]['message_id']
-        tid = self.queue(mid, '美国联邦财政', original['citations'][0]['quote'], kind='entity')
+        mid = 'fiscal-synthetic'
+        quote = '美国联邦财政公布本季收支。'
+        tid = self.queue(mid, '美国联邦财政', quote, kind='entity')
+        original = self.decision(
+            decision='approve_with_changes', change='rename', tag_name='美国联邦预算',
+            scope_hint={'include': '联邦预算收支'}, research_body='将候选理解为联邦预算议题。',
+            citations=[{'message_id': mid, 'quote': quote}],
+            external_citations=[{'source_url': 'https://example.test/fiscal', 'quote': 'Federal budget statement'}],
+        )
+        repaired = {**original, 'scope_hint': '美国联邦预算收支'}
         protocol = 'openai-responses'
         results, sent = self.run_worker(iter(self.reply(protocol, decision=d) for d in (original, repaired)), protocol)
         self.assertEqual((results[0].get('status'), len(sent)), ('failed', 1))
@@ -28,7 +33,7 @@ class WorkerRepairTests(WorkerFixture, unittest.TestCase):
             self.assertEqual(self.db.one(f'SELECT count(*) FROM {table}')[0], 0, table)
         self.assertEqual(self.db.one("SELECT count(*) FROM handoffs WHERE status='ready'")[0], 0)
         self.assertEqual(self.db.one('SELECT status FROM tag_proposals')[0], 'pending')
-        valid = {**original, 'decision': 'approve', 'tag_name': '美国联邦财政', 'kind': 'entity',
+        valid = {**repaired, 'decision': 'approve', 'tag_name': '美国联邦财政', 'kind': 'entity',
                  'aliases': [], 'research_body': '联邦财政主体的预算消息。'}
         del valid['change']
         retried, sent = self.run_worker(iter([self.reply(protocol, decision=valid)]), protocol, retry_failed=True)
@@ -42,7 +47,8 @@ class WorkerRepairTests(WorkerFixture, unittest.TestCase):
         reply = self.reply
         results, sent = self.run_worker(iter([
             reply('openai-chat', tool=('web_fetch', {'url': citation['source_url']})),
-            reply('openai-chat', decision=bad), reply('openai-chat', decision=valid)]))
+            reply('openai-chat', decision=bad),
+            reply('openai-chat', decision={'patches': [{'path': '/scope_hint', 'value': valid['scope_hint']}]})]))
         self.assertEqual(results[0]['action'], 'new')
         self.assertIn('{"scope_hint":"命中住房分项对通胀的贡献，排除单个楼盘的价格变化。","aliases":[]}', sent[0]['messages'][0]['content'])
         context = json.loads(sent[-1]['messages'][1]['content'].split('\n', 1)[1])
@@ -54,22 +60,23 @@ class WorkerRepairTests(WorkerFixture, unittest.TestCase):
         self.assertEqual(self.db.one('SELECT status FROM tickets WHERE id=?', (tid,))[0], 'completed')
         self.assertEqual(self.db.one('SELECT verified FROM external_citations')[0], 0)
 
-    def test_a_two_invalid_responses_leave_next_ticket_runnable(self):
+    def test_worker_exhaustion_leaves_next_ticket_runnable(self):
         bad_id = self.queue('bad', '住房分项贡献', 'Shelter contributed to inflation')
         good_id = self.queue('good', '另一主题', 'Separate event')
         bad = self.decision(scope_hint={'include': 'shelter'}, aliases=['住房贡献'])
-        broken_repair = self.decision(scope_hint=['shelter'], aliases=['住房贡献'])
+        broken_repair = {'patches': [{'path': '/scope_hint', 'value': ['shelter']}]}
         good = self.decision(external_citations=[{'source_url': 'https://example.test/def', 'quote': 'Independent definition'}])
-        results, sent = self.run_worker(iter(self.reply('openai-chat', decision=value) for value in (bad, broken_repair, good)))
+        values = [bad, *[broken_repair] * 3, good]
+        results, sent = self.run_worker(iter(self.reply('openai-chat', decision=value) for value in values))
         self.assertEqual([r['ticket_id'] for r in results], [bad_id, good_id])
-        self.assertEqual(len(sent), 3)
+        self.assertEqual(len(sent), 5)
         self.assertEqual(results[0]['status'], 'failed')
         self.assertEqual(results[1]['action'], 'new')
         failure = self.db.one('SELECT status,research_body,decision_json FROM tickets WHERE id=?', (bad_id,))
         self.assertEqual(failure['status'], 'failed')
         self.assertIn('scope_hint', failure['research_body'])
         runs = self.db.all('SELECT response_json,error FROM model_runs WHERE role LIKE ? ORDER BY created_at', (f'worker:{bad_id}%',))
-        self.assertEqual([json.loads(row['response_json'])['payload'] for row in runs], [bad, broken_repair])
+        self.assertEqual([json.loads(row['response_json'])['payload'] for row in runs], [bad, *[broken_repair] * 3])
         self.assertTrue(all('scope_hint' in row['error'] for row in runs))
         self.assertEqual([tuple(r) for r in self.db.all('SELECT name,aliases_json FROM tags')], [('另一主题', '[]')])
         self.assertEqual([tuple(r) for r in self.db.all('SELECT message_id,tag_name FROM message_tags')], [('good', '另一主题')])

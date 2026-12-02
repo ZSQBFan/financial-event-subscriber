@@ -130,7 +130,7 @@ class WorkerMaterialTests(unittest.TestCase):
     def test_transport_retries_only_supplement_after_one_format_repair(self):
         tid = self.queue()
         first = self.approve(scope_hint={})
-        fixed = self.approve()
+        fixed = {'patches': [{'path': '/scope_hint', 'value': self.approve()['scope_hint']}]}
         supplement = {'external_citations': [self.material], 'research_support': 'It defines fiscal deficit.'}
         result, sent, fetches = self.run_review([first, fixed, TimeoutError('read timeout'),
                                                 ConnectionResetError('connection reset'), TimeoutError('read timeout'), supplement])

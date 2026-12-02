@@ -17,7 +17,7 @@ class WorkerContractTests(HousingWorkerFixture, unittest.TestCase):
         def replies():
             yield self.chat(bad)
             self.assertEqual(self.counts(), [0, 0, 0, 0])
-            yield self.chat(valid)
+            yield self.chat({'patches': [{'path': '/message_assessments', 'value': valid['message_assessments']}]})
 
         outcomes, sent = self.run_worker(replies())
         self.assertEqual(outcomes[0]['action'], 'new')
@@ -34,10 +34,10 @@ class WorkerContractTests(HousingWorkerFixture, unittest.TestCase):
         self.queue('next', '后续工单', 'Independent item')
         first, second = self.assessments()
         bad = self.valid(message_assessments=[first, first, {**second, 'message_id': 'elsewhere'}])
-        repaired = self.valid(message_assessments=[first])
+        repaired = {'patches': [{'path': '/message_assessments/2/message_id', 'value': 'elsewhere'}]}
         following = {**self.valid(), 'tag_name': '后续工单', 'citations': []}
-        outcomes, sent = self.run_worker(iter(map(self.chat, (bad, repaired, following))))
-        self.assertEqual(len(sent), 3)
+        outcomes, sent = self.run_worker(iter(map(self.chat, [bad, *[repaired] * 3, following])))
+        self.assertEqual(len(sent), 5)
         self.assertEqual(outcomes[0]['status'], 'failed')
         self.assertIn('message_assessments', outcomes[0]['error'])
         failure = json.loads(self.db.one('SELECT decision_json FROM tickets WHERE id=?', (tid,))[0])
@@ -52,7 +52,7 @@ class WorkerContractTests(HousingWorkerFixture, unittest.TestCase):
     def test_rename_and_merge_require_multi_message_assessments(self):
         self.queue_housing()
         rename = {**self.valid(), 'decision': 'approve_with_changes', 'change': 'rename', 'tag_name': '住房对通胀贡献'}
-        outcomes, sent = self.run_worker(iter(map(self.chat, (rename, {**rename, 'message_assessments': self.assessments()}))))
+        outcomes, sent = self.run_worker(iter(map(self.chat, (rename, {'patches': [{'path': '/message_assessments', 'value': self.assessments()}]}))))
         self.assertEqual(len(sent), 2)
         self.assertEqual(outcomes[0]['tag_name'], '住房对通胀贡献')
         self.assertEqual(self.queue('rent', '租金推动通胀', 'Rent rose in the CPI'),
@@ -61,7 +61,7 @@ class WorkerContractTests(HousingWorkerFixture, unittest.TestCase):
                  'merge_to_existing': '住房对通胀贡献', 'citations': []}
         assessments = [{'message_id': 'rent', 'applicability': 'applies', 'reason': 'CPI rent component'},
                        {'message_id': 'lease', 'applicability': 'does_not_apply', 'reason': 'Single contract'}]
-        outcomes, sent = self.run_worker(iter(map(self.chat, (merge, {**merge, 'message_assessments': assessments}))))
+        outcomes, sent = self.run_worker(iter(map(self.chat, (merge, {'patches': [{'path': '/message_assessments', 'value': assessments}]}))))
         self.assertEqual(len(sent), 2)
         self.assertEqual(outcomes[0]['action'], 'merge')
         self.assertEqual([tuple(row) for row in self.db.all('SELECT message_id,tag_name FROM message_tags ORDER BY message_id')],
@@ -82,7 +82,7 @@ class WorkerContractTests(HousingWorkerFixture, unittest.TestCase):
         self.queue_housing()
         first, second = self.assessments()
         bad = self.valid(message_assessments=[first])
-        corrected = self.valid(message_assessments=[second, first])
+        corrected = {'patches': [{'path': '/message_assessments/1', 'value': second}]}
         outcomes, sent = self.run_worker(iter(map(self.chat, (bad, corrected))))
         self.assertEqual(len(sent), 2)
         self.assertEqual(outcomes[0].get('action'), 'new')
@@ -92,11 +92,12 @@ class WorkerContractTests(HousingWorkerFixture, unittest.TestCase):
         tid = self.queue_housing()
         valid = self.valid(message_assessments=self.assessments())
         bad = {**valid, 'scope_hint': {'include': 'CPI'}}
-        outcomes, sent = self.run_worker(iter(map(self.chat, (bad, valid))))
+        fixed = {'patches': [{'path': '/scope_hint', 'value': valid['scope_hint']}]}
+        outcomes, sent = self.run_worker(iter(map(self.chat, (bad, fixed))))
         self.assertEqual(outcomes[0]['action'], 'new')
         context = json.loads(sent[1]['messages'][1]['content'].split('\n', 1)[1])
         self.assertEqual(context['repair_mode'], 'fields')
-        self.assertEqual(context['repair_fields'], ['scope_hint'])
+        self.assertEqual(context['repair_fields'], ['/scope_hint'])
         self.assertEqual(json.loads(self.db.one('SELECT decision_json FROM tickets WHERE id=?', (tid,))[0]), valid)
 
     def test_format_repair_cannot_rewrite_valid_fields(self):
@@ -107,16 +108,20 @@ class WorkerContractTests(HousingWorkerFixture, unittest.TestCase):
             with self.subTest(field=changed):
                 valid = self.valid(message_assessments=self.assessments())
                 bad = {**valid, 'scope_hint': {'include': 'CPI'}}
-                fixed = {**valid, changed: value}
-                outcomes, sent = self.run_worker(iter(map(self.chat, (bad, fixed))), retry_failed=True)
-                self.assertEqual(len(sent), 2)
+                replacement = {**valid, changed: value}
+                fixed = {'patches': [{'path': '/' + changed, 'value': value}]}
+                outcomes, sent = self.run_worker(iter(map(self.chat, (bad, replacement, fixed, fixed))), retry_failed=True)
+                self.assertEqual(len(sent), 4)
                 self.assertEqual(outcomes[0]['status'], 'failed')
-                self.assertIn(changed, outcomes[0]['error'])
+                self.assertIn('/' + changed, outcomes[0]['error'])
                 failure = json.loads(self.db.one('SELECT decision_json FROM tickets WHERE id=?', (tid,))[0])
                 self.assertEqual(failure['failure_kind'], 'format')
                 audits = [json.loads(self.db.one('SELECT response_json FROM model_runs WHERE id=?', (failure[key],))[0])['payload']
                           for key in ('original_model_run_id', 'repair_model_run_id')]
                 self.assertEqual(audits, [bad, fixed])
+                repair_rows = self.db.all('SELECT error FROM model_runs WHERE role=? ORDER BY rowid DESC LIMIT 3',
+                                          (f'worker:{tid}:format-repair',))
+                self.assertIn('only a patches array', repair_rows[-1]['error'])
                 self.assertEqual(self.counts(), [0, 0, 0, 0])
 
     def test_unparseable_first_response_allows_structured_regeneration(self):

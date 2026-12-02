@@ -15,37 +15,62 @@ from demo_superagent1.tests.worker_fixtures import HousingWorkerFixture
 
 
 class MultiFieldRepairTests(HousingWorkerFixture, unittest.TestCase):
+    def test_regeneration_and_invalid_patch_share_worker_repair_budget(self):
+        tid = self.queue_housing()
+        first, second = self.assessments()
+        valid = self.valid(message_assessments=[first, second])
+        draft = {**valid, 'message_assessments': [first, {**second, 'applicability': 'maybe'}]}
+        path = '/message_assessments/1/applicability'
+        unauthorized = {'patches': [{'path': path, 'value': second['applicability']},
+                                    {'path': '/research_body', 'value': 'Rewritten research'}]}
+        authorized = {'patches': [{'path': path, 'value': second['applicability']}]}
+        outcomes, sent = self.run_worker(iter(map(self.chat, ([], draft, unauthorized, authorized))))
+        self.assertEqual(outcomes[0].get('action'), 'new', outcomes)
+        self.assertEqual(len(sent), 4)
+        contexts = [json.loads(request['messages'][1]['content'].split('\n', 1)[1]) for request in sent[1:]]
+        self.assertEqual([c['repair_mode'] for c in contexts], ['regenerate', 'fields', 'fields'])
+        self.assertEqual(contexts[-1]['original_decision'], draft)
+        self.assertEqual(contexts[-1]['repair_fields'], [path])
+        self.assertIn('/research_body', contexts[-1]['validation_feedback'][''])
+        self.assertTrue(all('tools' not in request for request in sent[1:]))
+        self.assertEqual(json.loads(self.db.one('SELECT decision_json FROM tickets WHERE id=?', (tid,))[0]), valid)
+        self.assertEqual(self.counts(), [1, 1, 1, 1])
+
     def test_invalid_action_and_scope_are_repaired_together(self):
         tid = self.queue('cpi', '住房分项贡献', 'Shelter pushed CPI higher')
         valid = self.valid()
         bad = {**valid, 'decision': 'approved', 'scope_hint': {'include': 'CPI'}}
-        outcomes, sent = self.run_worker(iter(map(self.chat, (bad, valid))))
+        patches = {'patches': [{'path': '/' + key, 'value': valid[key]} for key in ('decision', 'scope_hint')]}
+        outcomes, sent = self.run_worker(iter(map(self.chat, (bad, patches))))
         self.assertEqual(outcomes[0].get('action'), 'new', outcomes)
         self.assertEqual(len(sent), 2)
         self.assertNotIn('tools', sent[1])
         context = json.loads(sent[1]['messages'][1]['content'].split('\n', 1)[1])
-        self.assertEqual(set(context['repair_fields']), {'decision', 'scope_hint'})
+        self.assertEqual(set(context['repair_fields']), {'/decision', '/scope_hint'})
         self.assertEqual(context['original_decision'], bad)
-        self.assertIn('scope_hint 期望非空字符串，实际为对象', context['validation_feedback'])
+        self.assertIn('scope_hint 期望非空字符串，实际为对象', context['validation_feedback']['/scope_hint'])
         self.assertEqual(tuple(self.db.one('SELECT scope_hint,typeof(scope_hint) FROM tags')), (valid['scope_hint'], 'text'))
         self.assertEqual(self.db.one('SELECT status FROM tickets WHERE id=?', (tid,))[0], 'completed')
         self.assertEqual(self.counts(), [1, 1, 1, 1])
         audit = json.loads(self.db.one('SELECT response_json FROM model_runs WHERE id=?', (outcomes[0]['model_run_id'],))[0])
-        self.assertEqual(set(audit['repair']['fields']), {'decision', 'scope_hint'})
-        self.assertEqual(audit['payload'], valid)
+        self.assertEqual(set(audit['repair']['fields']), {'/decision', '/scope_hint'})
+        self.assertEqual(audit['payload'], patches)
+        self.assertEqual(json.loads(self.db.one('SELECT decision_json FROM tickets WHERE id=?', (tid,))[0]), valid)
 
     def test_final_action_can_add_only_newly_required_fields(self):
         self.queue('cpi', '住房分项贡献', 'Shelter pushed CPI higher')
         valid = self.valid()
         bad = {**valid, 'decision': 'approved', 'aliases': {'别名': '住房贡献'}}
         del bad['one_liner']
-        outcomes, sent = self.run_worker(iter(map(self.chat, (bad, {**valid, 'merge_to_existing': 'Extra field'}))))
-        self.assertEqual(outcomes[0]['status'], 'failed')
-        self.assertIn('merge_to_existing: <missing>', outcomes[0]['error'])
-        context = json.loads(sent[1]['messages'][1]['content'].split('\n', 1)[1])
-        self.assertEqual(set(context['repair_fields']), {'decision', 'aliases'})
-        outcomes, _ = self.run_worker(iter(map(self.chat, (bad, valid))), retry_failed=True)
+        refused = {'patches': [{'path': '/merge_to_existing', 'value': 'Extra field'}]}
+        action = {'patches': [{'path': '/' + key, 'value': valid[key]} for key in ('decision', 'aliases')]}
+        definition = {'patches': [{'path': '/one_liner', 'value': valid['one_liner']}]}
+        outcomes, sent = self.run_worker(iter(map(self.chat, (bad, refused, action, definition))))
         self.assertEqual(outcomes[0]['action'], 'new')
+        contexts = [json.loads(request['messages'][1]['content'].split('\n', 1)[1]) for request in sent[1:]]
+        self.assertEqual(set(contexts[0]['repair_fields']), {'/decision', '/aliases'})
+        self.assertIn('/merge_to_existing', contexts[1]['validation_feedback'][''])
+        self.assertEqual(contexts[2]['repair_fields'], ['/one_liner'])
 
     def test_valid_decision_and_target_are_locked_and_queue_continues(self):
         for override, field in [({'decision': 'reject'}, 'decision'), ({'tag_name': 'Different target'}, 'tag_name')]:
@@ -55,20 +80,21 @@ class MultiFieldRepairTests(HousingWorkerFixture, unittest.TestCase):
                 self.queue('next-' + field, '后续-' + field, 'Independent item')
                 valid = {**self.valid(), 'tag_name': name, 'citations': []}
                 bad = {**valid, 'scope_hint': {'include': 'CPI'}}
-                fixed = {**valid, **override}
+                fixed = {'patches': [{'path': '/' + field, 'value': override[field]}]}
                 before = self.counts()
 
                 def replies():
                     yield self.chat(bad)
-                    yield self.chat(fixed)
-                    self.assertEqual(self.counts(), before)
+                    for _ in range(3):
+                        yield self.chat(fixed)
+                        self.assertEqual(self.counts(), before)
                     yield self.chat({**valid, 'tag_name': '后续-' + field})
 
                 outcomes, sent = self.run_worker(replies())
-                self.assertEqual(len(sent), 3)
+                self.assertEqual(len(sent), 5)
                 self.assertEqual((outcomes[0]['status'], outcomes[1]['action']), ('failed', 'new'))
-                self.assertIn(field + ':', outcomes[0]['error'])
-                self.assertEqual(outcomes[0]['repair_fields'], ['scope_hint'])
+                self.assertIn('/' + field, outcomes[0]['error'])
+                self.assertEqual(outcomes[0]['repair_fields'], ['/scope_hint'])
                 self.assertEqual(self.db.one('SELECT status FROM tickets WHERE id=?', (tid,))[0], 'failed')
 
     def test_nested_repair_protects_valid_siblings(self):
@@ -76,12 +102,14 @@ class MultiFieldRepairTests(HousingWorkerFixture, unittest.TestCase):
         first, second = self.assessments()
         valid = self.valid(message_assessments=[first, second])
         bad = {**valid, 'decision': 'approved', 'message_assessments': [first, {**second, 'applicability': 'maybe'}]}
-        changed = {**valid, 'message_assessments': [first, {**second, 'reason': 'Guessed an alternative reason'}]}
-        outcomes, _ = self.run_worker(iter(map(self.chat, (bad, changed))))
+        changed = {'patches': [{'path': '/message_assessments/1/reason', 'value': 'Guessed an alternative reason'}]}
+        outcomes, _ = self.run_worker(iter(map(self.chat, [bad, *[changed] * 3])))
         self.assertEqual(outcomes[0]['status'], 'failed')
-        self.assertIn('message_assessments[1].reason', outcomes[0]['error'])
+        self.assertIn('/message_assessments/1/reason', outcomes[0]['error'])
         self.assertEqual(self.counts(), [0, 0, 0, 0])
-        outcomes, _ = self.run_worker(iter(map(self.chat, (bad, valid))), retry_failed=True)
+        corrected = {'patches': [{'path': '/decision', 'value': valid['decision']},
+                                 {'path': '/message_assessments/1/applicability', 'value': second['applicability']}]}
+        outcomes, _ = self.run_worker(iter(map(self.chat, (bad, corrected))), retry_failed=True)
         self.assertEqual(outcomes[0]['action'], 'new')
         self.assertEqual(self.db.one('SELECT status FROM tickets WHERE id=?', (tid,))[0], 'completed')
 
@@ -90,14 +118,15 @@ class MultiFieldRepairTests(HousingWorkerFixture, unittest.TestCase):
         first, second = self.assessments()
         bad = self.valid(message_assessments=[first, {**second, 'message_id': first['message_id']}])
         for override in ({'applicability': 'applies'}, {'reason': 'Different reason'}):
-            fixed = self.valid(message_assessments=[first, {**second, **override}])
-            outcomes, _ = self.run_worker(iter(map(self.chat, (bad, fixed))), retry_failed=True)
+            field, value = next(iter(override.items()))
+            fixed = {'patches': [{'path': '/message_assessments/1/' + field, 'value': value}]}
+            outcomes, _ = self.run_worker(iter(map(self.chat, [bad, *[fixed] * 3])), retry_failed=True)
             self.assertEqual(outcomes[0].get('status'), 'failed', outcomes)
-            self.assertIn('format repair changed valid fields', outcomes[0]['error'])
+            self.assertIn('/message_assessments/1/' + field, outcomes[0]['error'])
             self.assertEqual(self.counts(), [0, 0, 0, 0])
             self.assertIsNone(self.db.one("SELECT 1 FROM handoffs WHERE status='ready'"))
-        valid = self.valid(message_assessments=[second, first])
-        outcomes, _ = self.run_worker(iter(map(self.chat, (bad, valid))), retry_failed=True)
+        fixed = {'patches': [{'path': '/message_assessments/1/message_id', 'value': second['message_id']}]}
+        outcomes, _ = self.run_worker(iter(map(self.chat, (bad, fixed))), retry_failed=True)
         self.assertEqual(outcomes[0]['action'], 'new')
         self.assertEqual([r[0] for r in self.db.all('SELECT message_id FROM message_tags')], ['cpi'])
         self.assertEqual([r[0] for r in self.db.all("SELECT message_id FROM handoffs WHERE status='ready'")], ['cpi'])
@@ -105,13 +134,13 @@ class MultiFieldRepairTests(HousingWorkerFixture, unittest.TestCase):
     def test_corrected_nested_message_id_preserves_its_other_values(self):
         self.queue_housing()
         first, second = self.assessments()
-        valid = self.valid(message_assessments=[first, second])
-        bad = {**valid, 'message_assessments': [{**second, 'message_id': 'foreign'}, first]}
-        changed = {**valid, 'message_assessments': [first, {**second, 'reason': 'Changed a valid value'}]}
-        outcomes, _ = self.run_worker(iter(map(self.chat, (bad, changed))))
+        bad = self.valid(message_assessments=[{**second, 'message_id': 'foreign'}, first])
+        changed = {'patches': [{'path': '/message_assessments/0/reason', 'value': 'Changed a valid value'}]}
+        outcomes, _ = self.run_worker(iter(map(self.chat, [bad, *[changed] * 3])))
         self.assertEqual(outcomes[0]['status'], 'failed')
-        self.assertIn('message_assessments[0]', outcomes[0]['error'])
-        outcomes, _ = self.run_worker(iter(map(self.chat, (bad, valid))), retry_failed=True)
+        self.assertIn('/message_assessments/0/reason', outcomes[0]['error'])
+        corrected = {'patches': [{'path': '/message_assessments/0/message_id', 'value': second['message_id']}]}
+        outcomes, _ = self.run_worker(iter(map(self.chat, (bad, corrected))), retry_failed=True)
         self.assertEqual(outcomes[0]['action'], 'new')
 
 
