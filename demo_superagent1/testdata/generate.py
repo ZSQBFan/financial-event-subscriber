@@ -108,7 +108,7 @@ def annotations():
             yield f"sim-{short_id}", case
 
 
-def main():
+def build_fixture():
     sources = (sim_source_a, sim_source_b, sim_source_c)
     messages = sorted((row for source in sources for row in source.messages()),
                       key=lambda row: (row["published_at"], row["message_id"]))
@@ -116,13 +116,17 @@ def main():
     cases = dict(annotations())
     if len(ids) != len(set(ids)) or set(ids) != set(cases):
         raise ValueError("Message IDs must be unique and have exactly one annotation each")
-    manifest = {message_id: cases[message_id] for message_id in ids}
+    return messages, {message_id: cases[message_id] for message_id in ids}
+
+
+def main():
+    messages, manifest = build_fixture()
     out = Path(__file__).resolve().parent
     (out / "messages.jsonl").write_bytes(jsonl(messages).encode("utf-8"))
     (out / "manifest.json").write_bytes((json.dumps(manifest, indent=2) + "\n").encode("utf-8"))
     counts = Counter(row["source"] for row in messages)
     source_counts = ", ".join(f"{source}={count}" for source, count in sorted(counts.items()))
-    print(f"Generated {len(ids)} synthetic messages ({source_counts}) and {len(manifest)} annotations")
+    print(f"Generated {len(messages)} synthetic messages ({source_counts}) and {len(manifest)} annotations")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 """Ticket-scoped lookup of messages previously assigned to a tag or intersection."""
 from .db import Database
+from .output_repair import pointer, string_list_errors
 
 HISTORY_TOOL = {'type': 'function', 'function': {
     'name': 'tag_history',
@@ -10,14 +11,15 @@ HISTORY_TOOL = {'type': 'function', 'function': {
 
 
 def tag_history(db: Database, ticket_id: str, tag_names) -> dict:
-    if not isinstance(tag_names, list) or not 1 <= len(tag_names) <= 8 or not all(
-            isinstance(tag, str) and tag.strip() for tag in tag_names):
-        return {'error': 'tag_names must contain 1 to 8 canonical tag names'}
+    if errors := string_list_errors('tag_names', tag_names, 8):
+        return {'error': '。'.join(errors)}
     names = list(dict.fromkeys(tag_names))
     marks = ','.join('?' for _ in names)
     known = {row['name'] for row in db.all(f"SELECT name FROM tags WHERE status='active' AND name IN ({marks})", names)}
     if unknown := sorted(set(names) - known):
-        return {'error': 'Unknown or inactive tag', 'unknown_tags': unknown}
+        return {'error': '。'.join(f'{pointer("tag_names", i)} 的 {tag!r} 不在有效目录中，请使用 full_tag_index 中的规范名'
+                                  for i, tag in enumerate(tag_names) if tag in unknown),
+                'unknown_tags': unknown}
     rows = db.all(f'''SELECT m.id AS message_id, m.origin, substr(m.title,1,250) AS title,
         substr(m.body,1,750) AS excerpt, count(*) OVER () AS total
         FROM message_tags mt JOIN messages m ON m.id=mt.message_id

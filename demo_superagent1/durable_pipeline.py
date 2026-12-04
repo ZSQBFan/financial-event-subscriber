@@ -83,6 +83,13 @@ def _recover(db, retry_failed):
             conn.execute(f"UPDATE {table} SET status='queued' WHERE status='running'")
             if retry_failed:
                 conn.execute(f"UPDATE {table} SET status='queued',attempts=0,error=NULL WHERE status='failed'")
+        # Reconcile old projections that treated terminal failures as open reviews.
+        conn.execute("""INSERT OR IGNORE INTO handoff_refresh_queue(message_id)
+                        SELECT m.id FROM messages m WHERE m.status='waiting_review'
+                        AND EXISTS (SELECT 1 FROM ticket_evidence e JOIN tickets t ON t.id=e.ticket_id
+                                    WHERE e.message_id=m.id AND t.status='failed')
+                        AND NOT EXISTS (SELECT 1 FROM ticket_evidence e JOIN tickets t ON t.id=e.ticket_id
+                                        WHERE e.message_id=m.id AND t.status IN ('queued','running'))""")
         conn.execute('''INSERT OR IGNORE INTO handoff_delivery(event_id,status,updated_at)
                         SELECT h.event_id, 'queued', h.created_at FROM handoffs h WHERE h.status='ready' ''')
 
@@ -281,8 +288,8 @@ def run_pipeline(db: Database, model, deliver, *, taggers=None, reviewers=None, 
                  retry_failed=False, watch=False, batch_ordered=False, stop=None, poll_interval=0.1):
     if watch and batch_ordered:
         raise ValueError('batch ordering requires a finite drain')
-    taggers = int(os.getenv('LLM_TAGGER_CONCURRENCY', '2')) if taggers is None else taggers
-    reviewers = int(os.getenv('LLM_REVIEW_CONCURRENCY', '2')) if reviewers is None else reviewers
+    taggers = int(os.getenv('LLM_TAGGER_CONCURRENCY', '4')) if taggers is None else taggers
+    reviewers = int(os.getenv('LLM_REVIEW_CONCURRENCY', '4')) if reviewers is None else reviewers
     if min(taggers, reviewers, delivery_limit) < 1 or poll_interval <= 0:
         raise ValueError('worker limits and poll interval must be positive')
     if db.path == ':memory:':

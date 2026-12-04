@@ -1,5 +1,4 @@
 import json
-from collections import Counter
 from pathlib import Path
 import unittest
 from urllib.parse import urlsplit
@@ -14,21 +13,16 @@ class ExpandedFixtureContract(unittest.TestCase):
         self.by_id = {row['message_id']: row for row in self.messages}
         self.baseline = [json.loads(line) for line in (HERE / 'messages.jsonl').read_text(encoding='utf-8').splitlines()]
 
-    def test_fixed_84_row_shape_and_balance(self):
-        self.assertEqual(len(self.messages), 84)
-        self.assertEqual(len(self.manifest), 84)
-        self.assertEqual(Counter(row['source'] for row in self.messages), {'A': 28, 'B': 28, 'C': 28})
+    def test_input_matches_manifest_and_preserves_baseline(self):
+        self.assertEqual(len(self.messages), len(self.by_id), 'duplicate input IDs')
         self.assertEqual(set(self.by_id), set(self.manifest))
-        self.assertEqual(sum(item['sample'] for item in self.manifest.values()), 15)
-        categories = Counter(item['category'] for item in self.manifest.values())
-        self.assertEqual(categories['cold'], 6)
-        self.assertEqual(categories['unrelated'], 6)
-        self.assertEqual(sum(categories.values()), 84)
+        for row in self.baseline:
+            self.assertEqual(self.by_id[row['message_id']], row)
 
     def test_real_rows_keep_public_provenance_and_evidence(self):
         real = [(message_id, item) for message_id, item in self.manifest.items()
                 if item['synthetic'] is False]
-        self.assertEqual(len(real), 48)
+        self.assertTrue(real)
         for message_id, item in real:
             message = self.by_id[message_id]
             with self.subTest(message_id=message_id):

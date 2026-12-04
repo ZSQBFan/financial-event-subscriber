@@ -12,8 +12,7 @@ from .durable_pipeline import coordinator_lock, enqueue, run_pipeline, sqlite_de
 from .model import ModelAdapter
 from .object_tagging import OBJECT_TAXONOMIES, DirectoryView
 from .pipeline import (apply_worker_decision, ingest_batch, ingest_message, list_pending_tickets, list_tags,
-                       receive_handoff, search_tags, load_index,
-                       record_model, review_pending, refresh_handoff)
+                       receive_handoff, search_tags, review_pending, refresh_handoff)
 
 
 def main() -> int:
@@ -38,7 +37,6 @@ def main() -> int:
     p.add_argument('--retry-failed', action='store_true')
     p.add_argument('--concurrency', type=int, help='override LLM_REVIEW_CONCURRENCY')
     p.add_argument('--retry-unresolved', action='store_true', help=argparse.SUPPRESS)
-    p = sub.add_parser('decide'); p.add_argument('ticket_id')
     p = sub.add_parser('receipt'); p.add_argument('event_id')
     p = sub.add_parser('export'); p.add_argument('output')
     sub.add_parser('recover', help='resume intake and rebuild handoffs')
@@ -57,7 +55,7 @@ def main() -> int:
     output, code, db = None, 0, None
     with ExitStack() as stack:
         try:
-            if args.cmd in {'ingest', 'worker', 'review', 'decide', 'receipt', 'recover'}:
+            if args.cmd in {'ingest', 'worker', 'review', 'receipt', 'recover'}:
                 stack.enter_context(coordinator_lock(args.db))
             db = Database(args.db)
             stack.callback(db.close)
@@ -124,11 +122,6 @@ def dispatch(args, db):
         elif args.cmd == 'review':
             output = review_pending(db, model, args.retry_failed, concurrency=args.concurrency)
             code = int(any(x.get('status') == 'failed' for x in output))
-        elif args.cmd == 'decide':
-            ticket = db.one('SELECT * FROM tickets WHERE id=?',(args.ticket_id,))
-            if not ticket: raise ValueError(f'unknown ticket: {args.ticket_id}')
-            result = model.decide_attach_or_new(dict(ticket),load_index(db)); record_model(db,'existing-tag-decision',result)
-            output = {'ticket_id':args.ticket_id,'payload':result.payload,'mode':result.mode,'error':result.error}; code = int(bool(result.error))
         elif args.cmd == 'receipt': output = receive_handoff(db,args.event_id)
         elif args.cmd == 'recover':
             rows = db.all("SELECT * FROM messages WHERE status IN ('failed','needs_review') ORDER BY created_at")

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 
-from .output_repair import pointer
+from .output_repair import MISSING, describe_value, pointer, string_list_errors
 
 OBJECT_TAXONOMIES = ('hierarchical', 'hierarchical-full')
 
@@ -54,10 +54,10 @@ class DirectoryView:
         keys = {'object_children': 'parent_ids', 'object_lookup': 'queries'}
         if name not in keys:
             return {'error': f'unknown directory tool: {name}'}
-        values = args.get(keys[name])
-        if (not isinstance(values, list) or not 1 <= len(values) <= 12
-                or any(not isinstance(value, str) or not value.strip() for value in values)):
-            return {'error': f'{keys[name]} must contain 1–12 nonempty strings'}
+        key = keys[name]
+        values = args.get(key, MISSING)
+        if errors := string_list_errors(key, values, 12):
+            return {'error': '。'.join(errors)}
         if name == 'object_lookup':
             return {'matches': {value: self.lookup(value) for value in dict.fromkeys(values)}}
         return {'children': {value: self.children.get(value, []) for value in dict.fromkeys(values)
@@ -82,17 +82,26 @@ def gate_objects(message, payload, index, *, feedback=None, visible_ids=None):
     tags, proposals, errors = [], [], []
 
     def invalid(parts, reason):
-        errors.append(reason)
+        location = pointer(*parts)
+        errors.append(f'{location or "根节点"} {reason}')
         if feedback is not None:
-            feedback[pointer(*parts)] = reason
+            feedback[location] = reason
+
+    def check_quote(item, path):
+        if valid_quote(message, item.get('quote')):
+            return True
+        value = item.get('quote', MISSING)
+        invalid((*path, 'quote'), f'收到 {describe_value(value)}。请从该消息标题或正文原样复制一段非空引文。')
+        return False
 
     if not isinstance(payload, dict):
-        return {'tags': tags, 'proposals': proposals}, ['invalid object output schema']
+        invalid((), f'应为 JSON 对象，收到 {describe_value(payload)}。请按 tags/proposals 结构重新输出。')
+        return {'tags': tags, 'proposals': proposals}, errors
     if not {'tags', 'proposals'}.intersection(payload):
-        invalid(('tags',), 'Provide a tags array (empty only if no object applies).')
+        invalid(('tags',), '缺少 tags 和 proposals，请补填 tags 数组。仅在没有匹配对象时留空。')
     for key in ('tags', 'proposals'):
         if not isinstance(payload.get(key, []), list):
-            invalid((key,), f'{key} must be an array')
+            invalid((key,), f'应为数组，收到 {describe_value(payload[key])}。请提交对象数组。')
     if errors:
         return {'tags': tags, 'proposals': proposals}, errors
     by_id = {obj['id']: obj for obj in index}
@@ -101,17 +110,17 @@ def gate_objects(message, payload, index, *, feedback=None, visible_ids=None):
     for i, item in enumerate(payload.get('tags', [])):
         path = ('tags', i)
         if not isinstance(item, dict):
-            invalid(path, 'A tag entry must be an object.')
+            invalid(path, f'应为标签对象，收到 {describe_value(item)}。请填写 object_id 和逐字 quote。')
             continue
         identity = item.get('object_id')
         obj = by_id.get(identity) if isinstance(identity, str) else None
         valid_id = obj and obj['assignable'] and (visible_ids is None or identity in visible_ids)
-        quote_ok = valid_quote(message, item.get('quote'))
         if not valid_id:
-            invalid((*path, 'object_id'), f'{identity!r} must be an assignable=true ID shown in this directory snapshot '
-                    'whose scope matches the original evidence; never substitute a merely similar object.')
-        if not quote_ok:
-            invalid((*path, 'quote'), 'Use a verbatim quote from the original title or body.')
+            reason = ('该对象是目录分组' if obj and not obj['assignable'] else
+                      '该 ID 未在本轮目录结果中展示' if obj else '缺少有效的对象 ID')
+            invalid((*path, 'object_id'), f'收到 {describe_value(item.get("object_id", MISSING))}，{reason}。'
+                    '请从本轮已展示的目录结果中选择 assignable=true 且符合原文范围的对象 ID。')
+        quote_ok = check_quote(item, path)
         if not valid_id or not quote_ok:
             continue
         if identity in seen:
@@ -124,16 +133,16 @@ def gate_objects(message, payload, index, *, feedback=None, visible_ids=None):
     for i, item in enumerate(payload.get('proposals', [])):
         path = ('proposals', i)
         if not isinstance(item, dict):
-            invalid(path, 'A proposal entry must be an object.')
+            invalid(path, f'应为提案对象，收到 {describe_value(item)}。请填写 name、scope_hint 和逐字 quote。')
             continue
         # Compare using the proposal's scope in review. A name match alone does not approve an attachment.
         name, scope = item.get('name'), item.get('scope_hint')
         errors_before = len(errors)
         for field, value in (('name', name), ('scope_hint', scope)):
             if not isinstance(value, str) or not value.strip():
-                invalid((*path, field), f'Provide a nonblank proposal {field}.')
-        if not valid_quote(message, item.get('quote')):
-            invalid((*path, 'quote'), 'Use a verbatim quote from the original title or body.')
+                expected = '对象名称' if field == 'name' else '对象范围'
+                invalid((*path, field), f'应为非空字符串，收到 {describe_value(item.get(field, MISSING))}。请填写{expected}。')
+        check_quote(item, path)
         if len(errors) != errors_before:
             continue
         name = name.strip()

@@ -9,6 +9,8 @@ from http.client import HTTPException
 from typing import Any
 from urllib.parse import urlsplit
 
+from .output_repair import MISSING, describe_value
+
 DEEPSEEK_BASE_URL = 'https://api.deepseek.com'
 MAX_TRANSPORT_ATTEMPTS = 4
 
@@ -161,9 +163,9 @@ def deepseek_search(query: str, count: int = 5, need_content: bool = True,
                     base_url: str = DEEPSEEK_BASE_URL, api_key: str = '') -> dict[str, Any]:
     """Search DeepSeek's web index and return its JSON response."""
     if not isinstance(query, str) or not query.strip() or len(query) > 128:
-        return {'error': 'query must be a nonblank string of 1-128 characters'}
+        return {'error': f'/query 应为 1–128 字符的非空字符串，收到 {describe_value(query)}'}
     if type(count) is not int or not 1 <= count <= 50:
-        return {'error': 'count must be an integer from 1 to 50'}
+        return {'error': f'/count 应为 1–50 的整数，收到 {describe_value(count)}'}
     return _post_json('search', {'query': query, 'count': count, 'need_content': need_content}, base_url, api_key)
 
 
@@ -176,7 +178,8 @@ def deepseek_fetch(url: str, base_url: str = DEEPSEEK_BASE_URL, api_key: str = '
                 return _post_json('fetch', {'url': url}, base_url, api_key)
         except ValueError:
             pass
-    return {'error': 'url must be an HTTP/HTTPS URL with a host, no credentials, and at most 8192 characters'}
+    return {'error': f'/url 应为含主机名的 HTTP/HTTPS URL，最长 8192 字符，且省略账号凭证。'
+                     f'参数状态为 {describe_value(url) if url is MISSING or not isinstance(url, str) else "URL 格式不符"}'}
 
 
 def execute_tool(name: str, arguments: dict[str, Any], base_url: str, api_key: str) -> dict[str, Any]:
@@ -184,8 +187,8 @@ def execute_tool(name: str, arguments: dict[str, Any], base_url: str, api_key: s
     if name == 'web_search':
         count = arguments.get('count', 5)
         if type(count) is not int or not 1 <= count <= 10:
-            return {'error': 'count must be an integer from 1 to 10'}
-        return deepseek_search(arguments.get('query'), count, need_content=True, base_url=base_url, api_key=api_key)
+            return {'error': f'/count 应为 1–10 的整数，收到 {describe_value(count)}。可省略以使用默认值 5'}
+        return deepseek_search(arguments.get('query', MISSING), count, need_content=True, base_url=base_url, api_key=api_key)
     if name == 'web_fetch':
-        return deepseek_fetch(arguments.get('url'), base_url=base_url, api_key=api_key)
+        return deepseek_fetch(arguments.get('url', MISSING), base_url=base_url, api_key=api_key)
     return {'error': f'unknown tool: {name}'}

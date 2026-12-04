@@ -1,0 +1,4 @@
+[
+  {"name": "Companies", "scope": "Company-level research"},
+  {"name": "Acme", "scope": "Acme and its business outlook", "parents": ["Companies"]}
+]

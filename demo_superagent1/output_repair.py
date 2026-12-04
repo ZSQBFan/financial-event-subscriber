@@ -1,8 +1,11 @@
 """Apply narrowly authorized model corrections without replacing a valid draft."""
 from copy import deepcopy
+import json
 import re
+from reprlib import repr as bounded_repr
 
 REPAIR_LIMIT = 3
+MISSING = object()
 
 
 def pointer(*parts):
@@ -23,7 +26,7 @@ def repair_prompt(feedback, *, draft):
                 '不重新搜索，不添加新材料。')
     return ('修正 validation_feedback 标出的字段。只输出 JSON 对象 '
             '{"patches":[{"path":"/field","value":"corrected value"}]}。仅使用 allowed_paths 中的完整路径。'
-            '不要输出整份草稿、删除条目或改动其他字段；不重新搜索，不添加新材料。')
+            '每项只填写 path 和 value，省略 op。不要输出整份草稿、删除条目或改动其他字段。不重新搜索，不添加新材料。')
 
 
 def _index(value):
@@ -32,31 +35,96 @@ def _index(value):
     return int(value)
 
 
+def describe_value(value):
+    if value is MISSING:
+        return '缺失'
+    if value is None:
+        return 'null'
+    if isinstance(value, str):
+        if not value.strip():
+            return '空字符串'
+        suffix = '（已截断）' if len(value) > 120 else ''
+        return f'字符串 {json.dumps(value[:120], ensure_ascii=False)}{suffix}'
+    if isinstance(value, dict):
+        return f'对象（{len(value)} 个字段）'
+    if isinstance(value, list):
+        return f'数组（{len(value)} 项）' if value else '空数组'
+    if isinstance(value, bool):
+        return '布尔值 true' if value else '布尔值 false'
+    return bounded_repr(value)
+
+
+def json_error(text, error):
+    if isinstance(text, str) and text.lstrip().startswith('```'):
+        return '收到 Markdown 代码围栏。移除开头与结尾的围栏，只提交其中的 JSON 对象。'
+    return f'{error}。请检查对应位置，只提交完整 JSON 对象。'
+
+
+def string_list_errors(field, value, maximum):
+    location = pointer(field)
+    if not isinstance(value, list) or not 1 <= len(value) <= maximum:
+        return [f'{location} 应为 1–{maximum} 项的字符串数组，收到 {describe_value(value)}']
+    return [f'{pointer(field, i)} 应为非空字符串，收到 {describe_value(item)}'
+            for i, item in enumerate(value) if not isinstance(item, str) or not item.strip()]
+
+
+def _key_errors(value, expected, *location):
+    errors = [f'{pointer(*location, key)} 缺失，补上 {key}' for key in sorted(expected - value.keys())]
+    destination = pointer(*location) or '根对象'
+    keys = '、'.join(sorted(expected))
+    for key in sorted(value.keys() - expected):
+        errors.append(f'{pointer(*location, key)} 是多余字段，收到 {describe_value(value[key])}，删除此字段。'
+                      f'{destination} 只保留 {keys}')
+    return errors
+
+
 def apply_field_patches(draft, response, allowed_paths):
     if not isinstance(draft, dict):
-        raise ValueError('repair requires a JSON object draft')
-    if not isinstance(response, dict) or set(response) != {'patches'}:
-        raise ValueError('repair must contain only a patches array')
-    rows = response['patches']
-    if not isinstance(rows, list) or not rows:
-        raise ValueError('repair patches must be a nonempty array')
-    paths = set()
-    for row in rows:
-        if not isinstance(row, dict) or set(row) != {'path', 'value'}:
-            raise ValueError('repair patch requires path and value only')
-        path = row['path']
-        if not isinstance(path, str) or not path.startswith('/') or path not in allowed_paths:
-            raise ValueError(f'repair path outside allowlist: {path!r}')
-        if path in paths or any(other.startswith(path + '/') or path.startswith(other + '/') for other in paths):
-            raise ValueError(f'duplicate or overlapping repair path: {path}')
-        paths.add(path)
+        raise ValueError(f'修复草稿应是 JSON 对象，收到 {describe_value(draft)}')
+    if not isinstance(response, dict):
+        raise ValueError(f'修复响应根节点应是只含 patches 数组的 JSON 对象，收到 {describe_value(response)}')
+    errors = _key_errors(response, {'patches'})
+    rows = response.get('patches', MISSING)
+    if rows is not MISSING and (not isinstance(rows, list) or not rows):
+        errors.append(f'/patches 应为非空数组，收到 {describe_value(rows)}')
+    paths = {}
+    for i, row in enumerate(rows if isinstance(rows, list) else []):
+        location = pointer('patches', i)
+        if not isinstance(row, dict):
+            errors.append(f'{location} 应为含 path、value 的对象，收到 {describe_value(row)}')
+            continue
+        errors.extend(_key_errors(row, {'path', 'value'}, 'patches', i))
+        path = row.get('path', MISSING)
+        if path is MISSING:
+            continue
+        if not isinstance(path, str) or not path.startswith('/'):
+            errors.append(f'{location}/path 应为以 / 开头的路径字符串，收到 {describe_value(path)}')
+            continue
+        if path not in allowed_paths:
+            errors.append(f'{location}/path 收到 {describe_value(path)}，不在 allowed_paths 中。'
+                          f'请选择 {sorted(allowed_paths)!r}')
+            continue
+        conflict = next((other for other in paths if path == other or other.startswith(path + '/')
+                         or path.startswith(other + '/')), None)
+        if conflict is not None:
+            errors.append(f'{location}/path 指向 {path}，与 {paths[conflict]}/path 指向的 {conflict} 重复或重叠。'
+                          '每个目标只保留一条且互不重叠的修改')
+            continue
+        paths[path] = location
+    if errors:
+        raise ValueError('。'.join(errors))
+
     merged = deepcopy(draft)
     for row in rows:
         path, value = row['path'], row['value']
         *parents, key = [part.replace('~1', '/').replace('~0', '~') for part in path[1:].split('/')]
         node = merged
+        visited = []
         try:
             for part in parents:
+                if not isinstance(node, (list, dict)):
+                    raise TypeError(f'{pointer(*visited)} 应为对象或数组，实际是 {describe_value(node)}')
+                visited.append(part)
                 node = node[_index(part)] if isinstance(node, list) else node[part]
             if isinstance(node, list):
                 index = _index(key)
@@ -67,7 +135,9 @@ def apply_field_patches(draft, response, allowed_paths):
             elif isinstance(node, dict):
                 node[key] = deepcopy(value)
             else:
-                raise TypeError('not a container')
-        except (KeyError, IndexError, TypeError) as exc:
-            raise ValueError(f'repair path does not address an existing container: {path}') from exc
+                raise TypeError(f'{pointer(*visited)} 应为对象或数组，实际是 {describe_value(node)}')
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            location = pointer(*visited) or '/'
+            raise ValueError(f'{paths[path]}/path 指向 {path}，草稿在 {location} 处无法应用修改（{exc}）。'
+                             '使用草稿中的已有父对象或数组位置') from exc
     return merged

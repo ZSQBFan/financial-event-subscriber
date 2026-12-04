@@ -96,6 +96,105 @@ class ObjectPipelineTests(unittest.TestCase):
         self.assertEqual(runs[1]['payload'], draft)
         self.assertEqual([row['repair']['mode'] for row in runs[1:]], ['regenerate', 'fields'])
 
+    def test_tagger_points_to_the_extra_patch_field_in_next_request(self):
+        zinc = self.seed('Zinc')
+        model = ModelAdapter('live', taxonomy='hierarchical')
+        replies = iter([
+            {'tags': [{'object_id': zinc, 'quote': 'not verbatim'}]},
+            {'patches': [{'path': '/tags/0/quote', 'value': 'Zinc fell', 'op': 'add'}]},
+            {'patches': [{'path': '/tags/0/quote', 'value': 'Zinc fell'}]},
+        ])
+        contexts = []
+
+        def reply(prompt, context, **options):
+            contexts.append(context)
+            return ModelResult(next(replies), 'live', 'fixture', prompt, 0)
+
+        with patch.object(model, 'request', side_effect=reply):
+            ingest_message(self.db, {'id': 'patch', 'title': 'Zinc fell'}, model)
+        self.assertIn('not verbatim', contexts[1]['validation_feedback']['/tags/0/quote'])
+        self.assertIn('/patches/0/op', contexts[2]['validation_feedback'][''])
+        self.assertEqual(['/tags/0/quote'], contexts[2]['allowed_paths'])
+        self.assertEqual('Zinc fell', self.db.one('SELECT quote FROM message_tags')[0])
+
+    def test_router_feedback_points_to_missing_ticket_and_available_choice(self):
+        model = ModelAdapter('fake', taxonomy='hierarchical')
+        proposal = {'name': 'CDU lead time', 'quote': 'CDU lead time rose', 'scope_hint': 'Delivery lead time'}
+        with patch.object(model, 'tag', return_value=ModelResult({'proposals': [proposal]}, 'fake', 'fixture', '', 0)):
+            ingest_message(self.db, {'id': 'route-1', 'title': proposal['quote']}, model)
+        ticket_id = self.db.one('SELECT id FROM tickets')[0]
+        model.mode = 'live'
+        responses = iter([{'action': 'inspect_detail'}, {'action': 'attach', 'ticket_id': ticket_id}])
+        contexts = []
+
+        def reply(prompt, context, **options):
+            contexts.append(context)
+            return ModelResult(next(responses), 'live', 'fixture', prompt, 0)
+
+        with patch.object(model, 'tag', return_value=ModelResult({'proposals': [proposal]}, 'live', 'fixture', '', 0)), \
+             patch.object(model, 'request', side_effect=reply):
+            ingest_message(self.db, {'id': 'route-2', 'title': proposal['quote']}, model)
+        feedback = contexts[1]['validation_feedback']
+        self.assertIn('/ticket_id 缺失', feedback)
+        self.assertIn(ticket_id, feedback)
+        self.assertIn('new', feedback)
+        self.assertTrue(contexts[1]['final_choice_required'])
+        self.assertEqual(2, len(self.db.all('SELECT * FROM ticket_evidence')))
+
+    def test_router_retries_invalid_action_once_with_current_choices(self):
+        proposal = {'name': 'CDU lead time', 'quote': 'CDU lead time rose', 'scope_hint': 'Delivery lead time'}
+        model = ModelAdapter('live', taxonomy='hierarchical')
+        tag_result = ModelResult({'proposals': [proposal]}, 'live', 'fixture', '', 0)
+        first_plan = ModelResult({'action': 'inspect'}, 'live', 'fixture', '', 0)
+        final_plan = ModelResult({'action': 'attach', 'ticket_id': None}, 'live', 'fixture', '', 0)
+        with patch.object(model, 'tag', return_value=tag_result), \
+             patch.object(model, 'plan_proposal', side_effect=[first_plan, final_plan]) as plan:
+            ingest_message(self.db, {'id': 'invalid-route', 'title': proposal['quote']}, model)
+        feedback = plan.call_args_list[1].args[2]['validation_feedback']
+        self.assertIn('/action', feedback)
+        self.assertIn('"inspect"', feedback)
+        self.assertIn('"new"', feedback)
+        self.assertEqual(2, plan.call_count)
+        self.assertFalse(self.db.all('SELECT * FROM tickets'))
+
+    def test_worker_supplement_identifies_exact_citation_field(self):
+        model = ModelAdapter('live', taxonomy='hierarchical')
+        decision = {'external_citations': [{'source_url': 'https://example.test', 'quote': None}]}
+        with patch.object(model, 'request') as request:
+            model.supplement_review({}, [], [], decision, [], ['external_citations[0].quote'])
+        feedback = request.call_args.args[1]['validation_feedback']
+        self.assertIn('null', feedback['/external_citations/0/quote'])
+        self.assertIn('同一资料', feedback['/external_citations/0/quote'])
+
+    def test_worker_separates_missing_kind_and_invalid_patch_key(self):
+        model = ModelAdapter('fake', taxonomy='hierarchical')
+        proposal = {'name': 'CDU lead time', 'quote': 'CDU lead time rose', 'scope_hint': 'Delivery lead time'}
+        with patch.object(model, 'tag', return_value=ModelResult({'proposals': [proposal]}, 'fake', 'fixture', '', 0)):
+            ingest_message(self.db, {'id': 'worker', 'title': proposal['quote']}, model)
+        model.mode = 'live'
+        contexts = []
+        replies = iter([
+            {'decision': 'approve', 'research_body': 'CDU lead time describes deliveries.', 'aliases': [],
+             'one_liner': 'Lead time of CDUs', 'scope_hint': 'CDU deliveries',
+             'external_citations': [{'source_url': 'https://example.test/definition', 'quote': 'Delivery lead time'}]},
+            {'patches': [{'path': '/kind', 'value': None}]},
+            {'patches': [{'path': '/kind', 'value': 'object', 'op': 'add'}]},
+            {'patches': [{'path': '/kind', 'value': 'object'}]},
+        ])
+
+        def reply(prompt, context, **options):
+            contexts.append(context)
+            return ModelResult(next(replies), 'live', 'fixture', prompt, 0)
+
+        with patch.object(model, 'request', side_effect=reply):
+            result = review_pending(self.db, model)
+        self.assertEqual('new', result[0]['action'])
+        self.assertIn('缺失', contexts[1]['validation_feedback']['/kind'])
+        self.assertNotIn('null', contexts[1]['validation_feedback']['/kind'])
+        self.assertIn('null', contexts[2]['validation_feedback']['/kind'])
+        self.assertIn('/patches/0/op', contexts[3]['validation_feedback'][''])
+        self.assertEqual(['/kind'], contexts[3]['allowed_paths'])
+
     def test_object_history_returns_original_text_without_state_contract(self):
         from contextlib import redirect_stdout
         from io import StringIO

@@ -16,4 +16,26 @@
 git worktree add --detach /path/to/old-sa1 TAG
 ```
 
+## v0.0.1 发布快照中的早期实验
+
+发布标签 `v0.0.1`（`63f400acf56d0ef9a8a9e206fcc9ccdcf6ef9fac`）还保存了一组早期脚本、测试和夹具。它们已从当前工作目录移出。恢复时使用发布快照自身的运行代码、测试和数据。
+
+| 实验 | 快照中的路径 |
+| --- | --- |
+| 平面实跑与报告 | `scripts/run_live.py`、`scripts/live_evidence.py`、`scripts/live_report.py` |
+| 平面并行性能 | `scripts/benchmark_parallel.py` |
+| 固定 Terra 分层实验和旧状态题 | `scripts/sa1_hierarchy_eval.py`、`scripts/sa1_hierarchy_cases.json` |
+| 平面样例评分 | `demo_superagent1/evaluate.py`、`demo_superagent1/testdata/examples/terra-*` |
+| 平面或历史行为回归 | `demo_superagent1/tests/` 下的 live、MVP、路由、并行、Worker、引用审计和研究复用测试及其夹具 |
+
+```bash
+archive_dir=$(mktemp -d)
+git worktree add --detach "$archive_dir/sa1" v0.0.1
+cd "$archive_dir/sa1"
+python3 -B scripts/run_live.py --dry-run
+python3 -B -m unittest discover -s demo_superagent1/tests -t .
+```
+
+旧报告中的恢复命令依赖生成该报告的历史实现和正确的 taxonomy。当前操作命令见 [SA1 运行说明](sa1.md)。
+
 [原 84 条回放报告](viking://user/zsqbfan/resources/financial-event-subscriber/2026-11-28-sa1-expanded84-terra-low-results.md) · [四版评测](viking://user/zsqbfan/resources/financial-event-subscriber/2026-12-03-sa1-v02-four-arm-pilot.md)

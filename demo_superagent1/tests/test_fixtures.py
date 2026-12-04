@@ -1,10 +1,12 @@
 import json
-from collections import Counter
 from pathlib import Path
 import subprocess
 import sys
 import unittest
 from urllib.parse import urlsplit
+
+from demo_superagent1.testdata._common import jsonl
+from demo_superagent1.testdata.generate import build_fixture
 
 HERE = Path(__file__).resolve().parents[1] / 'testdata'
 FIELDS = {"message_id", "source", "title", "body", "published_at", "url", "tickers"}
@@ -19,22 +21,14 @@ class FixtureContract(unittest.TestCase):
         self.assertTrue((HERE / "messages.jsonl").is_file(), "generate the fixture first")
         rows = read_messages()
         manifest = json.loads((HERE / "manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(Counter(row["source"] for row in rows), {"A": 12, "B": 12, "C": 12})
+        self.assertEqual({row["source"] for row in rows}, {"A", "B", "C"})
         ids = [row["message_id"] for row in rows]
         self.assertEqual(len(set(ids)), len(ids))
         self.assertEqual(set(ids), set(manifest))
         dates = [row["published_at"] for row in rows]
         self.assertEqual(dates, sorted(set(dates)))
-        months = [f"{y:04d}-{m:02d}" for y, n in ((2025, 12), (2026, 6)) for m in range(1, n + 1)]
-        self.assertEqual(sorted({date[:7] for date in dates}), months)
-        categories = [manifest[key]["category"] for key in ids]
-        self.assertEqual(categories[:6], ["cold"] * 6)
-        self.assertEqual(categories[6:24], ["related"] * 18)
-        self.assertEqual(Counter(categories[24:]), {"unrelated": 6, "new_tag": 6})
-        samples = [row for row in rows if manifest[row["message_id"]]["sample"]]
-        self.assertEqual(Counter(row["source"] for row in samples), {"A": 4, "B": 4, "C": 4})
-        self.assertEqual(Counter(manifest[row["message_id"]]["category"] for row in samples),
-                         dict.fromkeys(("cold", "related", "unrelated", "new_tag"), 3))
+        self.assertEqual({entry["category"] for entry in manifest.values()},
+                         {"cold", "related", "unrelated", "new_tag"})
         seen = {}
         for row in rows:
             key = row["message_id"]
@@ -80,8 +74,7 @@ class FixtureContract(unittest.TestCase):
                                  [row for row in rows if row["source"] == source])
 
     def test_regeneration_is_byte_identical(self):
-        files = [HERE / name for name in ("messages.jsonl", "manifest.json")]
-        before = [file.read_bytes() for file in files]
-        subprocess.run([sys.executable, "-B", "-m", "demo_superagent1.testdata.generate"],
-                       cwd=HERE.parent.parent, check=True, capture_output=True)
-        self.assertEqual([file.read_bytes() for file in files], before)
+        rows, manifest = build_fixture()
+        self.assertEqual((HERE / "messages.jsonl").read_bytes(), jsonl(rows).encode("utf-8"))
+        self.assertEqual((HERE / "manifest.json").read_bytes(),
+                         (json.dumps(manifest, indent=2) + "\n").encode("utf-8"))

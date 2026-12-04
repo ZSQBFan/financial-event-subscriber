@@ -14,7 +14,8 @@ from .tag_history import tag_history
 from .db import Database, content_hash, now, stable_id
 from .model import ModelAdapter, ModelResult, PROMPT_VERSION
 from .object_tagging import OBJECT_TAXONOMIES, gate_objects, load_tagger_index
-from .output_repair import REPAIR_LIMIT, apply_field_patches, format_error as _format_error, legacy_pointer
+from .output_repair import (MISSING, REPAIR_LIMIT, apply_field_patches, describe_value,
+                            format_error as _format_error, legacy_pointer, pointer)
 
 KINDS = {'entity', 'theme', 'asset'}
 
@@ -39,33 +40,72 @@ def valid_quote(message: dict[str, Any], quote: Any) -> bool:
 def gate(message: dict[str, Any], payload: dict[str, Any], index: list[dict[str, Any]]) -> tuple[dict[str, Any], list[str]]:
     by_name = {t['name']: t for t in index}
     tags, proposals, errors = [], [], []
-    if not isinstance(payload, dict) or any(not isinstance(payload.get(k, []), list) for k in ('tags','proposals')):
-        return {'tags': [], 'proposals': []}, ['invalid output schema']
+    empty = {'tags': tags, 'proposals': proposals}
+    if not isinstance(payload, dict):
+        return empty, [f'根节点应为 JSON 对象，收到 {describe_value(payload)}']
+    for field in ('tags', 'proposals'):
+        if field in payload and not isinstance(payload[field], list):
+            errors.append(f'/{field} 应为数组，收到 {describe_value(payload[field])}')
+    if errors:
+        return empty, errors
+
+    def text_problem(item, key, path):
+        return f'{path} 应为非空字符串，收到 {describe_value(item.get(key, MISSING))}'
+
+    def quote_problem(item, path):
+        return (f'{path}/quote 收到 {describe_value(item.get("quote", MISSING))}。'
+                '请从该消息标题或正文原样复制一段非空引文')
+
     pending = []
-    for item in payload.get('tags', []):
-        if not isinstance(item, dict): errors.append('invalid tag object'); continue
+    for i, item in enumerate(payload.get('tags', [])):
+        path = pointer('tags', i)
+        if not isinstance(item, dict):
+            errors.append(f'{path} 应为标签对象，收到 {describe_value(item)}')
+            continue
         name, quote, kind = item.get('name'), item.get('quote'), item.get('kind')
         known = by_name.get(name) if isinstance(name, str) else None
-        if (known and known['kind'] == kind and valid_quote(message, quote)
-                and isinstance(item.get('why', ''), str)):
+        problems = []
+        if not known:
+            problems.append(f'{path}/name 收到 {describe_value(item.get("name", MISSING))}。'
+                            '请填写目录中的规范名，新对象请放入 proposals')
+        elif known['kind'] != kind:
+            problems.append(f'{path}/kind 应与目录一致，填写 {known["kind"]!r}，'
+                            f'收到 {describe_value(item.get("kind", MISSING))}')
+        if not valid_quote(message, quote):
+            problems.append(quote_problem(item, path))
+        if not isinstance(item.get('why', ''), str):
+            problems.append(f'{path}/why 应为字符串，收到 {describe_value(item["why"])}')
+        if not problems:
             tags.append(item)
         else:
-            errors.append(f'tag downgraded: {name}')
-            pending.append({**item, 'source':'gate'})
-    pending.extend(payload.get('proposals', []))
+            errors.extend(problems)
+            pending.append((path, {**item, 'source': 'gate'}))
+    pending.extend((pointer('proposals', i), item) for i, item in enumerate(payload.get('proposals', [])))
     seen = set()
-    for item in pending:
-        if not isinstance(item, dict): errors.append('invalid proposal object'); continue
-        name = item.get('proposed_name') or item.get('name')
-        quote, kind = item.get('quote'), item.get('kind')
-        if (isinstance(name, str) and name.strip() and isinstance(kind, str) and kind in KINDS
-                and valid_quote(message, quote) and isinstance(item.get('why', ''), str)
-                and isinstance(item.get('source', 'model'), str)):
-            identity = (name, kind, quote)
-            if identity not in seen:
-                proposals.append({**item, 'name':name, 'source':item.get('source','model')}); seen.add(identity)
-        else: errors.append(f'proposal rejected: {name}')
-    if not tags and not proposals: errors.append('empty tags and proposals')
+    for path, item in pending:
+        if not isinstance(item, dict):
+            errors.append(f'{path} 应为提案对象，收到 {describe_value(item)}')
+            continue
+        name_field = 'proposed_name' if item.get('proposed_name') else 'name'
+        name, quote, kind = item.get(name_field), item.get('quote'), item.get('kind')
+        problems = []
+        if not isinstance(name, str) or not name.strip():
+            problems.append(text_problem(item, name_field, f'{path}/{name_field}'))
+        if not isinstance(kind, str) or kind not in KINDS:
+            problems.append(f'{path}/kind 应为 entity、theme 或 asset，收到 {describe_value(item.get("kind", MISSING))}')
+        if not valid_quote(message, quote):
+            problems.append(quote_problem(item, path))
+        for field, default in (('why', ''), ('source', 'model')):
+            if not isinstance(item.get(field, default), str):
+                problems.append(f'{path}/{field} 应为字符串，收到 {describe_value(item[field])}')
+        if problems:
+            errors.extend(problem for problem in problems if problem not in errors)
+            continue
+        identity = (name, kind, quote)
+        if identity not in seen:
+            proposals.append({**item, 'name': name, 'source': item.get('source', 'model')})
+            seen.add(identity)
+    if not tags and not proposals: errors.append('/tags 和 /proposals 都没有可用条目。请按原文提交至少一条标签或提案')
     return {'proposals':proposals,'tags':tags}, errors
 
 def record_model(db: Database, role: str, result: ModelResult, *, repair: dict | None = None) -> str:
@@ -162,7 +202,7 @@ def _persist_route(db: Database, mid: str, item: dict, action: str, ticket_id: s
             target = db.one("""SELECT 1 FROM tickets WHERE id=? AND kind=? AND type='tag_review'
                                AND status IN ('queued','running')""", (ticket_id, item['kind']))
             if not target:
-                raise InvalidAttach(f'invalid attach target: {ticket_id!r} is no longer appendable')
+                raise InvalidAttach(f'/ticket_id 收到 {describe_value(ticket_id)}，该工单已不可追加，重新选择目标')
             tid = ticket_id
         else:
             tid = stable_id('ticket', mid, item['name'], item['kind'])
@@ -182,7 +222,7 @@ def _persist_route(db: Database, mid: str, item: dict, action: str, ticket_id: s
         old_link = db.one('SELECT quote FROM ticket_evidence WHERE ticket_id=? AND message_id=? AND proposal_id=?',
                           (tid, mid, pid))
         if old_link and old_link['quote'] != item['quote']:
-            raise InvalidAttach(f'invalid attach target: {tid!r} already holds a different quote for this proposal')
+            raise InvalidAttach(f'/ticket_id 收到 {describe_value(tid)}，同一消息与提案在该工单已有不同引文，重新选择目标')
         if not old_link:
             c.execute('INSERT INTO ticket_evidence VALUES(?,?,?,?,?,?)', (tid, mid, pid, item['quote'], item.get('why', ''), now()))
         c.execute('UPDATE tickets SET last_activity_at=? WHERE id=?', (now(), tid))
@@ -194,7 +234,7 @@ def _route_proposal(db: Database, mid: str, message: dict, item: dict, model: Mo
     audit(db, mid, 'list_tag_review_tickets', {'kind': item['kind']}, listing)
     candidates = {row['id']: row for row in listing}
     feedback = None
-    final_only = attach_retried = False
+    final_only = choice_retried = False
     attempt = 0
     while True:
         # Keep previously shown data when a candidate closes, but stop offering it.
@@ -205,11 +245,17 @@ def _route_proposal(db: Database, mid: str, message: dict, item: dict, model: Mo
                       if tid in live_ids and 'detail' not in row and not final_only else []
                       for tid, row in candidates.items()}
         available = {action for actions in inspection.values() for action in actions}
+        def final_choices():
+            if not attach_ids:
+                return '当前没有可追加工单，请设置 /action 为 "new"'
+            return (f'最终请选择 /action="new"，或 /action="attach" 且 /ticket_id 从 '
+                    f'attach_candidate_ids 中选择（前 8 项 {attach_ids[:8]!r}）')
+
         context = {'pending_query_results': [{**row, 'available_inspections': inspection[tid]}
                                              for tid, row in candidates.items()],
                    'attach_candidate_ids': attach_ids,
                    'legal_actions': ['new', *(['attach'] if attach_ids else []), *sorted(available)],
-                   'final_choice_required': not available, 'validation_feedback': feedback}
+                   'final_choice_required': not available, 'validation_feedback': f'{feedback}。{final_choices()}' if feedback else None}
         attempt += 1
         plan = model.plan_proposal(item, message, context)
         model_run = record_model(db, f'proposal-plan:{mid}:{item["name"]}:{attempt}', plan)
@@ -218,31 +264,59 @@ def _route_proposal(db: Database, mid: str, message: dict, item: dict, model: Mo
             kind = ('transport_timeout' if 'timed out' in lower or 'timeout' in lower else
                     'routing_semantic' if lower.startswith(('invalid model json:', 'empty model response')) else
                     'routing_request_error')
+            if kind == 'routing_semantic' and not choice_retried:
+                feedback, final_only, choice_retried = plan.error, True, True
+                continue
             raise RouteError(plan.error, kind)
-        payload = plan.payload if isinstance(plan.payload, dict) else {}
-        action, tid = payload.get('action'), payload.get('ticket_id')
+        if not isinstance(plan.payload, dict):
+            error = f'路由响应根节点应为含 action 的对象，收到 {describe_value(plan.payload)}'
+            if choice_retried:
+                raise RouteError(f'{error}。{final_choices()}')
+            feedback, final_only, choice_retried = error, True, True
+            continue
+        payload = plan.payload
+        action, tid = payload.get('action', MISSING), payload.get('ticket_id', MISSING)
+
+        def ticket_problem(valid_ids):
+            if tid is MISSING:
+                return f'/ticket_id 缺失。/action={action!r} 时应填写一个工单 ID'
+            if not isinstance(tid, str) or not tid.strip():
+                return f'/ticket_id 应是非空工单 ID 字符串，收到 {describe_value(tid)}'
+            if tid not in valid_ids:
+                return f'/ticket_id 收到 {describe_value(tid)}，该 ID 不允许执行 /action={action!r}'
+            return None
+
         if action in ('inspect_outline', 'inspect_detail'):
-            if isinstance(tid, str) and action in inspection.get(tid, []):
+            inspect_ids = [candidate for candidate, actions in inspection.items() if action in actions]
+            problem = ticket_problem(inspect_ids)
+            if problem is None:
                 level = action.removeprefix('inspect_')
                 expanded = ticket_outline(db, tid) if level == 'outline' else ticket_detail(db, tid)
                 candidates[tid][level] = expanded
                 audit(db, mid, f'get_tag_review_ticket_{level}', {'id': tid, 'proposal': item}, expanded)
                 continue
-            error = f'invalid proposal plan: {action} unavailable for {tid!r}'
-            if final_only or not available:
-                raise RouteError(error + '; final choice required')
-            feedback, final_only = error, True
+            if isinstance(tid, str) and tid in candidates:
+                seen = [level for level in ('outline', 'detail') if level in candidates[tid]]
+                problem += f'。该工单已读取 {seen!r}，当前 available_inspections 为 {inspection[tid]!r}'
+            error = f'{problem}。{final_choices()}'
+            if choice_retried:
+                raise RouteError(error)
+            feedback, final_only, choice_retried = problem, True, True
             continue
         if action not in ('attach', 'new'):
-            raise RouteError(f'invalid proposal plan: unexpected action {action!r}')
+            problem = '/action 缺失' if action is MISSING else f'/action 收到 {describe_value(action)}，动作不在可选范围'
+            if choice_retried:
+                raise RouteError(f'{problem}。{final_choices()}')
+            feedback, final_only, choice_retried = problem, True, True
+            continue
         try:
-            if action == 'attach' and (not isinstance(tid, str) or tid not in attach_ids):
-                raise InvalidAttach(f'invalid attach target: {tid!r}; choose a listed appendable ticket of the same kind')
-            persisted_id = _persist_route(db, mid, item, action, tid)
+            if action == 'attach' and (problem := ticket_problem(attach_ids)):
+                raise InvalidAttach(problem)
+            persisted_id = _persist_route(db, mid, item, action, tid if action == 'attach' else None)
         except InvalidAttach as exc:
-            if attach_retried:
-                raise
-            feedback, final_only, attach_retried = str(exc), True, True
+            if choice_retried:
+                raise InvalidAttach(f'{exc}。{final_choices()}') from exc
+            feedback, final_only, choice_retried = str(exc), True, True
             continue
         audit(db, mid, 'proposal_plan', {'proposal': item, 'candidate_ids': attach_ids, 'model_run_id': model_run}, payload)
         return persisted_id
@@ -282,7 +356,6 @@ def _object_tagger_attempts(model, message, index):
                 visible_ids.update(entry['id'] for entry in entries)
     for attempt in range(REPAIR_LIMIT + 1):
         repair = None
-        previous = draft
         if attempt:
             repair = {'attempt': attempt, 'mode': 'fields' if draft is not None else 'regenerate',
                       'validation_feedback': feedback, 'fields': [path for path in feedback if path],
@@ -300,7 +373,7 @@ def _object_tagger_attempts(model, message, index):
             if isinstance(result.payload, dict):
                 draft = result.payload
             else:
-                patch_error = 'Expected a JSON object.'
+                patch_error = f'根节点应为 JSON 对象，收到 {describe_value(result.payload)}。请重出完整 JSON 对象。'
         else:
             try:
                 draft = apply_field_patches(draft, result.payload, [path for path in feedback if path])
@@ -344,7 +417,7 @@ def needs_tagger(db, message):
 
 def ingest_batch(db, messages, model, *, concurrency=None, on_error=None):
     """Yield results in input order. Each invocation is one intake phase."""
-    concurrency = int(os.getenv('LLM_TAGGER_CONCURRENCY', '1')) if concurrency is None else concurrency
+    concurrency = int(os.getenv('LLM_TAGGER_CONCURRENCY', '4')) if concurrency is None else concurrency
     if concurrency < 1:
         raise ValueError('tagger concurrency must be positive')
     def process(message, future=None):
@@ -502,9 +575,8 @@ def ticket_review_state(ticket, db: Database | None = None) -> str:
 
 
 def _open_message_tickets(db: Database, mid: str) -> list:
-    rows = db.all("""SELECT DISTINCT t.* FROM tickets t JOIN ticket_evidence e ON t.id=e.ticket_id
-                     WHERE e.message_id=? AND t.status!='completed' ORDER BY t.id""", (mid,))
-    return [row for row in rows if ticket_review_state(row, db) != 'completed']
+    return db.all("""SELECT DISTINCT t.id FROM tickets t JOIN ticket_evidence e ON t.id=e.ticket_id
+                     WHERE e.message_id=? AND t.status IN ('queued','running') ORDER BY t.id""", (mid,))
 
 
 def _nonblank(value) -> bool:
@@ -565,7 +637,8 @@ class WorkerKindConflict(ValueError):
     def __init__(self, ticket_kind: str, model_kind: str, original_research_body):
         self.details = {'ticket_kind': ticket_kind, 'model_kind': model_kind,
                         'original_research_body': original_research_body}
-        super().__init__(f'worker kind conflict: ticket={ticket_kind}, model={model_kind}')
+        super().__init__(f'/kind 收到 {model_kind!r}，与工单类别 {ticket_kind!r} 冲突。'
+                         '若研究支持不同类别，请给出 reject 并说明依据，省略 kind')
 
 
 def _worker_action(db: Database, ticket, decision: dict, *, live: bool, multiple_messages: bool):
@@ -605,16 +678,16 @@ def validate_worker_decision(db: Database, ticket, decision, *, live: bool = Fal
     def expect(field, value, description, ok):
         if ok:
             return
-        types = {dict: '对象', list: '数组', str: '字符串', bool: '布尔值', int: '数字', float: '数字'}
-        actual = ('缺失或 null' if value is None else '空字符串' if isinstance(value, str) and not value.strip()
-                  else types.get(type(value), type(value).__name__))
-        fail(field, f'{field} 期望{description}，实际为{actual}' + (f' {value!r}' if actual == '字符串' else ''))
+        location = legacy_pointer(field) or '根节点'
+        actual = describe_value(value)
+        fail(field, f'{location} 缺失，请补填{description}' if value is MISSING else
+             f'{location} 期望{description}，收到 {actual}，请改为符合要求的值')
 
     def nonblank(value):
         return isinstance(value, str) and bool(value.strip())
 
     def text(container, key, path):
-        value = container.get(key)
+        value = container.get(key, MISSING)
         expect(path, value, '非空字符串', nonblank(value))
 
     def rows(field, keys):
@@ -628,10 +701,10 @@ def validate_worker_decision(db: Database, ticket, decision, *, live: bool = Fal
                     for key in keys:
                         text(value, key, f'{path}.{key}')
 
-    expect('decision', decision, 'JSON 对象', isinstance(decision, dict))
+    expect('', decision, 'JSON 对象', isinstance(decision, dict))
     if errors:
         raise_errors()
-    dtype = decision.get('decision')
+    dtype = decision.get('decision', MISSING)
     expect('decision', dtype, 'approve、approve_with_changes 或 reject',
            dtype in ('approve', 'approve_with_changes', 'reject'))
     message_ids = {row['message_id'] for row in db.all(
@@ -642,16 +715,16 @@ def validate_worker_decision(db: Database, ticket, decision, *, live: bool = Fal
         if field in decision or field in required:
             text(decision, field, field)
     if 'change' in decision or 'change' in required:
-        change = decision.get('change')
+        change = decision.get('change', MISSING)
         expect('change', change, 'rename 或 merge_to_existing', change in ('rename', 'merge_to_existing'))
     if 'kind' in decision or 'kind' in required:
-        kind = decision.get('kind')
+        kind = decision.get('kind', MISSING)
         valid_kind = isinstance(kind, str) and kind in (KINDS | {'object'})
         if valid_kind and kind != ticket['kind']:
             raise WorkerKindConflict(ticket['kind'], kind, decision.get('research_body'))
-        expect('kind', kind, 'object' if ticket['kind'] == 'object' else 'entity、theme 或 asset', valid_kind)
+        expect('kind', kind, f'与工单一致的类别 {ticket["kind"]!r}', valid_kind)
     if 'aliases' in decision or 'aliases' in required:
-        aliases = decision.get('aliases')
+        aliases = decision.get('aliases', MISSING)
         expect('aliases', aliases, '字符串数组', isinstance(aliases, list))
         if isinstance(aliases, list):
             for i, alias in enumerate(aliases):
@@ -668,19 +741,27 @@ def validate_worker_decision(db: Database, ticket, decision, *, live: bool = Fal
                 continue
             path = f'message_assessments[{i}].message_id'
             if mid not in message_ids:
-                fail(path, f'{path}: unknown message_id {mid!r}; expected one of {sorted(message_ids)}')
+                fail(path, f'{legacy_pointer(path)} 收到 {describe_value(mid)}，不属于此工单。请选择 {sorted(message_ids)!r}')
             elif mid in seen:
-                fail(path, f'{path}: duplicate message_id {mid!r}; use a missing message ID from {sorted(message_ids)}')
+                fail(path, f'{legacy_pointer(path)} 的值 {describe_value(mid)} 与前一条记录重复。'
+                     f'每条消息只评一次，请填写尚未评估的 ID。工单消息为 {sorted(message_ids)!r}')
             else:
                 seen.add(mid)
+        if len(assessments) > len(message_ids):
+            for path in list(errors):
+                if path.startswith('message_assessments['):
+                    errors.pop(path)
+            fail('message_assessments', f'/message_assessments 收到 {len(assessments)} 条判断，'
+                 f'请提交恰好 {len(message_ids)} 条，对以下每个 ID 各填一次 {sorted(message_ids)!r}')
         if missing := sorted(message_ids - seen):
             for i in range(len(assessments), len(message_ids)):
                 fail(f'message_assessments[{i}]', f'message_assessments 缺少 message_id: {missing}; append one missing judgment')
-    for i, row in enumerate(decision['message_assessments'] if isinstance(decision.get('message_assessments'), list) else []):
-        if isinstance(row, dict) and nonblank(row.get('applicability')):
-            value = row['applicability']
-            expect(f'message_assessments[{i}].applicability', value, 'applies 或 does_not_apply',
-                   value in ('applies', 'does_not_apply'))
+    if 'message_assessments' not in errors:
+        for i, row in enumerate(assessments if isinstance(assessments, list) else []):
+            if isinstance(row, dict) and nonblank(row.get('applicability')):
+                value = row['applicability']
+                expect(f'message_assessments[{i}].applicability', value, 'applies 或 does_not_apply',
+                       value in ('applies', 'does_not_apply'))
 
     if errors:
         raise_errors()
@@ -732,10 +813,13 @@ def apply_worker_decision(db: Database, ticket_id: str, decision: dict[str, Any]
     action, target, existing = validate_worker_decision(
         db, ticket, decision, live=model_result is not None and model_result.mode == 'live')
     dtype = decision['decision']
-    if action == 'merge' and (not existing or existing['kind'] != ticket['kind'] or existing['status'] != 'active'):
-        raise ValueError('merge target must be an existing active tag of same kind')
+    target_field = '/merge_to_existing' if action == 'merge' else '/tag_name'
+    if action == 'merge' and not existing:
+        raise ValueError(f'{target_field} 收到 {describe_value(target)}，目录没有该目标。'
+                         f'请从 full_tag_index 选择类别为 {ticket["kind"]!r} 的有效标签规范名')
     if existing and (existing['kind'] != ticket['kind'] or existing['status'] != 'active'):
-        raise ValueError('target must be an active tag of same kind')
+        raise ValueError(f'{target_field} 收到 {describe_value(target)}，其类别为 {existing["kind"]!r}，'
+                         f'状态为 {existing["status"]!r}。请选择类别 {ticket["kind"]!r} 的有效目标')
 
     evidence = ticket_detail(db, ticket_id)['evidence']
     messages = {ev['message_id']: ev['message'] for ev in evidence}
@@ -744,9 +828,13 @@ def apply_worker_decision(db: Database, ticket_id: str, decision: dict[str, Any]
     if assessments is not None:
         by_message = {row['message_id']: row['applicability'] for row in assessments}
         applicable = {mid for mid, applicability in by_message.items() if applicability == 'applies'}
-    for citation in decision.get('citations', []):
-        if not valid_quote(messages.get(citation['message_id'], {}), citation['quote']):
-            raise ValueError('invalid worker citation quote')
+    for i, citation in enumerate(decision.get('citations', [])):
+        mid = citation['message_id']
+        if mid not in messages:
+            raise ValueError(f'/citations/{i}/message_id 收到 {describe_value(mid)}，请选择工单消息 {sorted(messages)!r}')
+        if not valid_quote(messages[mid], citation['quote']):
+            raise ValueError(f'/citations/{i}/quote 收到 {describe_value(citation["quote"])}。'
+                             f'请从消息 {mid!r} 的标题或正文原样复制一段引文')
     if action in ('new', 'merge', 'attach'):
         if not evidence:
             raise ValueError('worker ticket has no associated message evidence')
@@ -758,10 +846,13 @@ def apply_worker_decision(db: Database, ticket_id: str, decision: dict[str, Any]
     aliases = list(dict.fromkeys(existing_aliases + decision.get('aliases', []))) if action != 'reject' else []
     is_object = ticket['kind'] == 'object'
     if is_object and action != 'reject' and not applicable:
-        raise ValueError('object approval requires at least one applicable message')
+        raise ValueError('object approval requires at least one applicable message。'
+                         '/message_assessments 中至少一条须有原文依据且 applicability=applies。'
+                         '若所有消息均不适用，请调整 /decision 为 reject 并说明原因')
     placement = decision.get('placement') if is_object else None
     if placement is not None and (action != 'new' or existing or not applicable):
-        raise ValueError('placement requires a new object and an applicable message')
+        raise ValueError(f'/placement 仅用于新建对象且至少一条消息适用，当前动作是 {action!r}。'
+                         '复用或合并对象时省略此字段')
     changes_tag = action != 'reject' and (action != 'attach' or set(aliases) != set(existing_aliases))
     if changes_tag and (missing := _missing_materials(decision.get('external_citations'))):
         raise MissingMaterials(missing)
@@ -782,7 +873,10 @@ def apply_worker_decision(db: Database, ticket_id: str, decision: dict[str, Any]
         if is_object and action != 'reject':
             object_id = ensure_object(c, target)
             if placement is not None:
-                apply_placement(c, object_id, placement, did)
+                try:
+                    apply_placement(c, object_id, placement, did)
+                except ValueError as exc:
+                    raise ValueError(f'/placement {exc}。请核对有效目录 ID、组引用及父子关系') from exc
         for ev in evidence:
             c.execute('UPDATE tag_proposals SET status=? WHERE id=?',('rejected' if action=='reject' else 'approved',ev['proposal_id']))
             mid = ev['message_id']
@@ -791,7 +885,9 @@ def apply_worker_decision(db: Database, ticket_id: str, decision: dict[str, Any]
             assessment = object_assessments.get(mid, {})
             quote = assessment.get('quote', ev['quote'])
             if not valid_quote(ev['message'], quote):
-                raise ValueError('invalid worker attachment quote')
+                index = next(i for i, row in enumerate(assessments or []) if row['message_id'] == mid)
+                raise ValueError(f'/message_assessments/{index}/quote 收到 {describe_value(quote)}。'
+                                 f'请从消息 {mid!r} 标题或正文原样复制引文，或省略以沿用有效原引文')
             c.execute('INSERT OR IGNORE INTO message_tags VALUES(?,?,?,?,?,?,?)',
                       (mid,target,'worker',decision['research_body'],quote,ev['proposal_id'],did))
         store_citations(c, ticket_id, external)
@@ -965,11 +1061,14 @@ def _review_tickets(db, model, tickets, *, prepared=None, write_guard=None):
 
 def refresh_worker_handoff(db, mid):
     unresolved = _open_message_tickets(db, mid)
-    if unresolved:
-        failures = [r for r in unresolved if r['status'] == 'failed']
-        set_stage(db, mid, 'worker', 'failed' if failures else 'pending',
-                  result={'unresolved_tickets': sorted(r['id'] for r in unresolved)},
-                  error='; '.join(r['research_body'] for r in failures) or None)
+    failed_rows = db.all("""SELECT DISTINCT t.* FROM tickets t JOIN ticket_evidence e ON t.id=e.ticket_id
+                           WHERE e.message_id=? AND t.status='failed' ORDER BY t.id""", (mid,))
+    failures = [row for row in failed_rows if ticket_review_state(row, db) == 'failed']
+    if unresolved or failures:
+        set_stage(db, mid, 'worker', 'pending' if unresolved else 'failed',
+                  result={'unresolved_tickets': [row['id'] for row in unresolved],
+                          'failed_tickets': [row['id'] for row in failures]},
+                  error='; '.join(row['research_body'] or '' for row in failures) or None)
     refresh_handoff(db, mid)
     archive_session(db, mid)
     with db.transaction() as conn:
@@ -1005,7 +1104,7 @@ def _handoff_blocker(db: Database, mid: str) -> str | None:
     failed = {row['stage'] for row in db.all("SELECT stage FROM stage_ledger WHERE message_id=? AND status='failed'", (mid,))}
     if failed == {'worker'} and db.one('''SELECT 1 FROM tickets t JOIN ticket_evidence e ON t.id=e.ticket_id
                                          WHERE e.message_id=? AND t.status='failed' ''', (mid,)):
-        # _open_message_tickets already excluded unresolved failures and classified the old refusal.
+        # The review failed terminally. Keep its audit record and release any approved tags.
         failed.remove('worker')
     if failed:
         return 'needs_review'

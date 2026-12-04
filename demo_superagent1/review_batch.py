@@ -215,7 +215,7 @@ class ReviewCoordinator:
 
 def review_batch(db: Database, model: ModelAdapter, retry_failed: bool = False, *,
                  concurrency: int | None = None) -> list[dict]:
-    concurrency = int(os.getenv('LLM_REVIEW_CONCURRENCY', '1')) if concurrency is None else concurrency
+    concurrency = int(os.getenv('LLM_REVIEW_CONCURRENCY', '4')) if concurrency is None else concurrency
     if concurrency < 1:
         raise ValueError('review concurrency must be positive')
     max_re_reviews = int(os.getenv('LLM_MAX_RE_REVIEWS', '2'))

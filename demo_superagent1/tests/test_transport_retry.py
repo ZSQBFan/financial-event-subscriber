@@ -79,6 +79,15 @@ class TransportRetryTests(unittest.TestCase):
         self.assertTrue(result.error.startswith('invalid model JSON:'))
         self.assertIsNone(result.requests[0]['error'])
 
+    def test_fenced_model_output_explains_how_to_regenerate(self):
+        text = '```json\n{"ok": true}\n```'
+        with patch('urllib.request.urlopen', return_value=self.chat_response(text)) as http:
+            result = ModelAdapter('live').request('Return JSON', {})
+        self.assertEqual(1, http.call_count)
+        self.assertIsNone(result.payload)
+        self.assertTrue(result.error.startswith('invalid model JSON:'))
+        self.assertIn('移除开头与结尾的围栏', result.error)
+
     def test_chat_http_errors_preserve_returned_usage_and_retry_temporary_status(self):
         failure_usage = {'prompt_tokens': 8, 'completion_tokens': 1}
         success_usage = {'prompt_tokens': 8, 'completion_tokens': 3}
@@ -134,6 +143,75 @@ class TransportRetryTests(unittest.TestCase):
         self.assertIn('read timeout', result.requests[0]['error'])
         self.assertTrue(all('response.completed' in row['error'] for row in result.requests[1:3]))
         self.assertIsNone(result.error)
+
+    def test_explicit_upstream_failure_retries_current_turn_with_usage(self):
+        os.environ['LLM_API'] = 'openai-responses'
+        failed_usage = {'input_tokens': 7, 'output_tokens': 2}
+        failed = self.stream(self.event('response.failed', response={
+            'model': 'reported-model', 'status': 'failed', 'usage': failed_usage,
+            'error': {'code': 'upstream_stream_incomplete', 'message': 'upstream disconnected'},
+        }))
+        with patch('urllib.request.urlopen', side_effect=[failed, self.responses_ok()]) as http:
+            result = ModelAdapter('live').request('Return JSON', {})
+        self.assertEqual(result.payload, {'ok': True})
+        self.assertEqual([row['attempt'] for row in result.requests], [1, 2])
+        self.assertEqual(http.call_args_list[0].args[0].data, http.call_args_list[1].args[0].data)
+        self.assertEqual(result.requests[0]['reported_model'], 'reported-model')
+        self.assertEqual(result.requests[0]['usage'], failed_usage)
+        self.assertTrue(result.requests[0]['retryable'])
+
+    def responses_ok(self):
+        return self.json_response({'status': 'completed', 'output': [
+            {'type': 'message', 'content': [{'type': 'output_text', 'text': '{"ok": true}'}]},
+        ]})
+
+    def test_explicit_upstream_failure_exhausts_shared_retry_budget(self):
+        os.environ['LLM_API'] = 'openai-responses'
+        failed = lambda: self.stream(self.event('error', code='upstream_stream_incomplete',
+                                               message='upstream disconnected'))
+        with patch('urllib.request.urlopen', side_effect=[RemoteDisconnected('EOF'), *[failed() for _ in range(3)]]):
+            result = ModelAdapter('live').request('Return JSON', {})
+        self.assertIsNone(result.payload)
+        self.assertEqual([row['attempt'] for row in result.requests], [1, 2, 3, 4])
+        self.assertEqual([row['exhausted'] for row in result.requests], [False, False, False, True])
+        self.assertIn('upstream_stream_incomplete', result.error)
+
+    def test_json_upstream_failure_retries_but_permanent_failure_does_not(self):
+        os.environ['LLM_API'] = 'openai-responses'
+        failed = lambda code: self.json_response({'status': 'failed', 'error': {'code': code}})
+        with patch('urllib.request.urlopen', side_effect=[failed('upstream_stream_incomplete'), self.responses_ok()]):
+            result = ModelAdapter('live').request('Return JSON', {})
+        self.assertEqual(result.payload, {'ok': True})
+        self.assertEqual(len(result.requests), 2)
+        with patch('urllib.request.urlopen', return_value=failed('invalid_request')):
+            result = ModelAdapter('live').request('Return JSON', {})
+        self.assertIsNone(result.payload)
+        self.assertEqual(len(result.requests), 1)
+        self.assertFalse(result.requests[0]['retryable'])
+
+    def test_model_has_no_client_token_or_timeout_cap_and_records_elapsed(self):
+        for api in ('openai-chat', 'openai-responses'):
+            with self.subTest(api=api), patch.dict(os.environ, {
+                'LLM_API': api, 'LLM_TIMEOUT': '120', 'LLM_MAX_OUTPUT_TOKENS': '6000',
+            }), patch('urllib.request.urlopen', return_value=(
+                self.responses_ok() if api == 'openai-responses' else self.chat_response(),
+            )[0]) as http, patch('demo_superagent1.model.time.monotonic', side_effect=[0, 0, 360, 360]):
+                result = ModelAdapter('live').request('Return JSON', {})
+            self.assertEqual(result.payload, {'ok': True})
+            self.assertEqual(result.elapsed_ms, 360000)
+            self.assertEqual(result.requests[0]['elapsed_ms'], 360000)
+            body = json.loads(http.call_args.args[0].data)
+            self.assertNotIn('max_output_tokens', body)
+            self.assertNotIn('max_completion_tokens', body)
+            self.assertIsNone(http.call_args.kwargs['timeout'])
+
+    def test_chat_rejects_provider_truncation_even_when_partial_text_is_json(self):
+        reply = self.json_response({'choices': [{'finish_reason': 'length', 'message': {'content': '{"ok": true}'}}]})
+        with patch('urllib.request.urlopen', return_value=reply) as http:
+            result = ModelAdapter('live').request('Return JSON', {})
+        self.assertIsNone(result.payload)
+        self.assertIn('length', result.error)
+        self.assertEqual(http.call_count, 1)
 
     def test_responses_terminal_incomplete_reports_usage_without_retry(self):
         os.environ['LLM_API'] = 'openai-responses'
@@ -234,6 +312,25 @@ class TransportRetryTests(unittest.TestCase):
         self.assertEqual([entry['result'] for entry in result.tool_calls], [search, page])
         followup = json.loads(http.call_args_list[1].args[0].data)
         self.assertEqual([json.loads(msg['content']) for msg in followup['messages'][-2:]], [search, page])
+
+    def test_responses_ignores_legacy_tool_caps_across_turns(self):
+        del os.environ['LLM_API']
+        calls = [{'type': 'function_call', 'call_id': f'call-{i}', 'name': 'web_search',
+                  'arguments': json.dumps({'query': str(i)})} for i in range(9)]
+        second_call = {**calls[0], 'call_id': 'second-turn'}
+        replies = [self.json_response({'output': calls}), self.json_response({'output': [second_call]}),
+                   self.responses_ok()]
+        with patch.dict(os.environ, {'LLM_MAX_TOOL_CALLS_PER_TURN': '3', 'LLM_MAX_TOOL_TURNS': '1'}), \
+                patch('urllib.request.urlopen', side_effect=replies) as http, \
+                patch('demo_superagent1.tools.execute_tool', return_value={}) as execute:
+            result = ModelAdapter('live').request('Return JSON', {}, tools=TOOL_SCHEMAS)
+        self.assertEqual(result.payload, {'ok': True})
+        self.assertEqual(http.call_args_list[0].args[0].full_url, 'https://model.example.test/v1/responses')
+        self.assertEqual(result.params['tool_concurrency'], 8)
+        self.assertEqual(execute.call_count, 10)
+        followup = json.loads(http.call_args_list[1].args[0].data)
+        self.assertEqual([item['call_id'] for item in followup['input'][-len(calls):]],
+                         [call['call_id'] for call in calls])
 
     def test_responses_independent_web_tools_overlap_and_keep_output_order(self):
         os.environ['LLM_API'] = 'openai-responses'

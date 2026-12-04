@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import io
+import json
 import threading
 import unittest
 from functools import partial
@@ -11,10 +13,23 @@ from demo_superagent1 import pipeline
 from demo_superagent1.db import Database
 from demo_superagent1.durable_pipeline import coordinator_lock, enqueue, run_pipeline, sqlite_delivery
 from demo_superagent1.model import ModelAdapter, ModelResult
+from demo_superagent1.objects import ensure_object
 
 
 class Interrupted(BaseException):
     pass
+
+
+class ObjectFixtureModel(ModelAdapter):
+    def __init__(self):
+        super().__init__(taxonomy='hierarchical')
+
+    def tag(self, message, index, feedback=None):
+        result = super().tag(message, index, feedback)
+        if not result.payload['tags']:
+            name = message['title']
+            result.payload['proposals'] = [{'name': name, 'quote': name, 'scope_hint': name}]
+        return result
 
 
 class DurablePipelineTests(unittest.TestCase):
@@ -27,6 +42,12 @@ class DurablePipelineTests(unittest.TestCase):
         self.first = {'id': 'first', 'title': 'Novel', 'body': 'Novel'}
         self.second = {'id': 'second', 'title': 'Novel', 'body': 'Novel'}
 
+    def seed(self, name):
+        with self.db.transaction() as conn:
+            conn.execute('INSERT INTO tags VALUES (?,?,?,?,?,?,?,?,?)',
+                         (name, 'object', '[]', name, name, 'active', 'fixture', 'now', None))
+            return ensure_object(conn, name)
+
     def test_new_evidence_during_review_forces_re_review(self):
         started = threading.Event()
         delivery_started = threading.Event()
@@ -36,7 +57,7 @@ class DurablePipelineTests(unittest.TestCase):
         failure = []
         outer = self
 
-        class Reviewer(ModelAdapter):
+        class Reviewer(ObjectFixtureModel):
             def tag(self, message, index, feedback=None):
                 if message['id'] == 'second':
                     outer.assertTrue(started.is_set())
@@ -66,10 +87,8 @@ class DurablePipelineTests(unittest.TestCase):
             except Exception as exc:
                 failure.append(exc)
 
-        self.db.conn.execute('INSERT INTO tags VALUES (?,?,?,?,?,?,?,?,?)',
-                             ('Seed', 'entity', '[]', 'Seed definition', 'Seed', 'active', 'fixture', 'now', None))
-        self.db.conn.commit()
-        pipeline.ingest_message(self.db, {'id': 'ready', 'title': 'Seed', 'body': 'Seed'}, ModelAdapter())
+        self.seed('Seed')
+        pipeline.ingest_message(self.db, {'id': 'ready', 'title': 'Seed', 'body': 'Seed'}, ObjectFixtureModel())
 
         def deliver(payload):
             if payload['message_id'] == 'ready':
@@ -94,7 +113,7 @@ class DurablePipelineTests(unittest.TestCase):
 
     def test_batch_ordered_preserves_evidence_and_leaves_later_arrivals_queued(self):
         # Two messages propose the same new tag. The first review must see both.
-        model = ModelAdapter()
+        model = ObjectFixtureModel()
         with DatabaseConnection(self.path.with_name('batch.sqlite')) as batch:
             list(pipeline.ingest_batch(batch, [self.first, self.second], model, concurrency=2))
             pipeline.review_pending(batch, model, concurrency=2)
@@ -104,7 +123,7 @@ class DurablePipelineTests(unittest.TestCase):
         later = {'id': 'later', 'title': 'Other', 'body': 'Other'}
         source = self.path
 
-        class LateArrival(ModelAdapter):
+        class LateArrival(ObjectFixtureModel):
             def tag(self, message, index, feedback=None):
                 if message['id'] == 'first':
                     with DatabaseConnection(source) as producer:
@@ -134,18 +153,18 @@ class DurablePipelineTests(unittest.TestCase):
                 raise TimeoutError('simulated lost receipt')
             return receipt
 
-        result = run_pipeline(self.db, ModelAdapter(), lose_receipt)
+        result = run_pipeline(self.db, ObjectFixtureModel(), lose_receipt)
         self.assertEqual([receipt['duplicate'] for receipt in attempts], [False, True])
         self.assertEqual(result['delivery_attempts'], 2)
         self.assertEqual(result['duplicate_receipts'], 1)
-        self.assertEqual(run_pipeline(self.db, ModelAdapter(), delivery)['delivery_attempts'], 0)
+        self.assertEqual(run_pipeline(self.db, ObjectFixtureModel(), delivery)['delivery_attempts'], 0)
         self.assertEqual(self.db.one('SELECT count(*) FROM worker_decisions')[0], 1)
         self.assertEqual(self.db.one("SELECT count(*) FROM handoff_delivery WHERE status='delivered'")[0], 1)
 
     def test_restart_from_running_intake_keeps_tagger_checkpoint(self):
         enqueue(self.db, self.first)
         deliver = partial(sqlite_delivery, self.sink)
-        model = ModelAdapter()
+        model = ObjectFixtureModel()
         with patch.object(pipeline, '_route_proposal', side_effect=Interrupted):
             with self.assertRaises(Interrupted):
                 run_pipeline(self.db, model, deliver)
@@ -158,9 +177,7 @@ class DurablePipelineTests(unittest.TestCase):
         self.assertEqual(self.db.one('SELECT count(*) FROM ticket_evidence')[0], 1)
 
     def test_restart_finishes_route_checkpoint_for_existing_tags(self):
-        self.db.conn.execute('INSERT INTO tags VALUES (?,?,?,?,?,?,?,?,?)',
-                             ('Novel', 'entity', '[]', 'Novel definition', 'Novel', 'active', 'fixture', 'now', None))
-        self.db.conn.commit()
+        self.seed('Novel')
         enqueue(self.db, self.first)
         deliver = partial(sqlite_delivery, self.sink)
         original = pipeline.set_stage
@@ -172,31 +189,28 @@ class DurablePipelineTests(unittest.TestCase):
 
         with patch.object(pipeline, 'set_stage', side_effect=stop_after_route):
             with self.assertRaises(Interrupted):
-                run_pipeline(self.db, ModelAdapter(), deliver)
+                run_pipeline(self.db, ObjectFixtureModel(), deliver)
         self.reopen_source()
-        self.assertEqual(run_pipeline(self.db, ModelAdapter(), deliver)['delivered'], 1)
+        self.assertEqual(run_pipeline(self.db, ObjectFixtureModel(), deliver)['delivered'], 1)
         self.assertEqual(pipeline.stage_row(self.db, 'first', 'worker')['status'], 'completed')
         self.assertEqual(self.db.one('SELECT count(*) FROM session_archives')[0], 1)
 
     def test_outbox_rechecks_ready_projection_before_sending(self):
-        self.db.conn.execute('INSERT INTO tags VALUES (?,?,?,?,?,?,?,?,?)',
-                             ('Novel', 'entity', '[]', 'Novel definition', 'Novel', 'active', 'fixture', 'now', None))
-        self.db.conn.commit()
-        pipeline.ingest_message(self.db, self.first, ModelAdapter())
+        self.seed('Novel')
+        pipeline.ingest_message(self.db, self.first, ObjectFixtureModel())
         pipeline.set_stage(self.db, 'first', 'route', 'failed')
         with patch('demo_superagent1.durable_pipeline.sqlite_delivery') as deliver:
-            result = run_pipeline(self.db, ModelAdapter(), deliver)
+            result = run_pipeline(self.db, ObjectFixtureModel(), deliver)
             deliver.assert_not_called()
         self.assertEqual(result['delivery_attempts'], 0)
         self.assertEqual(self.db.one('SELECT status FROM handoff_delivery')[0], 'revoked')
 
     def test_invalid_tagger_response_does_not_block_next_message(self):
-        class BadFirst(ModelAdapter):
+        class BadFirst(ObjectFixtureModel):
             def tag(self, message, index, feedback=None):
                 if message['id'] == 'first':
                     return ModelResult({'tags': [], 'proposals': [
-                        {'name': 'Novel', 'kind': [], 'quote': 'Novel'},
-                        {'name': 'Novel', 'kind': 'entity', 'quote': 'Novel', 'why': {}},
+                        {'name': '', 'quote': 'not in source', 'scope_hint': 'Novel'},
                     ]}, 'fake', 'fixture', 'tag', 0)
                 return super().tag(message, index, feedback)
 
@@ -211,22 +225,92 @@ class DurablePipelineTests(unittest.TestCase):
         deliver = partial(sqlite_delivery, self.sink)
         with patch.object(ModelAdapter, 'review', side_effect=Interrupted):
             with self.assertRaises(Interrupted):
-                run_pipeline(self.db, ModelAdapter(), deliver)
+                run_pipeline(self.db, ObjectFixtureModel(), deliver)
         self.assertEqual(self.db.one('SELECT status FROM tickets')[0], 'running')
         self.assertEqual(self.db.one('SELECT count(*) FROM review_claims')[0], 1)
         self.reopen_source()
-        report = run_pipeline(self.db, ModelAdapter(), deliver)
+        report = run_pipeline(self.db, ObjectFixtureModel(), deliver)
         self.assertEqual((report['reviews'], report['delivered']), (1, 1))
         self.assertEqual(self.db.one('SELECT count(*) FROM review_claims')[0], 0)
+
+    def test_exhausted_review_delivers_other_approved_tag_only(self):
+        class MixedReview(ObjectFixtureModel):
+            def tag(self, message, index, feedback=None):
+                result = super().tag(message, index, feedback)
+                result.payload['proposals'] = [
+                    {'name': name, 'quote': name, 'scope_hint': name}
+                    for name in ('Novel', 'Rival')
+                ]
+                return result
+
+            def review(self, ticket, evidence, index, feedback=None, history_lookup=None):
+                if ticket['proposed_name'] == 'Rival':
+                    return ModelAdapter('live').request('Review', {})
+                return super().review(ticket, evidence, index, feedback, history_lookup)
+
+        model = MixedReview()
+        message = {'id': 'mixed', 'title': 'Novel Rival', 'body': 'Novel Rival'}
+        pipeline.ingest_message(self.db, message, model)
+        self.assertEqual(self.db.one('SELECT status FROM messages')[0], 'waiting_review')
+        seen = []
+
+        def deliver(payload):
+            seen.append(payload)
+            return sqlite_delivery(self.sink, payload)
+
+        class InterruptedResponse(io.BytesIO):
+            headers = {'Content-Type': 'text/event-stream'}
+
+        event = {'type': 'response.failed', 'response': {'status': 'failed', 'error': {
+            'code': 'upstream_stream_incomplete', 'message': 'link dropped',
+        }}}
+        stream = f'data: {json.dumps(event)}\n\n'.encode()
+        with patch.dict('os.environ', {'LLM_API': 'openai-responses', 'LLM_MODEL': 'fixture',
+                                       'LLM_BASE_URL': 'https://model.example.test/v1', 'LLM_API_KEY': 'fixture-key'}), \
+                patch('urllib.request.urlopen', side_effect=lambda *args, **kwargs: InterruptedResponse(stream)) as http:
+            result = run_pipeline(self.db, model, deliver, reviewers=1)
+        self.assertEqual(http.call_count, 4)
+        self.assertEqual((result['review_failed'], result['delivered']), (1, 1))
+        failed = self.db.one("SELECT status,decision_json FROM tickets WHERE proposed_name='Rival'")
+        self.assertEqual(failed['status'], 'failed')
+        self.assertEqual(json.loads(failed['decision_json'])['failure_kind'], 'transport')
+        self.assertEqual(pipeline.stage_row(self.db, 'mixed', 'worker')['status'], 'failed')
+        self.assertEqual([tag['tag_name'] for tag in seen[0]['tags']], ['Novel'])
+        self.assertEqual(seen[0]['unresolved'], [])
+        self.assertEqual(run_pipeline(self.db, model, deliver)['delivered'], 0)
+
+    def test_restart_refreshes_old_waiting_messages_without_retrying_failed_tickets(self):
+        class CandidateReview(ObjectFixtureModel):
+            def tag(self, message, index, feedback=None):
+                result = super().tag(message, index, feedback)
+                result.payload['proposals'] = [{'name': 'Rival', 'quote': 'Rival', 'scope_hint': 'Rival'}]
+                return result
+
+        model = CandidateReview()
+        self.seed('Novel')
+        pipeline.ingest_message(self.db, {'id': 'with-tag', 'title': 'Novel Rival', 'body': 'Novel Rival'}, model)
+        pipeline.ingest_message(self.db, {'id': 'no-tag', 'title': 'Rival', 'body': 'Rival'}, model)
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE tickets SET status='failed', decision_json=?",
+                         (json.dumps({'failure_kind': 'transport', 'error': 'upstream disconnected'}),))
+            conn.execute('DELETE FROM handoff_refresh_queue')  # Old code already consumed these events.
+        self.assertEqual([row[0] for row in self.db.all('SELECT status FROM messages')], ['waiting_review'] * 2)
+        self.reopen_source()
+        with patch.object(model, 'review', side_effect=AssertionError('terminal ticket was not reopened')):
+            result = run_pipeline(self.db, model, partial(sqlite_delivery, self.sink))
+        self.assertEqual((result['reviews'], result['delivered']), (0, 1))
+        statuses = dict(self.db.all('SELECT id,status FROM messages'))
+        self.assertEqual(statuses, {'with-tag': 'tagged', 'no-tag': 'needs_review'})
+        self.assertEqual(self.db.one("SELECT count(*) FROM handoffs WHERE status='ready'")[0], 1)
 
     def test_delivery_retry_limit_and_explicit_resume(self):
         enqueue(self.db, self.first)
         with patch('demo_superagent1.durable_pipeline.sqlite_delivery', side_effect=TimeoutError('offline')) as deliver:
-            first = run_pipeline(self.db, ModelAdapter(), deliver, delivery_limit=2)
+            first = run_pipeline(self.db, ObjectFixtureModel(), deliver, delivery_limit=2)
             self.assertEqual((first['delivery_attempts'], first['delivery_failed']), (2, 1))
-            replay = run_pipeline(self.db, ModelAdapter(), deliver)
+            replay = run_pipeline(self.db, ObjectFixtureModel(), deliver)
             self.assertEqual(replay['delivery_attempts'], 0)
-        recovered = run_pipeline(self.db, ModelAdapter(), partial(sqlite_delivery, self.sink), retry_failed=True)
+        recovered = run_pipeline(self.db, ObjectFixtureModel(), partial(sqlite_delivery, self.sink), retry_failed=True)
         self.assertEqual((recovered['delivery_attempts'], recovered['delivered']), (1, 1))
 
     def test_restart_refreshes_handoff_after_review_commit(self):
@@ -241,11 +325,11 @@ class DurablePipelineTests(unittest.TestCase):
 
         with patch.object(pipeline, 'refresh_handoff', side_effect=interrupt_after_commit):
             with self.assertRaises(Interrupted):
-                run_pipeline(self.db, ModelAdapter(), deliver)
+                run_pipeline(self.db, ObjectFixtureModel(), deliver)
         self.assertEqual(self.db.one('SELECT count(*) FROM worker_decisions')[0], 1)
         self.assertEqual(self.db.one('SELECT count(*) FROM handoffs')[0], 0)
         self.reopen_source()
-        result = run_pipeline(self.db, ModelAdapter(), deliver)
+        result = run_pipeline(self.db, ObjectFixtureModel(), deliver)
         self.assertEqual((result['reviews'], result['delivered']), (0, 1))
         self.assertEqual(self.db.one('SELECT count(*) FROM handoff_refresh_queue')[0], 0)
 
@@ -257,10 +341,10 @@ class DurablePipelineTests(unittest.TestCase):
             raise Interrupted
 
         with self.assertRaises(Interrupted):
-            run_pipeline(self.db, ModelAdapter(), interrupt_after_send)
+            run_pipeline(self.db, ObjectFixtureModel(), interrupt_after_send)
         self.assertEqual(self.db.one('SELECT status FROM handoff_delivery')[0], 'running')
         self.reopen_source()
-        result = run_pipeline(self.db, ModelAdapter(), partial(sqlite_delivery, self.sink))
+        result = run_pipeline(self.db, ObjectFixtureModel(), partial(sqlite_delivery, self.sink))
         self.assertEqual((result['delivered'], result['duplicate_receipts']), (1, 1))
         self.assertEqual(tuple(self.db.one('SELECT status,attempts FROM handoff_delivery')), ('delivered', 2))
 
@@ -268,7 +352,7 @@ class DurablePipelineTests(unittest.TestCase):
         enqueue(self.db, self.first)
         deliver = partial(sqlite_delivery, self.sink)
         with coordinator_lock(self.path), self.assertRaisesRegex(ValueError, 'another scheduler'):
-            run_pipeline(self.db, ModelAdapter(), deliver)
+            run_pipeline(self.db, ObjectFixtureModel(), deliver)
         with self.assertRaisesRegex(ValueError, 'immutable message conflict'):
             enqueue(self.db, {**self.first, 'body': 'changed'})
         with self.assertRaisesRegex(ValueError, 'body must be a string'):
@@ -278,7 +362,7 @@ class DurablePipelineTests(unittest.TestCase):
             raise Interrupted
         self.assertEqual(tuple(self.db.one('SELECT status,attempts FROM pipeline_inbox')), ('queued', 0))
         self.assertFalse(self.db.conn.in_transaction)
-        self.assertEqual(run_pipeline(self.db, ModelAdapter(), deliver)['delivered'], 1)
+        self.assertEqual(run_pipeline(self.db, ObjectFixtureModel(), deliver)['delivered'], 1)
 
     def test_watch_processes_more_batches_than_worker_window(self):
         stop = threading.Event()
@@ -303,10 +387,10 @@ class DurablePipelineTests(unittest.TestCase):
         timer = threading.Timer(5, stop.set)
         timer.start()
         try:
-            report = run_pipeline(self.db, ModelAdapter(), replenish, taggers=2, reviewers=2, watch=True, stop=stop)
+            report = run_pipeline(self.db, ObjectFixtureModel(), replenish, taggers=2, reviewers=2, watch=True, stop=stop)
         finally:
             timer.cancel()
-        run_pipeline(self.db, ModelAdapter(), delivery)
+        run_pipeline(self.db, ObjectFixtureModel(), delivery)
         self.assertEqual(len(delivered), batches)
         self.assertEqual(len(set(delivered)), batches)
         self.assertLessEqual(report['peak_intake_jobs'], 2)
