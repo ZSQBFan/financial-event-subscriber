@@ -15,7 +15,7 @@ from .db import Database, content_hash, now, stable_id
 from .model import ModelAdapter, ModelResult, PROMPT_VERSION
 from .object_tagging import OBJECT_TAXONOMIES, gate_objects, load_tagger_index
 from .output_repair import (MISSING, REPAIR_LIMIT, apply_field_patches, describe_value,
-                            format_error as _format_error, legacy_pointer, pointer)
+                            format_error as _format_error, legacy_pointer, pointer, worker_fields)
 
 KINDS = {'entity', 'theme', 'asset'}
 
@@ -631,6 +631,22 @@ class WorkerFormatError(ValueError):
         self.feedback = feedback or {'': message}
 
 
+class WorkerRewriteRequired(WorkerFormatError):
+    """Unknown result fields can contain information the full rewrite must retain."""
+
+
+def _check_worker_output_fields(decision, kind):
+    if not isinstance(decision, dict):
+        return
+    feedback = {
+        pointer(key): f'{pointer(key)} 是未定义字段，收到 {describe_value(decision[key])}。'
+                      '请保留其中有依据的信息，将其归入合法字段后重写完整结果。'
+        for key in sorted(decision.keys() - set(worker_fields(kind)))
+    }
+    if feedback:
+        raise WorkerRewriteRequired('；'.join(feedback.values()), feedback)
+
+
 class WorkerKindConflict(ValueError):
     """The worker explicitly chose a valid category different from the ticket's."""
 
@@ -951,6 +967,8 @@ def _review_tickets(db, model, tickets, *, prepared=None, write_guard=None):
         def apply_or_supplement(result):
             nonlocal rid, current, supplement_id
             try:
+                if not result.error and result.mode == 'live':
+                    _check_worker_output_fields(result.payload, ticket['kind'])
                 return apply(result)
             except MissingMaterials as exc:
                 base_id = rid
@@ -982,6 +1000,7 @@ def _review_tickets(db, model, tickets, *, prepared=None, write_guard=None):
             draft = original.payload if isinstance(original.payload, dict) else None
             candidate = original
             patch_error = None
+            rewrite_source = None
             for attempt in range(REPAIR_LIMIT + 1):
                 try:
                     if patch_error:
@@ -995,23 +1014,28 @@ def _review_tickets(db, model, tickets, *, prepared=None, write_guard=None):
                     if attempt == REPAIR_LIMIT:
                         raise
                     feedback = exc.feedback if patch_error is None else {**feedback, '': str(exc)}
-                    repair_mode = 'fields' if draft is not None else 'regenerate'
-                    repair_fields = [path for path in feedback if path]
+                    if isinstance(exc, WorkerRewriteRequired) and rewrite_source is None:
+                        rewrite_source = candidate.payload
+                    repair_mode = ('rewrite' if rewrite_source is not None else
+                                   'fields' if draft is not None else 'regenerate')
+                    repair_fields = [path for path in feedback if path] if repair_mode != 'rewrite' else []
                     repair_audit = {'original_model_run_id': original_id, 'mode': repair_mode, 'fields': repair_fields,
                                     'attempt': attempt + 1, 'validation_feedback': feedback}
                     saved = (_stored_worker_result(db, role + ':format-repair', original_id=original_id,
                                                    repair_attempt=attempt + 1) if resume else None)
-                    if saved and (not saved[1].error or _format_error(saved[1].error)):
+                    if (saved and saved[2].get('mode') == repair_mode and
+                            (not saved[1].error or _format_error(saved[1].error))):
                         repair_id, repaired, _ = saved
                     else:
                         repaired = model.repair_review(dict(ticket), detail['evidence'], index, original, feedback,
-                                                       draft=draft)
+                                                       draft=rewrite_source if repair_mode == 'rewrite' else draft,
+                                                       rewrite=repair_mode == 'rewrite')
                         repair_id = record_model(db, role + ':format-repair', repaired, repair=repair_audit)
                     rid, current = repair_id, repaired
                     patch_error = None
                     if repaired.error and not _format_error(repaired.error):
                         raise ValueError(repaired.error)
-                    if draft is None:
+                    if draft is None or repair_mode == 'rewrite':
                         if isinstance(repaired.payload, dict) and not repaired.error:
                             draft = repaired.payload
                         candidate = repaired

@@ -195,6 +195,45 @@ class ObjectPipelineTests(unittest.TestCase):
         self.assertIn('/patches/0/op', contexts[3]['validation_feedback'][''])
         self.assertEqual(['/kind'], contexts[3]['allowed_paths'])
 
+    def test_worker_rewrites_complete_decision_to_move_misplaced_scope(self):
+        model = ModelAdapter('fake', taxonomy='hierarchical')
+        message = {'id': 'rewrite', 'title': 'CPI shelter rose', 'body': 'The CPI shelter index excludes home sale prices.'}
+        proposal = {'name': 'CPI shelter', 'quote': message['title'], 'scope_hint': 'CPI shelter'}
+        with patch.object(model, 'tag', return_value=ModelResult({'proposals': [proposal]}, 'fake', 'fixture', '', 0)):
+            ingest_message(self.db, message, model)
+        model.mode = 'live'
+        full = {'decision': 'approve', 'kind': 'object', 'research_body': 'Distinct CPI index.',
+                'aliases': [], 'one_liner': 'The shelter index',
+                'scope_hint': 'Tracks CPI shelter',
+                'citations': [{'message_id': 'rewrite', 'quote': message['title']}],
+                'external_citations': [{'source_url': 'https://example.test/cpi', 'quote': message['body']}]}
+        original = {**full, 'extra_note': 'excludes home sale prices'}
+        fixed = {**full, 'scope_hint': 'Tracks CPI shelter; excludes home sale prices'}
+        contexts = []
+
+        def reply(prompt, context, tools=None, **options):
+            contexts.append((prompt, context, tools))
+            if len(contexts) > 1:
+                self.assertFalse(self.db.all('SELECT * FROM worker_decisions'))
+            payload = [original, {'patches': [{'path': '/extra_note', 'value': None}]}, fixed][len(contexts) - 1]
+            return ModelResult(payload, 'live', 'fixture', prompt, 0)
+
+        with patch.object(model, 'request', side_effect=reply):
+            result = review_pending(self.db, model)
+        self.assertEqual(result[0]['action'], 'new')
+        self.assertEqual(result[0]['repair_mode'], 'rewrite')
+        self.assertEqual(len(contexts), 3)
+        for prompt, context, tools in contexts[1:]:
+            self.assertIn('完整', prompt)
+            self.assertEqual(context['original_decision'], original)
+            self.assertIn('scope_hint', context['allowed_fields'])
+            self.assertNotIn('extra_note', context['allowed_fields'])
+            self.assertNotIn('allowed_paths', context)
+            self.assertIsNone(tools)
+        self.assertIn('/extra_note', contexts[1][1]['validation_feedback'])
+        self.assertEqual(json.loads(self.db.one('SELECT decision_json FROM tickets')[0]), fixed)
+        self.assertEqual(self.db.one('SELECT scope_hint FROM tags')[0], fixed['scope_hint'])
+
     def test_object_history_returns_original_text_without_state_contract(self):
         from contextlib import redirect_stdout
         from io import StringIO

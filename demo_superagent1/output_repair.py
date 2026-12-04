@@ -7,6 +7,16 @@ from reprlib import repr as bounded_repr
 REPAIR_LIMIT = 3
 MISSING = object()
 
+WORKER_FIELDS = frozenset({
+    'decision', 'kind', 'research_body', 'tag_name', 'change', 'merge_to_existing',
+    'aliases', 'one_liner', 'scope_hint', 'citations', 'external_citations',
+    'message_assessments', 'reject_reason',
+})
+
+
+def worker_fields(kind):
+    return sorted(WORKER_FIELDS | ({'placement'} if kind == 'object' else set()))
+
 
 def pointer(*parts):
     return ''.join('/' + str(part).replace('~', '~0').replace('/', '~1') for part in parts)
