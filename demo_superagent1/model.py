@@ -360,8 +360,7 @@ class ModelAdapter:
     def reconsider_empty_tag(self, message, index):
         directory = DirectoryView(index)
         feedback = {'': '上次通过校验的 tags 和 proposals 均为空。请重读标题和正文，按对象范围核对目录，再完整输出。'}
-        prompt = tagger_prompt() + ('\n\n这是双空结果的复查。目录没有合适对象时，提议原文支持的新对象。'
-                                    '确实没有受原文支持的对象时允许两个数组都为空，不要凑标签。')
+        prompt = tagger_prompt() + '\n\n' + load_prompt('tagger-reconsider-suffix')
         tools = DIRECTORY_TOOLS if self.taxonomy == 'hierarchical' else None
         return self.request(prompt, self._object_context(directory, message, feedback),
                             tools=tools, local_tool=directory.invoke)
@@ -369,13 +368,15 @@ class ModelAdapter:
     def repair_tag(self, message, index, original, feedback, *, draft):
         if self.mode != 'live':
             return self.tag(message, index, list(feedback.values()))
-        prompt = tagger_prompt()
+        prompt = tagger_prompt(include_output=draft is None) + '\n\n' + repair_prompt(draft=draft)
+        if draft is not None:
+            prompt += '\n' + load_prompt('tagger-field-repair-suffix')
         context = self._object_context(DirectoryView(index), message, feedback)
         context.update(repair_mode='fields' if draft is not None else 'regenerate',
                        allowed_paths=[path for path in feedback if path],
                        draft=draft, original_response=original.raw if draft is None else None,
                        previous_directory_results=original.tool_calls or [])
-        return self.request(prompt + '\n\n' + repair_prompt(draft=draft), context)
+        return self.request(prompt, context)
 
     def plan_proposal(self, proposal: dict[str, Any], message: dict[str, Any], routing: dict[str, Any]) -> ModelResult:
         prompt = load_prompt('router-prompt')
@@ -420,7 +421,7 @@ class ModelAdapter:
                            repair_mode='rewrite', allowed_fields=worker_fields(ticket['kind']))
             return self.request(prompt, context) if self.mode == 'live' else self.review(ticket, evidence, index, feedback)
 
-        prompt = worker_prompt(ticket) + '\n\n' + repair_prompt(draft=draft)
+        prompt = worker_prompt(ticket, include_output=draft is None) + '\n\n' + repair_prompt(draft=draft)
         prompt += ' ' + load_prompt('worker-field-repair-suffix')
         context = self._review_context(ticket, evidence, index, feedback)
         fields = [path for path in feedback if path]
@@ -446,9 +447,9 @@ class ModelAdapter:
                 value = row.get(key, MISSING) if isinstance(row, dict) else MISSING
                 expected = '资料链接' if key == 'source_url' else '同一资料中的逐字引文'
                 location = path if isinstance(row, dict) else f'/external_citations/{i}'
-                feedback[location] = (f'收到 {describe_value(value)}，在原下标 {i} 填写{expected}。'
+                feedback[location] = (f'收到 {describe_value(value)}，第 {i} 项缺{expected}，请提交含 source_url 和 quote 的同一资料。'
                                       if isinstance(row, dict) else
-                                      f'收到 {describe_value(row)}，在原下标 {i} 填写含 source_url 和 quote 的对象。')
+                                      f'收到 {describe_value(row)}，第 {i} 项需提交含 source_url 和 quote 的对象。')
         context = self._review_context(ticket, evidence, index, feedback)
         context.update(original_decision=decision, previous_research=previous_research, missing_fields=missing_fields)
         if self.mode == 'live':

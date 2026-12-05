@@ -149,6 +149,9 @@ class ObjectPipelineTests(unittest.TestCase):
              patch.object(model, 'plan_proposal', side_effect=lambda *_: ModelResult(next(replies), 'live', 'fixture', '', 0)) as plan:
             ingest_message(self.db, {'id': 'opec', 'title': proposal['quote']}, model)
         self.assertEqual(4, plan.call_count)
+        self.assertIn('"final_choice"', plan.call_args_list[1].args[2]['validation_feedback'])
+        self.assertIn('"/action"', plan.call_args_list[2].args[2]['validation_feedback'])
+        self.assertIn('{"action":"new"}', plan.call_args_list[2].args[2]['validation_feedback'])
         self.assertEqual('OPEC+ supply policy', self.db.one('SELECT proposed_name FROM tickets')[0])
         self.assertIn('/action', plan.call_args.args[2]['validation_feedback'])
 

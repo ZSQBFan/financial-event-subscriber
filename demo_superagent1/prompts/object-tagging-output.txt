@@ -1,0 +1,2 @@
+只输出一个包含 tags 和 proposals 两个数组的 JSON 对象。tags 元素为 {"object_id":"目录 ID","quote":"逐字引用","why":"适用理由"}。proposals 元素为 {"name":"具体对象","quote":"逐字引用","scope_hint":"纳入和排除范围","why":"跟踪理由","suggested_parent_ids":[]}。每个 quote 都须是当前消息 title 或 body 单个字段内的连续逐字原文，并支持对应对象。
+无已有对象时的结构示例：{"tags":[],"proposals":[{"name":"美国10年期国债拍卖","quote":"10-year note auction","scope_hint":"纳入10年期美债拍卖的发行与认购结果，排除二级市场收益率变动","why":"可独立跟踪的拍卖活动","suggested_parent_ids":[]}]}。示例仅说明结构，使用当前消息的原文与可用目录。

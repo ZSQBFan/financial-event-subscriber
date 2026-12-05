@@ -56,7 +56,17 @@ def describe_value(value):
 
 def json_error(text, error):
     if isinstance(text, str) and text.lstrip().startswith('```'):
-        return '收到 Markdown 代码围栏。移除开头与结尾的围栏，只提交其中的 JSON 对象。'
+        lines = text.strip().splitlines()
+        fences = [i for i, line in enumerate(lines) if line.lstrip().startswith('```')]
+        if len(fences) > 2:
+            detail = '收到多个代码块，请只保留一个 JSON 对象'
+        elif len(fences) == 2 and any(line.strip() for line in lines[fences[1] + 1:]):
+            detail = '代码围栏后有尾随正文，请删除说明'
+        elif len(fences) == 2 and lines[0].strip().casefold() in ('```', '```json'):
+            detail = f'围栏内 JSON 无效：{error}'
+        else:
+            detail = '收到未闭合或非 JSON 类型的 Markdown 代码围栏'
+        return detail + '。移除围栏，只提交完整 JSON 对象。'
     return f'{error}。请检查对应位置，只提交完整 JSON 对象。'
 
 

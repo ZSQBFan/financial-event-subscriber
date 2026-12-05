@@ -4,7 +4,7 @@ from .output_repair import pointer, string_list_errors
 
 HISTORY_TOOL = {'type': 'function', 'function': {
     'name': 'tag_history',
-    'description': 'Read prior messages carrying all named active tags. Excludes every message attached to this review ticket. Use canonical names from full_tag_index.',
+    'description': 'Read prior messages directly assigned all named active tags. Does not expand descendants. Excludes every message attached to this review ticket. Use canonical names from full_tag_index.',
     'parameters': {'type': 'object', 'properties': {
         'tag_names': {'type': 'array', 'items': {'type': 'string'}, 'minItems': 1, 'maxItems': 8}},
         'required': ['tag_names'], 'additionalProperties': False}}}

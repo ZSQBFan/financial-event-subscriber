@@ -1,0 +1,1 @@
+本轮不开放目录工具。核对原稿、root_objects 或 full_object_index，以及 previous_directory_results 里已经展示的 ID。修复路径只来自 allowed_paths。

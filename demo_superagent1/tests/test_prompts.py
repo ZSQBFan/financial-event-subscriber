@@ -36,6 +36,7 @@ class PromptTests(unittest.TestCase):
     def test_worker_shares_rules_and_preserves_legacy_separator(self):
         self.template('worker-object-intro', '分层说明\n')
         self.template('worker-legacy-intro', '历史说明\n')
+        self.template('worker-review-output', '\n')
         self.template('worker-review-rules', '共享规则\n')
         self.assertEqual(prompts.worker_prompt({'kind': 'object'}), '分层说明\n共享规则')
         self.assertEqual(prompts.worker_prompt({'kind': 'entity'}), '历史说明\n共享规则\n')
@@ -44,10 +45,27 @@ class PromptTests(unittest.TestCase):
 
     def test_repair_variants_use_separate_files(self):
         self.template('object-tagging-prompt', '分层打标\n')
+        self.template('object-tagging-output', '完整标签结构\n')
         self.template('repair-regenerate', '重出完整结果\n')
         self.template('repair-fields', '修复字段\n')
+        self.template('tagger-field-repair-suffix', '目录边界\n')
         original = ModelResult(None, 'live', 'fixture', '', 0)
-        for draft, text in ((None, '重出完整结果'), ({}, '修复字段')):
-            with self.subTest(draft=draft):
-                result = self.model.repair_tag({}, [], original, {}, draft=draft)
-                self.assertEqual(json.loads(result.prompt)['system'], f'分层打标\n\n\n{text}')
+        full = self.model.repair_tag({}, [], original, {}, draft=None)
+        fields = self.model.repair_tag({}, [], original, {}, draft={})
+        self.assertIn('完整标签结构', json.loads(full.prompt)['system'])
+        self.assertIn('重出完整结果', json.loads(full.prompt)['system'])
+        self.assertIn('修复字段', json.loads(fields.prompt)['system'])
+        self.assertNotIn('完整标签结构', json.loads(fields.prompt)['system'])
+
+    def test_worker_fields_excludes_full_schema_and_rewrite_keeps_it(self):
+        for name, text in [('worker-object-intro', '对象规则'), ('worker-review-rules', '共享规则'),
+                           ('worker-review-output', '完整审核结构'), ('repair-fields', '字段补丁'),
+                           ('worker-field-repair-suffix', '字段细则'), ('worker-rewrite-suffix', '重写原稿')]:
+            self.template(name, text + '\n')
+        ticket = {'kind': 'object'}
+        original = ModelResult(None, 'live', 'fixture', '', 0)
+        fields = self.model.repair_review(ticket, [], [], original, {}, draft={})
+        rewrite = self.model.repair_review(ticket, [], [], original, {}, draft={}, rewrite=True)
+        self.assertIn('共享规则', json.loads(fields.prompt)['system'])
+        self.assertNotIn('完整审核结构', json.loads(fields.prompt)['system'])
+        self.assertIn('完整审核结构', json.loads(rewrite.prompt)['system'])

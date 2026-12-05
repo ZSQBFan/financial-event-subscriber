@@ -114,8 +114,12 @@ def _route_proposal(db: Database, mid: str, message: dict, item: dict, model: Mo
                       for tid in current}
         available = {action for options in inspection.values() for action in options}
         legal = ['new', *(action for action, ids in actions.items() if ids)]
-        choice_hint = ('最终可选动作 ' + ', '.join(legal) + '。选择关联动作时从对应 candidate_ids 选 ID'
-                       if len(legal) > 1 else '当前没有可关联工单，请设置 /action 为 "new"')
+        examples = [{'action': 'new'}]
+        examples.extend({'action': action, 'ticket_id': ids[0]} for action, ids in actions.items() if ids)
+        choice_hint = '本轮最终动作示例：' + ' 或 '.join(json.dumps(example, ensure_ascii=False, separators=(',', ':'))
+                                                     for example in examples)
+        if len(legal) > 1:
+            choice_hint += '。关联动作使用对应名单中的工单 ID'
         context = {'pending_query_results': [{**row, **inspected.get(tid, {}), 'available_inspections': inspection[tid]}
                                              for tid, row in current.items()],
                    'attach_candidate_ids': actions['attach'], 'concluded_candidate_ids': actions['reopen'],
@@ -136,9 +140,13 @@ def _route_proposal(db: Database, mid: str, message: dict, item: dict, model: Mo
                 raise RouteError(f'路由响应根节点应为含 action 的对象，收到 {describe_value(plan.payload)}')
             payload = plan.payload
             action, tid = payload.get('action', MISSING), payload.get('ticket_id', MISSING)
+            if action is MISSING:
+                wrong_keys = [f'收到键 {json.dumps(key, ensure_ascii=False)}，值为 {describe_value(payload[key])}'
+                              for key in ('/action', 'final_choice') if key in payload]
+                detail = '。' + '；'.join(wrong_keys) + '。请使用键 "action"' if wrong_keys else ''
+                raise RouteError('/action 缺失' + detail)
             if action not in context['legal_actions']:
-                raise RouteError('/action 缺失' if action is MISSING else
-                                 f'/action 收到 {describe_value(action)}，动作不在可选范围')
+                raise RouteError(f'/action 收到 {describe_value(action)}，动作不在可选范围')
             if action != 'new':
                 permitted = actions[action] if action in actions else [
                     candidate for candidate, options in inspection.items() if action in options]

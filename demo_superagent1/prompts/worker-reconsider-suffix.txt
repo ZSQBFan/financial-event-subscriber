@@ -1,1 +1,1 @@
-工单快照已变化，请按当前证据重新判断。可复用 previous_research 中仍相关的网页资料。
+工单快照已变化，请按当前证据重新判断。可复用 previous_research 中仍相关的网页资料。 按最新目录、关系和当前 evidence 重新决定。previous_research 只复用仍相关且可核对的资料。

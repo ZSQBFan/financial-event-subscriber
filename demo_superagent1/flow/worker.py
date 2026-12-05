@@ -39,14 +39,15 @@ def _missing_materials(value) -> list[str]:
 
 
 def _merge_materials(original: dict, supplement: dict) -> dict:
-    first = _material_rows(original.get('external_citations'))
-    extra = _material_rows(supplement.get('external_citations'))
-    combined = list(first)
-    for i, row in enumerate(extra):
-        # A partial answer can fill the blank in the matching original row only.
-        if i < len(first) and not any(k in first[i] and first[i][k] != v for k, v in row.items()):
-            combined[i] = {**first[i], **row}
-        elif row:
+    combined = _material_rows(original.get('external_citations'))
+    for row in _complete_materials(supplement.get('external_citations')):
+        same_url = [i for i, prior in enumerate(combined) if prior.get('source_url') == row['source_url']]
+        if any(combined[i].get('quote') == row['quote'] for i in same_url):
+            continue
+        if len(same_url) == 1 and 'quote' not in combined[same_url[0]]:
+            i = same_url[0]
+            combined[i] = {**combined[i], **row}
+        else:
             combined.append(row)
     revised = {**original, 'external_citations': combined}
     if _nonblank(support := supplement.get('research_support')):

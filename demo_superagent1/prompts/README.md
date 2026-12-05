@@ -4,14 +4,14 @@
 
 | 用途 | 文本文件 |
 | --- | --- |
-| 分层 Tagger、Tagger 修复的基础提示词 | [object-tagging-prompt.txt](object-tagging-prompt.txt) |
+| 分层 Tagger 业务规则、完整输出与复查、字段修订补充说明 | [object-tagging-prompt.txt](object-tagging-prompt.txt)、[object-tagging-output.txt](object-tagging-output.txt)、[tagger-reconsider-suffix.txt](tagger-reconsider-suffix.txt)、[tagger-field-repair-suffix.txt](tagger-field-repair-suffix.txt) |
 | 提案路由及动作纠正 | [router-prompt.txt](router-prompt.txt) |
-| Worker 审核：现行分层对象、历史平面工单及两者共同规则 | [worker-object-intro.txt](worker-object-intro.txt)、[worker-legacy-intro.txt](worker-legacy-intro.txt)、[worker-review-rules.txt](worker-review-rules.txt) |
+| Worker 审核：现行分层对象、历史平面工单及两者共同规则 | [worker-object-intro.txt](worker-object-intro.txt)、[worker-legacy-intro.txt](worker-legacy-intro.txt)、[worker-review-rules.txt](worker-review-rules.txt)、[worker-review-output.txt](worker-review-output.txt) |
 | Worker 补外引 | [worker-supplement-citations.txt](worker-supplement-citations.txt) |
 | Worker 快照变更重审、整稿重写、字段修复追加说明 | [worker-reconsider-suffix.txt](worker-reconsider-suffix.txt)、[worker-rewrite-suffix.txt](worker-rewrite-suffix.txt)、[worker-field-repair-suffix.txt](worker-field-repair-suffix.txt) |
 | Tagger / Worker 共用的重新生成、字段补丁提示词 | [repair-regenerate.txt](repair-regenerate.txt)、[repair-fields.txt](repair-fields.txt) |
 | 用户消息中 JSON 输入前的说明 | [user-input-prefix.txt](user-input-prefix.txt) |
 
-[加载器](__init__.py) 和 [模型适配器](../model.py) 按调用场景组装正文、追加提示和输入。共享规则只维护一份，历史工单仍使用原来的兼容提示。新拆出的模板可保留一个文件末尾换行，加载时会去掉这个末尾换行，由 Python 加上所需的拼接分隔符；原 Tagger 文件沿用以往行为。
+[加载器](__init__.py) 和 [模型适配器](../model.py) 按调用场景组装正文、追加提示和输入。字段补丁轮次加载业务规则和补丁契约。首次审核、全量重新生成和整稿重写加载完整输出规则。模板末尾可保留一个换行，拼接分隔符由加载器管理。
 
 实跑可在源库 `model_runs.prompt_text` 看每次调用组装后的实际文本，在 `model_runs.params_json` 查系统提示的 `prompt_sha256`。离线 `fake` 适合验证流程，标签质量需用模型实跑比较。
