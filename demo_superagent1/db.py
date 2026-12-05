@@ -30,7 +30,11 @@ CREATE TABLE IF NOT EXISTS tag_proposals (
   status TEXT NOT NULL CHECK(status IN ('pending','approved','rejected')),
   raw_json TEXT NOT NULL, created_at TEXT NOT NULL
 );
-CREATE UNIQUE INDEX IF NOT EXISTS uq_pending_proposal ON tag_proposals(proposed_name, kind) WHERE status='pending';
+CREATE TABLE IF NOT EXISTS ticket_groups (
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL,
+  research_body TEXT NOT NULL DEFAULT '', research_decision_id TEXT,
+  created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS tickets (
   id TEXT PRIMARY KEY, type TEXT NOT NULL CHECK(type='tag_review'),
   status TEXT NOT NULL CHECK(status IN ('queued','running','completed','failed')),
@@ -237,6 +241,16 @@ class Database:
         for name, decl in additions.items():
             if name not in cols:
                 self.conn.execute(f'ALTER TABLE handoffs ADD COLUMN {name} {decl}')
+        cols = {r['name'] for r in self.conn.execute('PRAGMA table_info(tickets)')}
+        for name, declaration in {
+            'group_id': 'TEXT REFERENCES ticket_groups(id)',
+            'reused_from': 'TEXT REFERENCES tickets(id)',
+            'round': 'INTEGER NOT NULL DEFAULT 1',
+        }.items():
+            if name not in cols:
+                self.conn.execute(f'ALTER TABLE tickets ADD COLUMN {name} {declaration}')
+        self.conn.execute('CREATE INDEX IF NOT EXISTS idx_tickets_group ON tickets(group_id, created_at, id)')
+        self.conn.execute('DROP INDEX IF EXISTS uq_pending_proposal')
 
     @contextmanager
     def transaction(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:

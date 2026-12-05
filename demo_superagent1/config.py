@@ -1,0 +1,103 @@
+"""Defaults and command-line options shared by the SA1 entry points."""
+from math import isfinite
+import os
+from pathlib import Path
+
+DEFAULT_DB = 'demo_superagent1/artifacts/demo.sqlite'
+TESTDATA = Path(__file__).resolve().with_name('testdata')
+DEFAULT_MESSAGES = TESTDATA / 'messages.jsonl'
+DEFAULT_MANIFEST = TESTDATA / 'manifest.json'
+
+MODES = ('fake', 'live')
+DEFAULT_MODE = 'fake'
+OBJECT_TAXONOMIES = ('hierarchical', 'hierarchical-full')
+DEFAULT_TAXONOMY = 'hierarchical'
+APIS = ('openai-chat', 'openai-responses')
+DEFAULT_API = 'openai-responses'
+DEFAULT_REASONING_EFFORT = 'low'
+DEFAULT_FAKE_MODEL = 'fake-superagent-1'
+DEEPSEEK_BASE_URL = 'https://api.deepseek.com'
+
+TAGGER_CONCURRENCY = 4
+REVIEW_CONCURRENCY = 4
+TOOL_CONCURRENCY = 8
+MAX_RE_REVIEWS = 2
+DELIVERY_ATTEMPTS = 4
+POLL_INTERVAL = 0.1
+REPAIR_LIMIT = 3
+CONCLUDED_TICKET_REUSE_DAYS = 7
+MAX_TRANSPORT_ATTEMPTS = 4
+WEB_TIMEOUT = 30
+SEARCH_RESULT_COUNT = 5
+
+
+def configured_value(value, key, default):
+    return os.getenv(key, default) if value is None else value
+
+
+def tagger_concurrency(value=None):
+    return int(configured_value(value, 'LLM_TAGGER_CONCURRENCY', TAGGER_CONCURRENCY))
+
+
+def review_concurrency(value=None):
+    return int(configured_value(value, 'LLM_REVIEW_CONCURRENCY', REVIEW_CONCURRENCY))
+
+
+def review_retries(value=None):
+    count = int(configured_value(value, 'LLM_MAX_RE_REVIEWS', MAX_RE_REVIEWS))
+    if count < 0:
+        raise ValueError('max re-reviews must be nonnegative')
+    return count
+
+
+def positive_int(value):
+    count = int(value)
+    if count < 1:
+        raise ValueError('expected a positive integer')
+    return count
+
+
+def nonnegative_int(value):
+    count = int(value)
+    if count < 0:
+        raise ValueError('expected a nonnegative integer')
+    return count
+
+
+def concluded_ticket_reuse_days(value=None):
+    return nonnegative_int(configured_value(value, 'LLM_CONCLUDED_TICKET_REUSE_DAYS',
+                                            CONCLUDED_TICKET_REUSE_DAYS))
+
+
+def positive_float(value):
+    seconds = float(value)
+    if not isfinite(seconds) or seconds <= 0:
+        raise ValueError('expected a positive finite number')
+    return seconds
+
+
+def add_model_arguments(parser):
+    parser.add_argument('--mode', choices=MODES, default=DEFAULT_MODE)
+    parser.add_argument('--taxonomy', choices=OBJECT_TAXONOMIES, default=DEFAULT_TAXONOMY)
+    parser.add_argument('--model', help='override LLM_MODEL')
+    parser.add_argument('--base-url', help='override LLM_BASE_URL')
+    parser.add_argument('--api', choices=APIS, help='override LLM_API')
+    parser.add_argument('--reasoning-effort', help='override LLM_REASONING_EFFORT')
+    parser.add_argument('--tool-concurrency', type=positive_int, help='override LLM_TOOL_CONCURRENCY')
+
+
+def model_overrides(args):
+    return dict(model=args.model, base_url=args.base_url, api=args.api,
+                reasoning_effort=args.reasoning_effort, tool_concurrency=args.tool_concurrency)
+
+
+def add_scheduler_arguments(parser):
+    parser.add_argument('--taggers', type=positive_int, help='override LLM_TAGGER_CONCURRENCY')
+    parser.add_argument('--reviewers', type=positive_int, help='override LLM_REVIEW_CONCURRENCY')
+    parser.add_argument('--delivery-attempts', type=positive_int, default=DELIVERY_ATTEMPTS)
+    parser.add_argument('--poll-interval', type=positive_float, default=POLL_INTERVAL, metavar='SECONDS')
+    add_review_retry_argument(parser)
+
+
+def add_review_retry_argument(parser):
+    parser.add_argument('--max-re-reviews', type=nonnegative_int, help='override LLM_MAX_RE_REVIEWS')

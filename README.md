@@ -23,4 +23,4 @@ python3 -B -m demo_superagent1.cli --db "$run_dir/replay/sa1.sqlite" objects
 python3 -B -m unittest discover -s demo_superagent1/tests -t .
 ```
 
-当前测试、评分规范和历史入口收录在 [文档与测试索引](docs/README.md)。
+当前测试、评分规范和历史入口收录在 [文档与测试索引](docs/README.md)。已发布版本及后续开发变化见 [变更日志](CHANGELOG.md)。

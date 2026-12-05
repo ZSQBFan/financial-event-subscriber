@@ -38,4 +38,21 @@ python3 -B -m unittest discover -s demo_superagent1/tests -t .
 
 旧报告中的恢复命令依赖生成该报告的历史实现和正确的 taxonomy。当前操作命令见 [SA1 运行说明](sa1.md)。
 
+## 2026-12-05 平面打标入口归档
+
+平面 Tagger 的提示词、预匹配、输出校验和重试，以及旧独立决策方法和隐藏审核参数，可在提交 `0684c7289a26b0f7617b1f6faf54b6ec2fbc7762` 中查看。用上面的 `git worktree add --detach` 命令，将 `TAG` 换成该提交，即可运行归档时的 Git 版本。此提交里的 `ModelAdapter(taxonomy='legacy').tag(...)` 是旧入口。更早的平面 MVP 对照仍使用上表对应快照。
+
+本机 `archive/demo_superagent1/flat-tagger/` 另存了归档前的 `model.py`、`pipeline.py`、`object_tagging.py`、`durable_pipeline.py`、`cli.py` 和 `tagging-prompt.txt`。当前 demo 使用对象 Tagger，已有 SQLite 库中的审核工单和恢复检查点仍由当前代码处理。
+
+## 2026-12-05 摄取扩展和合成样例脚本归档
+
+本机 `archive/demo_superagent1/redundant-code/` 保存精简前的摄取、审核与修复代码及夹具测试。Python 摄取入口已移除 `ingest_batch(..., on_error=...)` 和 `ingest_message(..., worker_decisions=...)`。批量摄取直接传播异常，应用人工决定仍可调用 `apply_worker_decision()` 或使用 `worker` 子命令。
+
+原始合成样例生成器及三个源脚本、共用辅助代码组成独立的本地 `archive/demo_superagent1/testdata/`。在仓库根目录运行下列命令，可在新目录复现早期样例包。日常回放与测试读取当前的[统一样例包](../demo_superagent1/testdata/README.md)。
+
+```bash
+archive_run=$(mktemp -d)
+python3 -B -m archive.demo_superagent1.testdata.generate --output "$archive_run/baseline"
+```
+
 [原 84 条回放报告](viking://user/zsqbfan/resources/financial-event-subscriber/2026-11-28-sa1-expanded84-terra-low-results.md) · [四版评测](viking://user/zsqbfan/resources/financial-event-subscriber/2026-12-03-sa1-v02-four-arm-pilot.md)

@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from demo_superagent1 import pipeline
+from demo_superagent1.flow import intake, worker
 from demo_superagent1.db import Database
 from demo_superagent1.durable_pipeline import coordinator_lock, enqueue, run_pipeline, sqlite_delivery
 from demo_superagent1.model import ModelAdapter, ModelResult
@@ -48,7 +49,7 @@ class DurablePipelineTests(unittest.TestCase):
                          (name, 'object', '[]', name, name, 'active', 'fixture', 'now', None))
             return ensure_object(conn, name)
 
-    def test_new_evidence_during_review_forces_re_review(self):
+    def test_new_group_member_during_review_keeps_separate_evidence(self):
         started = threading.Event()
         delivery_started = threading.Event()
         second_tagging = threading.Event()
@@ -105,14 +106,15 @@ class DurablePipelineTests(unittest.TestCase):
         finally:
             worker.join(6)
         self.assertEqual(failure, [])
-        self.assertEqual(received, [('first',), ('first', 'second')])
+        self.assertEqual(received, [('first',), ('first',), ('second',)])
         self.assertEqual(outcome['review_conflicts'], 1)
-        self.assertEqual(self.db.one('SELECT count(*) FROM tickets')[0], 1)
+        self.assertEqual(self.db.one('SELECT count(*) FROM tickets')[0], 2)
+        self.assertEqual(self.db.one('SELECT count(DISTINCT group_id) FROM tickets')[0], 1)
         self.assertEqual((outcome['delivery_attempts'], outcome['delivered']), (3, 3))
         self.assertEqual(self.db.one("SELECT count(*) FROM handoff_delivery WHERE status='delivered'")[0], 3)
 
     def test_batch_ordered_preserves_evidence_and_leaves_later_arrivals_queued(self):
-        # Two messages propose the same new tag. The first review must see both.
+        # Same-scope proposals share research but receive separate verdicts.
         model = ObjectFixtureModel()
         with DatabaseConnection(self.path.with_name('batch.sqlite')) as batch:
             list(pipeline.ingest_batch(batch, [self.first, self.second], model, concurrency=2))
@@ -136,7 +138,7 @@ class DurablePipelineTests(unittest.TestCase):
         result = run_pipeline(self.db, LateArrival(), deliver, batch_ordered=True)
         actual = [tuple(row) for row in self.db.all('SELECT event_id, payload_json FROM handoffs ORDER BY message_id')]
         self.assertEqual(actual, expected)
-        self.assertEqual((result['intake_completed'], result['reviews'], result['delivered']), (2, 1, 2))
+        self.assertEqual((result['intake_completed'], result['reviews'], result['delivered']), (2, 2, 2))
         self.assertEqual(self.db.one("SELECT status FROM pipeline_inbox WHERE message_id='later'")[0], 'queued')
         self.assertEqual(run_pipeline(self.db, model, deliver, batch_ordered=True)['delivered'], 1)
 
@@ -165,7 +167,7 @@ class DurablePipelineTests(unittest.TestCase):
         enqueue(self.db, self.first)
         deliver = partial(sqlite_delivery, self.sink)
         model = ObjectFixtureModel()
-        with patch.object(pipeline, '_route_proposal', side_effect=Interrupted):
+        with patch.object(intake, '_route_proposal', side_effect=Interrupted):
             with self.assertRaises(Interrupted):
                 run_pipeline(self.db, model, deliver)
         self.assertEqual(self.db.one('SELECT status FROM pipeline_inbox')[0], 'running')
@@ -180,14 +182,14 @@ class DurablePipelineTests(unittest.TestCase):
         self.seed('Novel')
         enqueue(self.db, self.first)
         deliver = partial(sqlite_delivery, self.sink)
-        original = pipeline.set_stage
+        original = intake.set_stage
 
         def stop_after_route(db, mid, stage, status, **kwargs):
             original(db, mid, stage, status, **kwargs)
             if stage == 'route' and status == 'completed':
                 raise Interrupted
 
-        with patch.object(pipeline, 'set_stage', side_effect=stop_after_route):
+        with patch.object(intake, 'set_stage', side_effect=stop_after_route):
             with self.assertRaises(Interrupted):
                 run_pipeline(self.db, ObjectFixtureModel(), deliver)
         self.reopen_source()
@@ -316,14 +318,14 @@ class DurablePipelineTests(unittest.TestCase):
     def test_restart_refreshes_handoff_after_review_commit(self):
         enqueue(self.db, self.first)
         deliver = partial(sqlite_delivery, self.sink)
-        original = pipeline.refresh_handoff
+        original = worker.refresh_handoff
 
         def interrupt_after_commit(db, mid):
             if db.one("SELECT 1 FROM tickets WHERE status='completed'"):
                 raise Interrupted
             return original(db, mid)
 
-        with patch.object(pipeline, 'refresh_handoff', side_effect=interrupt_after_commit):
+        with patch.object(worker, 'refresh_handoff', side_effect=interrupt_after_commit):
             with self.assertRaises(Interrupted):
                 run_pipeline(self.db, ObjectFixtureModel(), deliver)
         self.assertEqual(self.db.one('SELECT count(*) FROM worker_decisions')[0], 1)

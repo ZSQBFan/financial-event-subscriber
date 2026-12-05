@@ -7,22 +7,23 @@ from functools import partial
 from pathlib import Path
 from threading import Event
 
+from .config import (DEFAULT_DB, add_model_arguments, add_review_retry_argument,
+                     add_scheduler_arguments, model_overrides, positive_int)
 from .db import Database
 from .durable_pipeline import coordinator_lock, enqueue, run_pipeline, sqlite_delivery
 from .model import ModelAdapter
-from .object_tagging import OBJECT_TAXONOMIES, DirectoryView
+from .object_tagging import DirectoryView
 from .pipeline import (apply_worker_decision, ingest_batch, ingest_message, list_pending_tickets, list_tags,
                        receive_handoff, search_tags, review_pending, refresh_handoff)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description='Superagent-1 tag MVP')
-    parser.add_argument('--db', default='demo_superagent1/artifacts/demo.sqlite')
-    parser.add_argument('--mode', choices=['fake','live'], default='fake')
-    parser.add_argument('--taxonomy', choices=OBJECT_TAXONOMIES, default='hierarchical')
+    parser.add_argument('--db', default=DEFAULT_DB)
+    add_model_arguments(parser)
     sub = parser.add_subparsers(dest='cmd', required=True)
     p = sub.add_parser('ingest'); p.add_argument('jsonl')
-    p.add_argument('--concurrency', type=int, help='override LLM_TAGGER_CONCURRENCY')
+    p.add_argument('--concurrency', type=positive_int, help='override LLM_TAGGER_CONCURRENCY')
     sub.add_parser('tickets')
     p = sub.add_parser('tags'); p.add_argument('--search', default='')
     p = sub.add_parser('objects', help='browse the object directory')
@@ -35,8 +36,8 @@ def main() -> int:
     p = sub.add_parser('worker'); p.add_argument('ticket_id'); p.add_argument('decision_json')
     p = sub.add_parser('review', help='review pending tickets')
     p.add_argument('--retry-failed', action='store_true')
-    p.add_argument('--concurrency', type=int, help='override LLM_REVIEW_CONCURRENCY')
-    p.add_argument('--retry-unresolved', action='store_true', help=argparse.SUPPRESS)
+    p.add_argument('--concurrency', type=positive_int, help='override LLM_REVIEW_CONCURRENCY')
+    add_review_retry_argument(p)
     p = sub.add_parser('receipt'); p.add_argument('event_id')
     p = sub.add_parser('export'); p.add_argument('output')
     sub.add_parser('recover', help='resume intake and rebuild handoffs')
@@ -44,9 +45,7 @@ def main() -> int:
     p.add_argument('jsonl')
     p = sub.add_parser('pipeline', help='drain or watch the durable SQLite pipeline')
     p.add_argument('--sink-db', required=True)
-    p.add_argument('--taggers', type=int)
-    p.add_argument('--reviewers', type=int)
-    p.add_argument('--delivery-attempts', type=int, default=4)
+    add_scheduler_arguments(p)
     schedule = p.add_mutually_exclusive_group()
     schedule.add_argument('--watch', action='store_true')
     schedule.add_argument('--batch-ordered', action='store_true', help='drain the current inbox before starting reviews')
@@ -70,7 +69,7 @@ def main() -> int:
 
 
 def dispatch(args, db):
-    model = ModelAdapter(args.mode, taxonomy=getattr(args, 'taxonomy', 'hierarchical'))
+    model = ModelAdapter(args.mode, taxonomy=args.taxonomy, **model_overrides(args))
     output, code = None, 0
     if args.cmd == 'enqueue':
         with Path(args.jsonl).open(encoding='utf-8') as source:
@@ -87,7 +86,8 @@ def dispatch(args, db):
             output = run_pipeline(db, model, partial(sqlite_delivery, args.sink_db), taggers=args.taggers,
                                   reviewers=args.reviewers, delivery_limit=args.delivery_attempts,
                                   retry_failed=args.retry_failed, watch=args.watch,
-                                  batch_ordered=args.batch_ordered, stop=stop)
+                                  batch_ordered=args.batch_ordered, stop=stop, poll_interval=args.poll_interval,
+                                  max_re_reviews=args.max_re_reviews)
         finally:
             signal.signal(signal.SIGINT, previous)
         code = int(any(output[key] for key in ('intake_failed', 'review_failed', 'delivery_failed')))
@@ -120,7 +120,8 @@ def dispatch(args, db):
                       'messages': query_messages(db, args.object_id, args.include_descendants)}
         elif args.cmd == 'worker': output = apply_worker_decision(db,args.ticket_id,json.loads(args.decision_json))
         elif args.cmd == 'review':
-            output = review_pending(db, model, args.retry_failed, concurrency=args.concurrency)
+            output = review_pending(db, model, args.retry_failed, concurrency=args.concurrency,
+                                    max_re_reviews=args.max_re_reviews)
             code = int(any(x.get('status') == 'failed' for x in output))
         elif args.cmd == 'receipt': output = receive_handoff(db,args.event_id)
         elif args.cmd == 'recover':

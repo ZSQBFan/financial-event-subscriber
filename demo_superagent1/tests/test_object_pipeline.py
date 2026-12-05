@@ -33,7 +33,7 @@ class ObjectPipelineTests(unittest.TestCase):
         accelerators = self.seed('NVIDIA accelerators', [nvidia])
         self.seed('Blackwell', [accelerators])
         self.seed('AMD accelerators', [amd])
-        model = ModelAdapter('live', taxonomy='hierarchical')
+        model = ModelAdapter('live')
         message = {'id': 'wide', 'title': 'NVIDIA accelerators in demand', 'body': ''}
 
         def reply(prompt, context, tools=None, **options):
@@ -141,20 +141,31 @@ class ObjectPipelineTests(unittest.TestCase):
         self.assertTrue(contexts[1]['final_choice_required'])
         self.assertEqual(2, len(self.db.all('SELECT * FROM ticket_evidence')))
 
-    def test_router_retries_invalid_action_once_with_current_choices(self):
+    def test_router_accepts_third_correction(self):
+        proposal = {'name': 'OPEC+ supply policy', 'quote': 'OPEC+ extends curbs', 'scope_hint': 'Supply policy'}
+        model = ModelAdapter('live')
+        replies = iter([{'final_choice': 'new'}, {'/action': 'new'}, {'action': []}, {'action': 'new'}])
+        with patch.object(model, 'tag', return_value=ModelResult({'proposals': [proposal]}, 'live', 'fixture', '', 0)), \
+             patch.object(model, 'plan_proposal', side_effect=lambda *_: ModelResult(next(replies), 'live', 'fixture', '', 0)) as plan:
+            ingest_message(self.db, {'id': 'opec', 'title': proposal['quote']}, model)
+        self.assertEqual(4, plan.call_count)
+        self.assertEqual('OPEC+ supply policy', self.db.one('SELECT proposed_name FROM tickets')[0])
+        self.assertIn('/action', plan.call_args.args[2]['validation_feedback'])
+
+    def test_router_exhausts_three_corrections_with_current_choices(self):
         proposal = {'name': 'CDU lead time', 'quote': 'CDU lead time rose', 'scope_hint': 'Delivery lead time'}
         model = ModelAdapter('live', taxonomy='hierarchical')
         tag_result = ModelResult({'proposals': [proposal]}, 'live', 'fixture', '', 0)
         first_plan = ModelResult({'action': 'inspect'}, 'live', 'fixture', '', 0)
         final_plan = ModelResult({'action': 'attach', 'ticket_id': None}, 'live', 'fixture', '', 0)
         with patch.object(model, 'tag', return_value=tag_result), \
-             patch.object(model, 'plan_proposal', side_effect=[first_plan, final_plan]) as plan:
+             patch.object(model, 'plan_proposal', side_effect=[first_plan, final_plan, final_plan, final_plan]) as plan:
             ingest_message(self.db, {'id': 'invalid-route', 'title': proposal['quote']}, model)
         feedback = plan.call_args_list[1].args[2]['validation_feedback']
         self.assertIn('/action', feedback)
         self.assertIn('"inspect"', feedback)
         self.assertIn('"new"', feedback)
-        self.assertEqual(2, plan.call_count)
+        self.assertEqual(4, plan.call_count)
         self.assertFalse(self.db.all('SELECT * FROM tickets'))
 
     def test_worker_supplement_identifies_exact_citation_field(self):
@@ -261,9 +272,9 @@ class ObjectPipelineTests(unittest.TestCase):
         self.assertNotIn('observations', json.loads(checkpoint)['tags'][0])
 
     def test_hierarchical_prompts_and_directory_tools_only_index_objects(self):
-        from demo_superagent1.model import worker_prompt
+        from demo_superagent1.prompts import tagger_prompt, worker_prompt
 
-        tagger = Path(__file__).parents[1].joinpath('object-tagging-prompt.txt').read_text(encoding='utf-8')
+        tagger = tagger_prompt()
         self.assertIn('铜现货-期货价差', tagger)
         self.assertNotIn('"observations"', tagger)
         self.assertNotIn('observations', worker_prompt({'kind': 'object'}))
@@ -272,7 +283,7 @@ class ObjectPipelineTests(unittest.TestCase):
             with self.subTest(taxonomy=taxonomy):
                 model = ModelAdapter('live', taxonomy=taxonomy)
                 with patch.object(model, 'request') as request:
-                    model.tag_objects({'id': 'probe', 'body': 'Copper spread widened.'}, [], None)
+                    model.tag({'id': 'probe', 'body': 'Copper spread widened.'}, [])
                 tools = request.call_args.kwargs['tools'] or []
                 self.assertEqual(expected, {tool['function']['name'] for tool in tools})
 

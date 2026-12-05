@@ -4,20 +4,19 @@
 
 ## 检查样例包
 
-在仓库根目录运行。`messages` 和 `manifest` 分别指向本次的消息 JSONL 和清单，路径可以来自本地扩充包。
+在仓库根目录运行。省略输入路径时读取仓库的 [消息与清单](../demo_superagent1/testdata/README.md)。本地扩充包可用 `--messages "$messages" --manifest "$manifest"` 显式指定。
 
 ```bash
-python3 -B -m scripts.sa1_replay inspect --messages "$messages" --manifest "$manifest"
+python3 -B -m scripts.sa1_replay inspect
 ```
 
-`inspect` 从实际 JSONL 推导消息数，核对重复 ID、清单覆盖和有序批次，报告批大小和输入哈希。带 `batches[].ids` 的清单决定批次边界。按消息 ID 编排的参考清单只核对成员，可用 `--batch-size` 指定批大小。省略 manifest 和批大小时，输入按文件顺序作为一批。参考答案在模型输入之外。[样例包说明](../demo_superagent1/testdata/README.md)
+`inspect` 从实际 JSONL 推导消息数，核对重复 ID、清单覆盖和有序批次，报告批大小和输入哈希。带 `batches[].ids` 的清单决定批次边界。按消息 ID 编排的参考清单只核对成员，可用 `--batch-size` 指定批大小。显式传入 `--messages` 时可省略 `--manifest`。默认按文件顺序处理，省略 `--batch-size` 且清单未指定批次时作为一批。参考答案在模型输入之外。
 
 ## 持久化回放
 
 ```bash
 run_dir=$(mktemp -d)
-python3 -B -m scripts.sa1_replay replay \
-  --messages "$messages" --manifest "$manifest" --output "$run_dir/replay"
+python3 -B -m scripts.sa1_replay replay --output "$run_dir/replay"
 ```
 
 `replay` 创建独立源库、回执库和逐批快照，并保存归一化输入、模型配置与处理统计。默认 `fake` 只匹配已有对象。可用 `--catalogue` 载入固定目录用于离线验证，目录条目包含 `name`、`scope`，以及可选的 `aliases` 和 `parents`。固定目录省略时从空库开始。运行记录里的正式挂标、消息状态和调度错误用于运行诊断，评分口径和盲评独立执行。[评分规范](sa1-tagging-benchmark.md)
@@ -28,28 +27,45 @@ python3 -B -m scripts.sa1_replay replay \
 
 ```bash
 run_dir=$(mktemp -d)
-python3 -B -m scripts.sa1_replay replay --mode live --limit 5 \
-  --messages "$messages" --manifest "$manifest" --output "$run_dir/replay"
+python3 -B -m scripts.sa1_replay replay --mode live --limit 5 --output "$run_dir/replay"
 ```
 
-### 实跑配置
+### 配置默认值与覆盖
 
-回放命令加 `--mode live`。从环境读取下列配置，每次回放共用一套模型和推理档。
+默认值集中在 [config.py](../demo_superagent1/config.py)。同一项同时支持命令参数和环境变量时，优先级为 **显式参数 → 环境变量 → 内置默认值**。回放和 CLI 默认 `fake`；实跑加 `--mode live`。密钥从环境读取，不写入默认配置或回放清单。
 
-| 配置 | 用途 |
-| --- | --- |
-| `LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL` | 实跑必填 |
-| `LLM_API` | `openai-responses`（默认）或 `openai-chat` |
-| `LLM_REASONING_EFFORT` | 默认 `low` |
-| `DEEPSEEK_API_KEY` | Worker 使用联网研究工具时配置 |
-| `LLM_TAGGER_CONCURRENCY`、`LLM_REVIEW_CONCURRENCY` | 默认各 `4`。`replay` 和 `pipeline` 可用 `--taggers`、`--reviewers` 覆盖，单独运行 `ingest` 或 `review` 可用 `--concurrency` 覆盖 |
-| `LLM_TOOL_CONCURRENCY` | 同一模型适配器的联网工具并发默认 `8` |
+| 设置 | 默认值或对应环境变量 | 显式参数 |
+| --- | --- | --- |
+| 模型、接口地址 | 实跑必填：`LLM_MODEL`、`LLM_BASE_URL` | `--model`、`--base-url` |
+| 接口协议 | `LLM_API`，默认 `openai-responses`，也支持 `openai-chat` | `--api` |
+| 推理档 | `LLM_REASONING_EFFORT`，默认 `low` | `--reasoning-effort` |
+| 模型和联网密钥 | 实跑用 `LLM_API_KEY`，Worker 联网研究用 `DEEPSEEK_API_KEY` | 环境变量 |
+| Tagger / 审核并发 | `LLM_TAGGER_CONCURRENCY` / `LLM_REVIEW_CONCURRENCY`，默认各 `4` | `replay`、`pipeline` 用 `--taggers` / `--reviewers`；`ingest`、`review` 用 `--concurrency` |
+| 单个模型适配器的工具并发 | `LLM_TOOL_CONCURRENCY`，默认 `8` | `--tool-concurrency` |
+| 证据更新后的额外审核次数 | `LLM_MAX_RE_REVIEWS`，默认 `2` | `replay`、`pipeline`、`review` 用 `--max-re-reviews`（可传 `0`） |
+| 已结案标签工单的续审窗口 | `LLM_CONCLUDED_TICKET_REUSE_DAYS`，距最后活动默认 `7` 天，`0` 关闭 | 环境变量 |
+| 调度交付尝试次数 / 空闲轮询间隔 | 默认 `4` 次 / `0.1` 秒 | `replay`、`pipeline` 用 `--delivery-attempts` / `--poll-interval` |
+
+CLI 的模型选项放在子命令前，调度选项放在 `pipeline` 后；回放选项统一放在 `replay` 后。例如：
+
+```bash
+python3 -B -m demo_superagent1.cli --db "$source_db" --mode live --model "$model" \
+  pipeline --sink-db "$sink_db" --taggers 2 --reviewers 1
+python3 -B -m scripts.sa1_replay replay --mode live --model "$model" \
+  --taggers 2 --reviewers 1 --limit 5 --output "$run_dir/replay"
+```
 
 SA1 不发送模型输出 token 上限，也不设置模型请求超时、工具调用数或工具轮次上限。模型供应商仍可能施加自身限制。每次模型调用及其网络尝试分别记录耗时。客户端读到断流或收到中转的 `upstream_stream_incomplete`，会重试当前模型轮次，最多首次请求加三次重连。
 
-默认目录读取为 `hierarchical`，打标器按需展开目录或按名称查找对象。`--taxonomy hierarchical-full` 全量读取同一对象目录，用于成本对照。
+CLI、回放和 Python 的 `ModelAdapter().tag(...)` 默认都使用 `hierarchical`，按需展开目录或按名称查找对象。传入 `--taxonomy hierarchical-full` 或 Python 参数 `taxonomy='hierarchical-full'` 可全量读取同一目录，用于成本对照。平面打标实验的复现入口见 [历史归档](sa1-legacy-archive.md)。
 
-模型收到了可修复的输出错误时，反馈会定位到具体字段或数组项，区分缺失、`null`、类型和值不符。Tagger 和 Worker 修复已有 JSON 草稿时，只能修改 `allowed_paths`。补丁结构有误时，模型会看到补丁本身出错的位置，例如 `/patches/0/op`，以及草稿中仍需修复的字段。真实 Worker 返回的完整审核决定若有未定义的顶层字段，则在相同三轮预算内改为重写整份结果：把含额外字段的原稿、工单证据、已有研究和 `allowed_fields` 交回模型，要求将有依据的信息归入合法字段。程序不自动删除额外字段或将它置为 `null`，重写结果经过原业务检查后才落库。别名列表的语义判断保持不变。Router 的格式、动作及工单选择错误共用一次纠正机会，反馈携带最新的可追加工单，纠正时须在 `new` 和合法的 `attach` 中做最终选择。
+模型响应优先按裸 JSON 对象解析。若正文恰好是一个带 `json` 标记或无语言标记的 Markdown 代码块，且块内为完整 JSON 对象，SA1 剥除一层围栏后执行相同的字段与业务校验。围栏外带说明、多个块或截断对象仍触发格式错误。原始响应保存在 `model_runs.response_json`，兼容命中记为 `model_runs.params_json` 中的 `output_normalization: markdown_json_fence`。
+
+模型收到可修复的输出错误时，反馈会列出字段路径、实际值和修正依据。Tagger 首次输出有效双空会复查一次，第二次仍为空则进入 `needs_review`。引文优先逐字匹配。句首大小写或等价引号字形不同但能唯一定位时，写入对应原文。数字、符号和词边界参与校验。
+
+Worker 同一轮反馈可同时列出可独立判断的格式与引文错误，并给出已核对的原文摘录。字段修订沿用补丁协议。Worker 回传整稿时，程序将允许路径内的改动转换为补丁并执行完整校验，发现越界改动或删除则反馈对应路径。完整决定含未定义的顶层字段时，仍在三轮预算内要求重写，把有依据的信息归入合法字段。
+
+Router 每个提案首次选择后最多修正三次，读取摘要、详情和 HTTP 重试单独计数。范围相同可接入待审工单的共享研究，也可在续审窗口内引用已结案工单并开启新一轮。相关主题的不同口径可以共享背景资料。新建的每个「消息 × 候选」均有独立工单和判决。同组依次审核，后续工单可以读取先前的研究、来源和决定，组与组之间可并发。续审保留历史挂标及原判决。
 
 正式交付要求路由完成、所有关联工单进入终态，且消息至少有一个有效标签。重连耗尽的工单以 `failed` 结案，保留失败记录。其他工单结案后，消息可带已通过的标签正式交付。若没有有效标签，消息进入 `needs_review`。
 
@@ -61,6 +77,19 @@ python3 -B -m demo_superagent1.cli --db "$run_dir/replay/sa1.sqlite" object-hist
 python3 -B -m demo_superagent1.cli --db "$run_dir/replay/sa1.sqlite" export "$run_dir/handoffs.jsonl"
 ```
 
-`objects --lookup NAME` 查对象，`objects --children OBJECT_ID` 查直接下级。`object-history` 默认只查直接挂标，加 `--include-descendants` 汇总后代并按消息去重。要继续处理已有库的队列，用 `pipeline --sink-db "$run_dir/replay/sink.sqlite"`，加 `--retry-failed` 重试失败项。恢复时沿用原运行的 `--mode`、`--taxonomy` 和模型环境。有冻结批次要求的对照运行应使用独立新目录从原清单回放。
+`objects --lookup NAME` 查对象，`objects --children OBJECT_ID` 查直接下级。`object-history` 默认只查直接挂标，加 `--include-descendants` 汇总后代并按消息去重。要继续处理已有库的队列，用 `pipeline --sink-db "$run_dir/replay/sink.sqlite"`，加 `--retry-failed` 重试失败项。恢复分层运行时沿用原来的 `--mode`、`--taxonomy` 和模型环境。已有平面检查点和待审工单可在当前版本接续。需要让旧消息从头按平面规则打标时，使用 [历史归档](sa1-legacy-archive.md)。有冻结批次要求的对照运行应使用独立新目录从原清单回放。
+
+## 开发从哪里入手
+
+| 位置 | 职责 |
+| --- | --- |
+| [cli.py](../demo_superagent1/cli.py)、[sa1_replay.py](../scripts/sa1_replay.py) | 命令入口；解析参数，调用同一套流水线 |
+| [config.py](../demo_superagent1/config.py)、[提示词维护](../demo_superagent1/prompts/README.md) | 运行默认值与参数定义；各角色、修复提示词的独立文本及调试入口 |
+| [flow/intake.py](../demo_superagent1/flow/intake.py)、[flow/routing.py](../demo_superagent1/flow/routing.py) | 消息摄取、Tagger 校验与检查点、提案路由及工单归属 |
+| [flow/review.py](../demo_superagent1/flow/review.py)、[flow/worker.py](../demo_superagent1/flow/worker.py) | 并发审核、证据更新重审、校验并应用审核决定 |
+| [flow/handoff.py](../demo_superagent1/flow/handoff.py)、[flow/scheduler.py](../demo_superagent1/flow/scheduler.py) | 生成与确认交付；调度 SQLite 中的摄取、审核和交付任务 |
+| [flow/ledger.py](../demo_superagent1/flow/ledger.py)、[flow/tickets.py](../demo_superagent1/flow/tickets.py) | 阶段账本、模型运行记录和工单查询 |
+
+[db.py](../demo_superagent1/db.py) 管 SQLite schema 和兼容迁移，[objects.py](../demo_superagent1/objects.py) 管对象目录及查询，[model.py](../demo_superagent1/model.py) 管模型调用。修改实现时进对应模块；原有 [pipeline.py](../demo_superagent1/pipeline.py)、[durable_pipeline.py](../demo_superagent1/durable_pipeline.py) 和 [review_batch.py](../demo_superagent1/review_batch.py) 保留常用导入路径。
 
 [测试与历史归档索引](README.md)

@@ -23,17 +23,17 @@
 
 benchmark 的样例数量由每次运行的样例包清单决定，不把总消息数、事件簇数或某一阶段的消息数写入指标公式、通过门槛或回放逻辑。追加样例时保留旧输入和版本。更正冻结案例时使用新 `case_id` 并登记替代关系。
 
-当前样例包中的 32 条和 84 条只作为历史运行记录。它们不是回归集大小、验证集大小或 `cold`、`follow`、`new-tag` 的目标数量。阶段字段描述输入的时间顺序和夹具分组，不规定线上标签目录必须产生多少复用标签或新标签。
+当前仓库使用统一的 [消息与清单](../demo_superagent1/testdata/README.md)。历史运行的条数只用于重现对应版本。它们不是回归集大小、验证集大小或 `cold`、`follow`、`new-tag` 的目标数量。阶段字段描述输入的时间顺序和夹具分组，不规定线上标签目录必须产生多少复用标签或新标签。
 
 每个样例包必须提供一个清单文件。清单中的 `message_count`、`event_cluster_count` 和各组数量由实际文件校验得到，不能由人工填写后直接作为事实使用。
 
 ```json
 {
   "sample_package_id": "sa1-news-replay",
-  "sample_package_version": "2026-11-28-expanded",
+  "sample_package_version": "<dataset version>",
   "fixture_commit": "<git commit or archive digest>",
-  "messages_file": "expanded_messages.jsonl",
-  "manifest_file": "expanded_manifest.json",
+  "messages_file": "messages.jsonl",
+  "manifest_file": "manifest.json",
   "message_count": "derived",
   "event_cluster_count": "derived",
   "split": "regression|validation|mixed",
@@ -378,7 +378,7 @@ benchmark-result.json   # 分项指标、分子分母、错误清单和版本对
 
 ### 2026-12-03 · v0.0.1 四模型 low 回放
 
-`sa1-v001-savorheart-low-20261203` 为四路独立空库回放，发布提交 `63f400acf56d0ef9a8a9e206fcc9ccdcf6ef9fac`，样例包 [expanded_manifest.json](../demo_superagent1/testdata/expanded_manifest.json) 的 SHA-256 为 `43cfd7cc2ece21d15d15c9c45e23a2c12738debd5fa035c62a059da466967d87`，有序输入 SHA-256 为 `5ed5b4909b8da6c7d18a4c52e35202734791768be244f8c248695467efe06524`。Flash 1017、Haiku 5.5、GPT-6.2 Sol 使用赏心，GPT-6.1 Terra 使用历史灵算入口。四路使用 Responses low、同序七批各 12 条。完成回放后按 v0.3 评分，采用 168 个冻结参考项、5 条正例、3 条负例和 9 道非状态查询。两路模型盲评为 Opus 5.5 和 Sonnet 5.5，尚待人工裁决。
+`sa1-v001-savorheart-low-20261203` 为四路独立空库回放，发布提交 `63f400acf56d0ef9a8a9e206fcc9ccdcf6ef9fac`，样例包 [expanded_manifest.json](https://github.com/ZSQBFan/financial-event-subscriber/blob/63f400acf56d0ef9a8a9e206fcc9ccdcf6ef9fac/demo_superagent1/testdata/expanded_manifest.json) 的 SHA-256 为 `43cfd7cc2ece21d15d15c9c45e23a2c12738debd5fa035c62a059da466967d87`，有序输入 SHA-256 为 `5ed5b4909b8da6c7d18a4c52e35202734791768be244f8c248695467efe06524`。Flash 1017、Haiku 5.5、GPT-6.2 Sol 使用赏心，GPT-6.1 Terra 使用历史灵算入口。四路使用 Responses low、同序七批各 12 条。完成回放后按 v0.3 评分，采用 168 个冻结参考项、5 条正例、3 条负例和 9 道非状态查询。两路模型盲评为 Opus 5.5 和 Sonnet 5.5，尚待人工裁决。
 
 | 视图 | 臂 | 结算／挂标／总消息 | 标签质量 | 原文支持率 | 对象／口径召回 | 关系召回／精确率 | 查询分（题数） | 关系分 | 总分 |
 | --- | --- | ---: | ---: | --- | --- | --- | ---: | ---: | ---: |

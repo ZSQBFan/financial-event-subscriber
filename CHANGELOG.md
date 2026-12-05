@@ -1,0 +1,52 @@
+# 变更日志
+
+本文件记录 Financial Event Subscriber 的重要开发变化。目前发布范围为 SA1；采集与 SA2 尚处于设计阶段。每条说明实际改变了什么，以及用户或维护者是否需要调整用法。详细运行方法、实验成绩和旧版复现分别见 [SA1 运行说明](docs/sa1.md)、[评分规范与历史成绩](docs/sa1-tagging-benchmark.md)和[旧版归档](docs/sa1-legacy-archive.md)。
+
+## [Unreleased]
+
+本节记录最近一个发布标签之后、尚未随新版本发布的变更。标题的比较链接只包含已推送到 GitHub 的提交。
+
+### 新增
+
+- 增加统一回放入口 `python3 -m scripts.sa1_replay`。`inspect` 核对消息和批次清单；`replay` 生成独立源库、回执库、逐批快照和运行记录。两者支持 `--limit N`，按原顺序选取前 N 条并保留原有批次边界。
+- 相同口径的后续提案可引用近期已结案工单并开启新一轮审核。默认窗口为最近活动后 7 天，可通过 `LLM_CONCLUDED_TICKET_REUSE_DAYS` 调整。相关提案可共享研究和来源，每条消息与候选仍保存独立判决。
+- 建立本变更日志，并从项目首页和文档索引提供入口。
+
+### 变更
+
+- SA1 提示词集中到 [prompts/](demo_superagent1/prompts/README.md)，各角色正文、共享规则及修复变体可直接编辑各自的文本文件，下次模型调用重新读取。默认配置集中到 `demo_superagent1/config.py`，流水线按阶段组织在 `flow/`。现有命令、SQLite 格式和常用 Python 导入路径保持不变。CLI 和回放支持显式覆盖模型、接口、推理档及调度参数，未指定时继续读取原有环境变量或默认值。
+
+- Python 的 `ModelAdapter().tag(...)` 默认使用分层对象目录，与 CLI 和回放一致。原 `tag_objects(...)` 调用改用 `tag(...)`。按需与全量两种目录读取模式均可使用。
+- 仓库内回放统一使用 `demo_superagent1/testdata/messages.jsonl` 和 `demo_superagent1/testdata/manifest.json`。`inspect` 和 `replay` 省略输入路径时读取这套样例。追加消息及同 ID 的清单条目后，下次运行自动读取。早期合成样例生成器移入本地归档，日常维护直接编辑样例数据。
+- 实跑默认协议改为 OpenAI Responses。使用 Chat Completions 的环境可显式设置 `LLM_API=openai-chat`。SA1 客户端移除原有的输出 token、模型请求超时和工具调用数量限制，继续记录耗时与用量；上游服务的限制仍适用。
+- Tagger 提示词要求覆盖每个有独立原文证据的对象，选择原文支持的最细层级。找不到可直接挂标的匹配项时提交提案。首次提示词删除直接允许双空的条款。
+- Tagger、Router、Worker 的模型反馈指出出错字段、实际值和修正方式。普通字段补丁仍须遵守允许路径；Worker 完整审核结果若带有未定义的顶层字段，改用整稿重写，把可保留的信息归入合法字段，再校验和写入。
+
+### 修复
+
+- Router 格式修正预算提高为首次之后最多三轮。Worker 一次反馈当前可判定的字段和引文错误。字段修订可接收只改了允许路径的完整稿，并转换成补丁复验。
+- Tagger 首次给出通过校验的双空结果时，携带原文与目录做一次复查。复查后仍为空的消息进入 `needs_review`。
+- 引文优先逐字定位。仅在指定消息中唯一定位时，兼容句首大小写和直引号、弯引号字形差异，并保存原文片段。数字、符号和词边界仍参与校验。
+- 兼容模型把完整 JSON 对象包在单个 Markdown 代码块内的响应。保留原始响应和兼容命中记录，围栏外带说明或包含多个块的响应仍按格式错误处理。
+
+- 将明确的 `upstream_stream_incomplete` 纳入现有的有界传输重试，当前模型轮次最多初次请求加三次重连。
+- 审核失败现在计为终态，失败记录仍保留。全部关联工单进入终态后，消息有有效标签即可交付；没有有效标签则进入 `needs_review`。
+
+### 移除
+
+- 归档平面 Tagger 和旧提示词。现行入口使用分层对象提示词，移除 `taxonomy='legacy'`、`LLM_TAGGING_PROMPT_PATH`、摄取结果的 `prefilter` 字段及无实际作用的 `--retry-unresolved`。重试审核失败仍使用 `review --retry-failed`。
+- 归档早期合成生成器的配套脚本，现行夹具测试直接校验统一样例包。Python 摄取入口移除未使用的 `on_error` 和 `worker_decisions` 参数。调用方可在摄取迭代外处理异常，并单独调用 `apply_worker_decision()` 应用人工决定。
+- 移除 `decide` CLI 子命令和旧回放、评估入口。当前回放使用 `scripts.sa1_replay`，旧实验按归档说明复现。
+
+## [v0.0.1] - 2026-12-03
+
+- 发布 SA1 分层纯对象基线。`hierarchical` 默认按需查询目录，`hierarchical-full` 保留为全量读取对照。对象有稳定 ID 和父子关系；正式挂标保留逐字引文，对象历史支持直接查询及包含后代的去重查询。
+- 随版本提供 84 条回归消息及清单。平面 MVP1、单 Worker MVP2、分层含状态三个旧版另行归档。软件发布版本与评分规范版本分别维护。
+
+## 维护方式
+
+- 开发时把重要变更写入 `Unreleased`，注明影响和必要的迁移操作。临时实验与逐条 Git 提交另有记录。
+- 发布时只把本次发布包含的条目移到带版本号和日期的小节，补上发布链接，并把 `Unreleased` 的比较链接更新到新标签。
+
+[Unreleased]: https://github.com/ZSQBFan/financial-event-subscriber/compare/v0.0.1...main
+[v0.0.1]: https://github.com/ZSQBFan/financial-event-subscriber/releases/tag/v0.0.1

@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from collections import defaultdict
 
+from .config import OBJECT_TAXONOMIES as OBJECT_TAXONOMIES
 from .output_repair import MISSING, describe_value, pointer, string_list_errors
-
-OBJECT_TAXONOMIES = ('hierarchical', 'hierarchical-full')
+from .quotes import find_quote
 
 
 def _tool(name, description, argument):
@@ -20,15 +20,6 @@ DIRECTORY_TOOLS = [
     _tool('object_children', 'Read one level of children for several known parent IDs.', 'parent_ids'),
     _tool('object_lookup', 'Find objects anywhere by specific names or aliases.', 'queries'),
 ]
-
-
-def load_tagger_index(db, model):
-    if getattr(model, 'taxonomy', 'legacy') not in OBJECT_TAXONOMIES:
-        from .pipeline import load_index
-        return load_index(db)
-    from .objects import load_object_index
-
-    return load_object_index(db)
 
 
 def _entry(obj):
@@ -88,11 +79,11 @@ def gate_objects(message, payload, index, *, feedback=None, visible_ids=None):
             feedback[location] = reason
 
     def check_quote(item, path):
-        if valid_quote(message, item.get('quote')):
-            return True
+        if (quote := find_quote(message, item.get('quote'))) is not None:
+            return quote
         value = item.get('quote', MISSING)
         invalid((*path, 'quote'), f'收到 {describe_value(value)}。请从该消息标题或正文原样复制一段非空引文。')
-        return False
+        return None
 
     if not isinstance(payload, dict):
         invalid((), f'应为 JSON 对象，收到 {describe_value(payload)}。请按 tags/proposals 结构重新输出。')
@@ -120,12 +111,12 @@ def gate_objects(message, payload, index, *, feedback=None, visible_ids=None):
                       '该 ID 未在本轮目录结果中展示' if obj else '缺少有效的对象 ID')
             invalid((*path, 'object_id'), f'收到 {describe_value(item.get("object_id", MISSING))}，{reason}。'
                     '请从本轮已展示的目录结果中选择 assignable=true 且符合原文范围的对象 ID。')
-        quote_ok = check_quote(item, path)
-        if not valid_id or not quote_ok:
+        quote = check_quote(item, path)
+        if not valid_id or quote is None:
             continue
         if identity in seen:
             continue
-        entry = {'object_id': identity, 'name': obj['name'], 'kind': 'object', 'quote': item['quote'],
+        entry = {'object_id': identity, 'name': obj['name'], 'kind': 'object', 'quote': quote,
                  'why': item.get('why') if isinstance(item.get('why'), str) else ''}
         tags.append(entry)
         seen.add(identity)
@@ -142,14 +133,14 @@ def gate_objects(message, payload, index, *, feedback=None, visible_ids=None):
             if not isinstance(value, str) or not value.strip():
                 expected = '对象名称' if field == 'name' else '对象范围'
                 invalid((*path, field), f'应为非空字符串，收到 {describe_value(item.get(field, MISSING))}。请填写{expected}。')
-        check_quote(item, path)
+        quote = check_quote(item, path)
         if len(errors) != errors_before:
             continue
         name = name.strip()
         if name in proposed:
             continue
         why = item.get('why') if isinstance(item.get('why'), str) else ''
-        entry = {'name': name, 'kind': 'object', 'quote': item['quote'], 'source': 'model',
+        entry = {'name': name, 'kind': 'object', 'quote': quote, 'source': 'model',
                  'scope_hint': scope.strip(), 'why': f'{why}\nProposed scope: {scope.strip()}'.strip()}
         parents = item.get('suggested_parent_ids', [])
         if isinstance(parents, list):

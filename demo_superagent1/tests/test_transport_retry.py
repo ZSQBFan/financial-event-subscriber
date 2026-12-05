@@ -35,6 +35,20 @@ class TransportRetryTests(unittest.TestCase):
             message['tool_calls'] = tool_calls
         return cls.json_response({'model': 'reported-model', 'choices': [{'message': message}], 'usage': usage})
 
+    def test_explicit_model_settings_reach_the_http_request(self):
+        os.environ.update(LLM_API='openai-responses', LLM_REASONING_EFFORT='low', LLM_TOOL_CONCURRENCY='12')
+        model = ModelAdapter('live', api='openai-chat', model='override-model',
+                             base_url='https://override.example.test/v1/',
+                             reasoning_effort='high', tool_concurrency=2)
+        with patch('urllib.request.urlopen', return_value=self.chat_response()) as http:
+            result = model.request('Return JSON', {'fixture': 1})
+        request = http.call_args.args[0]
+        body = json.loads(request.data)
+        self.assertEqual(request.full_url, 'https://override.example.test/v1/chat/completions')
+        self.assertEqual((body['model'], body['reasoning_effort']), ('override-model', 'high'))
+        self.assertEqual(result.params['tool_concurrency'], 2)
+        self.assertEqual(result.payload, {'ok': True})
+
     def test_chat_recovers_on_fourth_attempt_of_same_request(self):
         usage = {'prompt_tokens': 2, 'completion_tokens': 1}
         replies = [TimeoutError('read timeout'), URLError(ConnectionResetError('reset test-key')),
@@ -79,14 +93,49 @@ class TransportRetryTests(unittest.TestCase):
         self.assertTrue(result.error.startswith('invalid model JSON:'))
         self.assertIsNone(result.requests[0]['error'])
 
-    def test_fenced_model_output_explains_how_to_regenerate(self):
+    def test_chat_accepts_one_fenced_object_and_preserves_raw(self):
+        for text in ('```json\n{"ok": true}\n```', ' \n```\r\n{"ok": true}\r\n```\n',
+                     '```JSON\n{"text": "contains ``` inside JSON"}\n```'):
+            with self.subTest(text=text), patch('urllib.request.urlopen', return_value=self.chat_response(text)) as http:
+                result = ModelAdapter('live').request('Return JSON', {})
+                self.assertEqual(http.call_count, 1)
+                self.assertIsInstance(result.payload, dict)
+                self.assertIsNone(result.error)
+                self.assertEqual(result.params['output_normalization'], 'markdown_json_fence')
+                self.assertEqual(result.raw['choices'][0]['message']['content'], text)
+
+    def test_responses_accepts_fenced_object_after_completed_stream(self):
+        os.environ['LLM_API'] = 'openai-responses'
         text = '```json\n{"ok": true}\n```'
-        with patch('urllib.request.urlopen', return_value=self.chat_response(text)) as http:
+        raw = {'status': 'completed', 'model': 'reported-model', 'output': [
+            {'type': 'message', 'content': [{'type': 'output_text', 'text': text}]},
+        ]}
+        with patch('urllib.request.urlopen', return_value=self.stream(self.event('response.completed', response=raw))):
             result = ModelAdapter('live').request('Return JSON', {})
-        self.assertEqual(1, http.call_count)
-        self.assertIsNone(result.payload)
-        self.assertTrue(result.error.startswith('invalid model JSON:'))
-        self.assertIn('移除开头与结尾的围栏', result.error)
+        self.assertEqual(result.payload, {'ok': True})
+        self.assertEqual(result.raw, raw)
+        self.assertEqual(result.params['output_normalization'], 'markdown_json_fence')
+        self.assertEqual(result.requests[0]['reported_model'], 'reported-model')
+
+    def test_rejects_output_outside_single_json_object_fence(self):
+        object_block = '```json\n{"ok": true}\n```'
+        texts = (object_block + '\n**Rationale**: explanation', 'explanation\n' + object_block,
+                 object_block + '\n' + object_block, '```json\n{"ok":\n```',
+                 '```json\n[1, 2]\n```', '```json\n{"ok": true}',
+                 '```python\n{"ok": true}\n```', '```\n' + object_block + '\n```')
+        for text in texts:
+            with self.subTest(text=text), patch('urllib.request.urlopen', return_value=self.chat_response(text)) as http:
+                result = ModelAdapter('live').request('Return JSON', {})
+                self.assertEqual(1, http.call_count)
+                self.assertIsNone(result.payload)
+                self.assertTrue(result.error.startswith('invalid model JSON:'))
+                self.assertNotIn('output_normalization', result.params)
+
+    def test_bare_json_has_no_normalization_marker(self):
+        with patch('urllib.request.urlopen', return_value=self.chat_response(' {"ok": true} ')):
+            result = ModelAdapter('live').request('Return JSON', {})
+        self.assertEqual(result.payload, {'ok': True})
+        self.assertNotIn('output_normalization', result.params)
 
     def test_chat_http_errors_preserve_returned_usage_and_retry_temporary_status(self):
         failure_usage = {'prompt_tokens': 8, 'completion_tokens': 1}

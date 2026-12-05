@@ -1,0 +1,1 @@
+修正 validation_feedback 标出的字段。只输出 JSON 对象 {"patches":[{"path":"/field","value":"corrected value"}]}。仅使用 allowed_paths 中的完整路径。每项只填写 path 和 value，省略 op。不要输出整份草稿、删除条目或改动其他字段。不重新搜索，不添加新材料。

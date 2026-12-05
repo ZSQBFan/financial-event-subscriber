@@ -11,10 +11,12 @@ import os
 from pathlib import Path
 import sqlite3
 
+from demo_superagent1.config import (APIS, DEFAULT_MANIFEST, DEFAULT_MESSAGES, add_model_arguments,
+                                     add_scheduler_arguments, model_overrides, positive_int,
+                                     review_concurrency, review_retries, tagger_concurrency)
 from demo_superagent1.db import Database
 from demo_superagent1.durable_pipeline import enqueue, run_pipeline, sqlite_delivery
 from demo_superagent1.model import ModelAdapter
-from demo_superagent1.object_tagging import OBJECT_TAXONOMIES
 from demo_superagent1.objects import apply_placement, ensure_object
 
 
@@ -144,23 +146,27 @@ def seed_catalogue(db, raw):
 
 
 def replay(args, rows, normalized, summary):
+    model = ModelAdapter(args.mode, taxonomy=args.taxonomy, **model_overrides(args))
     if args.mode == 'live':
-        missing = [key for key in ('LLM_BASE_URL', 'LLM_MODEL', 'LLM_API_KEY') if not os.getenv(key, '').strip()]
+        required = {'LLM_BASE_URL': model.base_url, 'LLM_MODEL': model.model, 'LLM_API_KEY': os.getenv('LLM_API_KEY', '')}
+        missing = [key for key, value in required.items() if not value.strip()]
         if missing:
             raise ValueError('missing live settings: ' + ', '.join(missing))
-        if os.getenv('LLM_API', 'openai-responses') not in ('openai-chat', 'openai-responses'):
+        if model.api not in APIS:
             raise ValueError('LLM_API must be openai-chat or openai-responses')
-    taggers = args.taggers or positive(os.getenv('LLM_TAGGER_CONCURRENCY', '4'))
-    reviewers = args.reviewers or positive(os.getenv('LLM_REVIEW_CONCURRENCY', '4'))
+    taggers = positive_int(tagger_concurrency(args.taggers))
+    reviewers = positive_int(review_concurrency(args.reviewers))
+    max_re_reviews = review_retries(args.max_re_reviews)
     catalogue = args.catalogue.read_bytes() if args.catalogue is not None else None
-    model = ModelAdapter(args.mode, taxonomy=args.taxonomy)
     output = args.output
     output.mkdir(parents=True, exist_ok=False)
     (output / 'messages.jsonl').write_bytes(normalized)
     summary.update(taxonomy=args.taxonomy, mode=args.mode, model=model.model if args.mode == 'live' else None,
-                   reasoning_effort=os.getenv('LLM_REASONING_EFFORT', 'low') if args.mode == 'live' else None,
-                   api=os.getenv('LLM_API', 'openai-responses') if args.mode == 'live' else None,
-                   taggers=taggers, reviewers=reviewers, batches=[], status='running')
+                   reasoning_effort=model.reasoning_effort if args.mode == 'live' else None,
+                   api=model.api if args.mode == 'live' else None,
+                   taggers=taggers, reviewers=reviewers, tool_concurrency=model.tool_concurrency,
+                   max_re_reviews=max_re_reviews, delivery_attempts=args.delivery_attempts,
+                   poll_interval=args.poll_interval, batches=[], status='running')
     report = output / 'run-manifest.json'
     write_summary(report, summary)
     offset = 0
@@ -175,7 +181,9 @@ def replay(args, rows, normalized, summary):
                 enqueue(db, row)
             offset += size
             stats = run_pipeline(db, model, partial(sqlite_delivery, output / 'sink.sqlite'),
-                                 taggers=taggers, reviewers=reviewers, batch_ordered=True)
+                                 taggers=taggers, reviewers=reviewers, batch_ordered=True,
+                                 delivery_limit=args.delivery_attempts, poll_interval=args.poll_interval,
+                                 max_re_reviews=max_re_reviews)
             failed |= any(stats[key] for key in ('intake_failed', 'review_failed', 'delivery_failed'))
             with closing(sqlite3.connect(output / f'batch-{number:03d}.sqlite')) as snapshot:
                 db.conn.backup(snapshot)
@@ -189,29 +197,24 @@ def replay(args, rows, normalized, summary):
     return int(failed)
 
 
-def positive(value):
-    count = int(value)
-    if count < 1:
-        raise ValueError('expected a positive integer')
-    return count
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
-    for name in ('inspect', 'replay'):
-        command = commands.add_parser(name)
-        command.add_argument('--messages', required=True, type=Path)
-        command.add_argument('--manifest', type=Path)
-        command.add_argument('--batch-size', type=positive)
-        command.add_argument('--limit', type=positive, help='select at most this many messages in input order')
+    input_commands = {name: commands.add_parser(name) for name in ('inspect', 'replay')}
+    for command in input_commands.values():
+        command.add_argument('--messages', type=Path, help='default: repository testdata/messages.jsonl')
+        command.add_argument('--manifest', type=Path, help='default: repository manifest when --messages is omitted')
+        command.add_argument('--batch-size', type=positive_int)
+        command.add_argument('--limit', type=positive_int, help='select at most this many messages in input order')
+    command = input_commands['replay']
     command.add_argument('--output', required=True, type=Path, help='new output directory')
-    command.add_argument('--mode', choices=('fake', 'live'), default='fake')
-    command.add_argument('--taxonomy', choices=OBJECT_TAXONOMIES, default='hierarchical')
+    add_model_arguments(command)
     command.add_argument('--catalogue', type=Path, help='optional fixed object directory JSON')
-    command.add_argument('--taggers', type=positive)
-    command.add_argument('--reviewers', type=positive)
+    add_scheduler_arguments(command)
     args = parser.parse_args()
+    if args.messages is None:
+        args.messages = DEFAULT_MESSAGES
+        args.manifest = args.manifest or DEFAULT_MANIFEST
     try:
         rows, normalized, summary = load_input(args.messages, args.manifest, args.batch_size, limit=args.limit)
         code = replay(args, rows, normalized, summary) if args.command == 'replay' else 0

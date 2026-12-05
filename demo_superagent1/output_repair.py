@@ -4,7 +4,6 @@ import json
 import re
 from reprlib import repr as bounded_repr
 
-REPAIR_LIMIT = 3
 MISSING = object()
 
 WORKER_FIELDS = frozenset({
@@ -28,15 +27,6 @@ def legacy_pointer(path):
 
 def format_error(error):
     return bool(error and error.startswith(('invalid model JSON:', 'empty model response')))
-
-
-def repair_prompt(feedback, *, draft):
-    if draft is None:
-        return ('上次输出没有可解析的 JSON 对象。根据同一任务、已有证据和 validation_feedback 重出完整 JSON 对象。'
-                '不重新搜索，不添加新材料。')
-    return ('修正 validation_feedback 标出的字段。只输出 JSON 对象 '
-            '{"patches":[{"path":"/field","value":"corrected value"}]}。仅使用 allowed_paths 中的完整路径。'
-            '每项只填写 path 和 value，省略 op。不要输出整份草稿、删除条目或改动其他字段。不重新搜索，不添加新材料。')
 
 
 def _index(value):
@@ -151,3 +141,56 @@ def apply_field_patches(draft, response, allowed_paths):
             raise ValueError(f'{paths[path]}/path 指向 {path}，草稿在 {location} 处无法应用修改（{exc}）。'
                              '使用草稿中的已有父对象或数组位置') from exc
     return merged
+
+
+
+def apply_repair_response(draft, response, allowed_paths):
+    """Accept a complete Worker draft only if it is equivalent to authorized patches."""
+    if not isinstance(response, dict) or 'patches' in response or 'decision' not in response:
+        return apply_field_patches(draft, response, allowed_paths)
+    allowed = set(allowed_paths)
+    changes = []
+    violations = []
+
+    def removed_paths(before, after, parts):
+        if isinstance(before, dict) and isinstance(after, dict):
+            for key in sorted(before.keys() - after.keys()):
+                yield pointer(*parts, key)
+            for key in sorted(before.keys() & after.keys()):
+                yield from removed_paths(before[key], after[key], (*parts, key))
+        elif isinstance(before, list) and isinstance(after, list):
+            for i in range(len(after), len(before)):
+                yield pointer(*parts, i)
+            for i, (old, new) in enumerate(zip(before, after)):
+                yield from removed_paths(old, new, (*parts, i))
+
+    def compare(before, after, parts=()):
+        path = pointer(*parts)
+        if before is after or (type(before) is type(after) and
+                               not isinstance(before, (dict, list)) and before == after):
+            return
+        if after is MISSING:
+            violations.append(path)
+        elif path in allowed and type(before) is type(after) and isinstance(before, (dict, list)):
+            if json.dumps(before, sort_keys=True) != json.dumps(after, sort_keys=True):
+                changes.append({'path': path, 'value': after})
+        elif path in allowed:
+            changes.append({'path': path, 'value': after})
+        elif isinstance(before, dict) and isinstance(after, dict):
+            for key in sorted(before.keys() | after.keys()):
+                compare(before.get(key, MISSING), after.get(key, MISSING), (*parts, key))
+        elif isinstance(before, list) and isinstance(after, list):
+            for i in range(max(len(before), len(after))):
+                compare(before[i] if i < len(before) else MISSING,
+                        after[i] if i < len(after) else MISSING, (*parts, i))
+        else:
+            violations.append(path)
+
+    violations.extend(removed_paths(draft, response, ()))
+    compare(draft, response)
+    if violations:
+        paths = '、'.join(sorted(set(violations)))
+        raise ValueError(f'整稿包含删除或超出 allowed_paths 的改动：{paths}。保留这些字段原值，仅修改指定字段')
+    if not changes:
+        raise ValueError('整稿和当前草稿一致。请修改 validation_feedback 指出的字段')
+    return apply_field_patches(draft, {'patches': changes}, allowed_paths)

@@ -9,10 +9,8 @@ from http.client import HTTPException
 from typing import Any
 from urllib.parse import urlsplit
 
+from .config import DEEPSEEK_BASE_URL, MAX_TRANSPORT_ATTEMPTS, SEARCH_RESULT_COUNT, WEB_TIMEOUT
 from .output_repair import MISSING, describe_value
-
-DEEPSEEK_BASE_URL = 'https://api.deepseek.com'
-MAX_TRANSPORT_ATTEMPTS = 4
 
 
 class TransportInterrupted(Exception):
@@ -144,7 +142,7 @@ def _post_json(endpoint: str, payload: dict[str, Any], base_url: str, api_key: s
         return {'error': _tool_request_error(endpoint, exc).replace(api_key, '[REDACTED]')}
 
     def send():
-        with urllib.request.urlopen(request, timeout=30) as response:
+        with urllib.request.urlopen(request, timeout=WEB_TIMEOUT) as response:
             data = json.loads(response.read())
         if not isinstance(data, dict):
             return None, f'DeepSeek {endpoint} returned a non-object JSON response', None
@@ -159,7 +157,7 @@ def _post_json(endpoint: str, payload: dict[str, Any], base_url: str, api_key: s
     return ToolResponse(data, requests)
 
 
-def deepseek_search(query: str, count: int = 5, need_content: bool = True,
+def deepseek_search(query: str, count: int = SEARCH_RESULT_COUNT, need_content: bool = True,
                     base_url: str = DEEPSEEK_BASE_URL, api_key: str = '') -> dict[str, Any]:
     """Search DeepSeek's web index and return its JSON response."""
     if not isinstance(query, str) or not query.strip() or len(query) > 128:
@@ -185,7 +183,7 @@ def deepseek_fetch(url: str, base_url: str = DEEPSEEK_BASE_URL, api_key: str = '
 def execute_tool(name: str, arguments: dict[str, Any], base_url: str, api_key: str) -> dict[str, Any]:
     """Dispatch a declared tool and report invalid arguments as tool errors."""
     if name == 'web_search':
-        count = arguments.get('count', 5)
+        count = arguments.get('count', SEARCH_RESULT_COUNT)
         if type(count) is not int or not 1 <= count <= 10:
             return {'error': f'/count 应为 1–10 的整数，收到 {describe_value(count)}。可省略以使用默认值 5'}
         return deepseek_search(arguments.get('query', MISSING), count, need_content=True, base_url=base_url, api_key=api_key)
