@@ -6,6 +6,8 @@
 
 本节记录最近一个发布标签之后、尚未随新版本发布的变更。标题的比较链接只包含已推送到 GitHub 的提交。
 
+## [v0.0.2] - 2026-12-06
+
 ### 新增
 
 - 增加统一回放入口 `python3 -m scripts.sa1_replay`。`inspect` 核对消息和批次清单；`replay` 生成独立源库、回执库、逐批快照和运行记录。两者支持 `--limit N`，按原顺序选取前 N 条并保留原有批次边界。
@@ -50,5 +52,6 @@
 - 开发时把重要变更写入 `Unreleased`，注明影响和必要的迁移操作。临时实验与逐条 Git 提交另有记录。
 - 发布时只把本次发布包含的条目移到带版本号和日期的小节，补上发布链接，并把 `Unreleased` 的比较链接更新到新标签。
 
-[Unreleased]: https://github.com/ZSQBFan/financial-event-subscriber/compare/v0.0.1...main
+[Unreleased]: https://github.com/ZSQBFan/financial-event-subscriber/compare/v0.0.2...main
+[v0.0.2]: https://github.com/ZSQBFan/financial-event-subscriber/releases/tag/v0.0.2
 [v0.0.1]: https://github.com/ZSQBFan/financial-event-subscriber/releases/tag/v0.0.1
