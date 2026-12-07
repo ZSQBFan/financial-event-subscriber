@@ -1,5 +1,6 @@
-from contextlib import closing
+from contextlib import closing, redirect_stderr, redirect_stdout
 import hashlib
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,9 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
+
+from scripts.sa1_replay import main
 
 
 class ReplayTests(unittest.TestCase):
@@ -176,6 +180,101 @@ class ReplayTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('LLM_MODEL', result.stderr)
         self.assertFalse(self.output.exists())
+
+    def test_anthropic_metadata_without_output_limit_fails_before_creating_replay(self):
+        env = self.env({'LLM_BASE_URL': 'https://model.example.test', 'LLM_API_KEY': 'fixture-key',
+                        'LLM_MODEL': 'haiku', 'LLM_TAGGER_API': 'anthropic-messages'})
+        argv = ['sa1_replay', 'replay', '--mode', 'live', '--messages', str(self.messages),
+                '--output', str(self.output)]
+        with patch.dict(os.environ, env, clear=True), patch('sys.argv', argv), \
+                patch('urllib.request.urlopen', return_value=StringIO('{"id": "haiku"}')) as http, \
+                self.assertRaises(SystemExit) as failed:
+            with redirect_stderr(StringIO()) as stderr:
+                main()
+        self.assertEqual(failed.exception.code, 1)
+        self.assertIn('no positive integer max_tokens', stderr.getvalue())
+        self.assertIn('--tagger-max-output-tokens', stderr.getvalue())
+        self.assertNotIn('fixture-key', stderr.getvalue())
+        self.assertFalse(self.output.exists())
+        http.assert_called_once()
+        self.assertEqual(http.call_args.args[0].get_method(), 'GET')
+
+    def test_live_replay_resolves_stage_settings_and_records_actual_calls(self):
+        env = self.env({'LLM_BASE_URL': 'https://model.example.test/v1', 'LLM_API_KEY': 'fixture-key',
+                        'LLM_TAGGER_API_KEY': 'haiku-key', 'LLM_TAGGER_MODEL': 'haiku',
+                        'LLM_ROUTER_MODEL': 'flash', 'LLM_ROUTER_API': 'invalid-but-overridden',
+                        'LLM_WORKER_REASONING_EFFORT': 'high', 'LLM_WORKER_MAX_OUTPUT_TOKENS': '2048'})
+        argv = ['sa1_replay', 'replay', '--mode', 'live', '--messages', str(self.messages),
+                '--output', str(self.output), '--limit', '1', '--tagger-api', 'anthropic-messages',
+                '--router-api', 'openai-chat', '--router-max-output-tokens', '1024',
+                '--router-chat-output-token-field', 'max_tokens', '--worker-model', 'haiku']
+        replies = iter((
+            ('messages', 'haiku', 'low', {'tags': [], 'proposals': [
+                {'name': 'Copper', 'quote': 'Copper', 'scope_hint': 'Copper metal'}]}),
+            ('chat/completions', 'flash', 'low', {'action': 'inspect_detail'}),
+            ('chat/completions', 'flash', 'low', {'action': 'new'}),
+            ('responses', 'haiku', 'high', {
+                'decision': 'approve', 'aliases': [], 'one_liner': 'The metal copper',
+                'scope_hint': 'Copper metal', 'research_body': 'Copper is a metal.', 'citations': [],
+                'external_citations': [{'source_url': 'https://example.test/copper', 'quote': 'Copper is a metal.'}]}),
+            ('responses', 'haiku', 'high', {'patches': [{'path': '/kind', 'value': 'object'}]}),
+        ))
+
+        def respond(url, key, body, *, headers=None):
+            endpoint, model, effort, payload = next(replies)
+            self.assertEqual(url, env['LLM_BASE_URL'] + '/' + endpoint)
+            self.assertEqual(body['model'], model)
+            text = json.dumps(payload)
+            if endpoint == 'messages':
+                self.assertEqual(key, 'haiku-key')
+                self.assertEqual(headers['x-api-key'], 'haiku-key')
+                self.assertEqual(body['output_config']['effort'], effort)
+                self.assertEqual(body['max_tokens'], 128000)
+                return {'stop_reason': 'end_turn', 'content': [{'type': 'text', 'text': text}]}, None, None
+            self.assertEqual(key, env['LLM_API_KEY'])
+            if endpoint == 'responses':
+                self.assertEqual(body['reasoning']['effort'], effort)
+                self.assertEqual(body['max_output_tokens'], 2048)
+                return {'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': text}]}]}, None, None
+            self.assertEqual(body['reasoning_effort'], effort)
+            self.assertEqual(body['max_tokens'], 1024)
+            self.assertNotIn('max_completion_tokens', body)
+            return {'choices': [{'message': {'content': text}}]}, None, None
+
+        with patch.dict(os.environ, env, clear=True), patch('sys.argv', argv), redirect_stdout(StringIO()), \
+                patch('urllib.request.urlopen', return_value=StringIO('{"max_tokens": 128000}')) as metadata, \
+                patch('demo_superagent1.model.ModelAdapter._request_once', side_effect=respond) as request:
+            self.assertEqual(main(), 0)
+        metadata.assert_called_once()
+        get = metadata.call_args.args[0]
+        self.assertEqual(get.full_url, 'https://model.example.test/v1/models/haiku')
+        self.assertEqual(get.get_header('X-api-key'), 'haiku-key')
+        self.assertEqual(request.call_count, 5)
+        report_text = (self.output / 'run-manifest.json').read_text()
+        report = json.loads(report_text)
+        self.assertIsNone(report['model'])
+        self.assertEqual(report['formally_tagged'], 1)
+        self.assertNotIn('fixture-key', report_text)
+        self.assertNotIn('haiku-key', report_text)
+        self.assertEqual(report['stage_models'], {
+            'tagger': {'model': 'haiku', 'api': 'anthropic-messages', 'reasoning_effort': 'low',
+                       'max_output_tokens': 128000, 'max_output_tokens_source': 'gateway_model_metadata'},
+            'router': {'model': 'flash', 'api': 'openai-chat', 'reasoning_effort': 'low',
+                       'max_output_tokens': 1024, 'max_output_tokens_source': 'configured',
+                       'chat_output_token_field': 'max_tokens'},
+            'worker': {'model': 'haiku', 'api': 'openai-responses', 'reasoning_effort': 'high',
+                       'max_output_tokens': 2048, 'max_output_tokens_source': 'configured'},
+        })
+        with closing(sqlite3.connect(self.output / 'sa1.sqlite')) as db:
+            rows = db.execute('SELECT model, params_json FROM model_runs ORDER BY created_at').fetchall()
+        params = [json.loads(row[1]) for row in rows]
+        self.assertEqual([(row[0], p['api'], p['reasoning_effort']) for row, p in zip(rows, params)],
+                         [('haiku', 'anthropic-messages', 'low'), ('flash', 'openai-chat', 'low'),
+                          ('flash', 'openai-chat', 'low'), ('haiku', 'openai-responses', 'high'),
+                          ('haiku', 'openai-responses', 'high')])
+        self.assertEqual([(p['output_token_field'], p['max_output_tokens']) for p in params],
+                         [('max_tokens', 128000), ('max_tokens', 1024), ('max_tokens', 1024),
+                          ('max_output_tokens', 2048), ('max_output_tokens', 2048)])
 
     def test_replay_rejects_existing_output(self):
         self.output.mkdir()

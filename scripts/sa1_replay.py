@@ -7,13 +7,13 @@ from contextlib import closing
 from functools import partial
 from hashlib import sha256
 import json
-import os
 from pathlib import Path
 import sqlite3
 
-from demo_superagent1.config import (APIS, DEFAULT_MANIFEST, DEFAULT_MESSAGES, add_model_arguments,
-                                     add_scheduler_arguments, model_overrides, positive_int,
-                                     review_concurrency, review_retries, tagger_concurrency)
+from demo_superagent1.config import (DEFAULT_MANIFEST, DEFAULT_MESSAGES, MODEL_STAGES,
+                                     add_model_arguments, add_scheduler_arguments, model_api_key,
+                                     model_overrides, positive_int, review_concurrency, review_retries,
+                                     stage_model_env, tagger_concurrency)
 from demo_superagent1.db import Database
 from demo_superagent1.durable_pipeline import enqueue, run_pipeline, sqlite_delivery
 from demo_superagent1.model import ModelAdapter
@@ -147,13 +147,17 @@ def seed_catalogue(db, raw):
 
 def replay(args, rows, normalized, summary):
     model = ModelAdapter(args.mode, taxonomy=args.taxonomy, **model_overrides(args))
-    if args.mode == 'live':
-        required = {'LLM_BASE_URL': model.base_url, 'LLM_MODEL': model.model, 'LLM_API_KEY': os.getenv('LLM_API_KEY', '')}
-        missing = [key for key, value in required.items() if not value.strip()]
+    stage_models = {stage: model.model_settings(stage) for stage in MODEL_STAGES} if args.mode == 'live' else None
+    if stage_models is not None:
+        missing = [] if model.base_url.strip() else ['LLM_BASE_URL']
+        for stage, settings in stage_models.items():
+            if not settings['model'].strip():
+                missing.append(f'LLM_MODEL or {stage_model_env(stage, "model")}')
+            if not model_api_key(stage).strip():
+                missing.append(f'LLM_API_KEY or {stage_model_env(stage, "api_key")}')
         if missing:
-            raise ValueError('missing live settings: ' + ', '.join(missing))
-        if model.api not in APIS:
-            raise ValueError('LLM_API must be openai-chat or openai-responses')
+            raise ValueError('missing live settings: ' + '; '.join(missing))
+        stage_models = model.prepare_model_settings()
     taggers = positive_int(tagger_concurrency(args.taggers))
     reviewers = positive_int(review_concurrency(args.reviewers))
     max_re_reviews = review_retries(args.max_re_reviews)
@@ -161,9 +165,9 @@ def replay(args, rows, normalized, summary):
     output = args.output
     output.mkdir(parents=True, exist_ok=False)
     (output / 'messages.jsonl').write_bytes(normalized)
-    summary.update(taxonomy=args.taxonomy, mode=args.mode, model=model.model if args.mode == 'live' else None,
-                   reasoning_effort=model.reasoning_effort if args.mode == 'live' else None,
-                   api=model.api if args.mode == 'live' else None,
+    summary.update(taxonomy=args.taxonomy, mode=args.mode, model=(model.model or None) if stage_models else None,
+                   reasoning_effort=model.reasoning_effort if stage_models else None,
+                   api=model.api if stage_models else None, stage_models=stage_models,
                    taggers=taggers, reviewers=reviewers, tool_concurrency=model.tool_concurrency,
                    max_re_reviews=max_re_reviews, delivery_attempts=args.delivery_attempts,
                    poll_interval=args.poll_interval, batches=[], status='running')

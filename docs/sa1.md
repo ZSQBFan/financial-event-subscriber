@@ -37,8 +37,10 @@ python3 -B -m scripts.sa1_replay replay --mode live --limit 5 --output "$run_dir
 | 设置 | 默认值或对应环境变量 | 显式参数 |
 | --- | --- | --- |
 | 模型、接口地址 | 实跑必填：`LLM_MODEL`、`LLM_BASE_URL` | `--model`、`--base-url` |
-| 接口协议 | `LLM_API`，默认 `openai-responses`，也支持 `openai-chat` | `--api` |
+| 接口协议 | `LLM_API`，默认 `openai-responses`，也支持 `openai-chat`、`anthropic-messages` | `--api` |
 | 推理档 | `LLM_REASONING_EFFORT`，默认 `low` | `--reasoning-effort` |
+| 输出 token 上限 | `LLM_MAX_OUTPUT_TOKENS`，可选正整数 | `--max-output-tokens` |
+| Chat Completions 上限字段 | `LLM_CHAT_OUTPUT_TOKEN_FIELD`，默认 `max_completion_tokens`，旧网关可选 `max_tokens` | `--chat-output-token-field` |
 | 模型和联网密钥 | 实跑用 `LLM_API_KEY`，Worker 联网研究用 `DEEPSEEK_API_KEY` | 环境变量 |
 | Tagger / 审核并发 | `LLM_TAGGER_CONCURRENCY` / `LLM_REVIEW_CONCURRENCY`，默认各 `4` | `replay`、`pipeline` 用 `--taggers` / `--reviewers`；`ingest`、`review` 用 `--concurrency` |
 | 单个模型适配器的工具并发 | `LLM_TOOL_CONCURRENCY`，默认 `8` | `--tool-concurrency` |
@@ -55,7 +57,25 @@ python3 -B -m scripts.sa1_replay replay --mode live --model "$model" \
   --taggers 2 --reviewers 1 --limit 5 --output "$run_dir/replay"
 ```
 
-SA1 不发送模型输出 token 上限，也不设置模型请求超时、工具调用数或工具轮次上限。模型供应商仍可能施加自身限制。每次模型调用及其网络尝试分别记录耗时。客户端读到断流或收到中转的 `upstream_stream_incomplete`，会重试当前模型轮次，最多首次请求加三次重连。
+### 按环节选择模型和协议
+
+Tagger、Router、Worker 可分别设置 `--<stage>-model`、`--<stage>-reasoning-effort`、`--<stage>-api`、`--<stage>-max-output-tokens` 和 `--<stage>-chat-output-token-field`，其中 `<stage>` 为 `tagger`、`router` 或 `worker`。对应环境变量为 `LLM_<STAGE>_MODEL`、`LLM_<STAGE>_REASONING_EFFORT`、`LLM_<STAGE>_API`、`LLM_<STAGE>_MAX_OUTPUT_TOKENS` 和 `LLM_<STAGE>_CHAT_OUTPUT_TOKEN_FIELD`。每个字段依次取**环节参数 → 环节环境变量 → 全局配置**。初次调用、复查、补交与修复均沿用所属环节的配置。
+
+各环节共用 `LLM_BASE_URL` 或 `--base-url`。网关按模型分组发放密钥时，可在环境中分别设置 `LLM_TAGGER_API_KEY`、`LLM_ROUTER_API_KEY` 和 `LLM_WORKER_API_KEY`，其余环节继续使用 `LLM_API_KEY`。
+
+```bash
+python3 -B -m scripts.sa1_replay replay --mode live --limit 1 --output "$run_dir/mixed" \
+  --base-url https://api.savorheart.com/v1 \
+  --tagger-model claude-haiku-5-5 --tagger-api anthropic-messages --tagger-reasoning-effort low \
+  --router-model deepseek-v4.1-flash-1017 --router-api openai-chat --router-reasoning-effort low \
+  --worker-model claude-haiku-5-5 --worker-api openai-responses --worker-reasoning-effort high
+```
+
+一轮回放可混用 Anthropic Messages、Chat Completions 和 Responses。Anthropic 可直接使用网关根地址，例如 `https://api.savorheart.com`，SA1 会补上 `/v1`。混用时可将共享地址设为 `https://api.savorheart.com/v1`。`run-manifest.json` 的 `stage_models` 记录各环节生效的模型、协议、推理档，以及实际使用的输出上限和来源。顶层字段保留全局配置，`model_runs` 记录实际发出请求的配置。恢复旧库时会继续复用已完成的阶段检查点。需要用新配置重跑已完成的阶段时，从清单回放到新目录。
+
+配置输出上限后，Anthropic Messages 发送 `max_tokens`，Responses 发送 `max_output_tokens`，Chat Completions 默认发送 `max_completion_tokens`。旧 Chat 网关需要 `max_tokens` 时，可为该环节设置 `--<stage>-chat-output-token-field max_tokens`。未设置输出上限时，两种 OpenAI 协议省略上限字段。Anthropic Messages 则使用同一网关、模型和密钥查询 `GET /v1/models/{model}`。若返回正整数 `max_tokens`，生成请求使用该值。若查询失败或缺少有效上限，SA1 会在创建回放目录和发出生成请求前停止，提示为对应环节传入 `--<stage>-max-output-tokens`。显式配置后跳过查询。
+
+模型请求沿用无客户端超时的行为，工具调用数和轮次也由业务需要决定。每次模型调用及其网络尝试分别记录耗时。断流会按当前模型轮次重试，最多首次请求加三次重连。上游因输出长度停止时，即使收到可解析的 JSON，该响应也会记为不完整。
 
 CLI、回放和 Python 的 `ModelAdapter().tag(...)` 默认都使用 `hierarchical`，按需展开目录或按名称查找对象。传入 `--taxonomy hierarchical-full` 或 Python 参数 `taxonomy='hierarchical-full'` 可全量读取同一目录，用于成本对照。平面打标实验的复现入口见 [历史归档](sa1-legacy-archive.md)。
 

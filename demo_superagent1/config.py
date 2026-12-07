@@ -12,7 +12,11 @@ MODES = ('fake', 'live')
 DEFAULT_MODE = 'fake'
 OBJECT_TAXONOMIES = ('hierarchical', 'hierarchical-full')
 DEFAULT_TAXONOMY = 'hierarchical'
-APIS = ('openai-chat', 'openai-responses')
+ANTHROPIC_MESSAGES = 'anthropic-messages'
+APIS = ('openai-chat', 'openai-responses', ANTHROPIC_MESSAGES)
+MODEL_STAGES = ('tagger', 'router', 'worker')
+STAGE_MODEL_FIELDS = ('model', 'api', 'reasoning_effort', 'max_output_tokens', 'chat_output_token_field')
+CHAT_OUTPUT_TOKEN_FIELDS = ('max_completion_tokens', 'max_tokens')
 DEFAULT_API = 'openai-responses'
 DEFAULT_REASONING_EFFORT = 'low'
 DEFAULT_FAKE_MODEL = 'fake-superagent-1'
@@ -84,11 +88,33 @@ def add_model_arguments(parser):
     parser.add_argument('--api', choices=APIS, help='override LLM_API')
     parser.add_argument('--reasoning-effort', help='override LLM_REASONING_EFFORT')
     parser.add_argument('--tool-concurrency', type=positive_int, help='override LLM_TOOL_CONCURRENCY')
+    parser.add_argument('--max-output-tokens', type=positive_int, help='override LLM_MAX_OUTPUT_TOKENS')
+    parser.add_argument('--chat-output-token-field', choices=CHAT_OUTPUT_TOKEN_FIELDS,
+                        help='override LLM_CHAT_OUTPUT_TOKEN_FIELD')
+    field_options = {'api': {'choices': APIS}, 'max_output_tokens': {'type': positive_int},
+                     'chat_output_token_field': {'choices': CHAT_OUTPUT_TOKEN_FIELDS}}
+    for stage in MODEL_STAGES:
+        for field in STAGE_MODEL_FIELDS:
+            parser.add_argument(f'--{stage}-{field.replace("_", "-")}',
+                                help=f'override {stage_model_env(stage, field)}', **field_options.get(field, {}))
+
+
+def stage_model_env(stage, field):
+    return f'LLM_{stage.upper()}_{field.upper()}'
+
+
+def model_api_key(stage=None):
+    key = os.getenv(stage_model_env(stage, 'api_key')) if stage else None
+    return key or os.getenv('LLM_API_KEY', '')
 
 
 def model_overrides(args):
+    stages = {stage: {field: getattr(args, f'{stage}_{field}', None) for field in STAGE_MODEL_FIELDS}
+              for stage in MODEL_STAGES}
     return dict(model=args.model, base_url=args.base_url, api=args.api,
-                reasoning_effort=args.reasoning_effort, tool_concurrency=args.tool_concurrency)
+                reasoning_effort=args.reasoning_effort, tool_concurrency=args.tool_concurrency,
+                stage_overrides=stages, max_output_tokens=getattr(args, 'max_output_tokens', None),
+                chat_output_token_field=getattr(args, 'chat_output_token_field', None))
 
 
 def add_scheduler_arguments(parser):

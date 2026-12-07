@@ -70,6 +70,13 @@ def main() -> int:
 
 def dispatch(args, db):
     model = ModelAdapter(args.mode, taxonomy=args.taxonomy, **model_overrides(args))
+    if model.mode == 'live':
+        if args.cmd == 'pipeline':
+            model.prepare_model_settings()
+        elif args.cmd in ('ingest', 'recover'):
+            model.prepare_model_settings(('tagger', 'router'))
+        elif args.cmd == 'review':
+            model.prepare_model_settings(('worker',))
     output, code = None, 0
     if args.cmd == 'enqueue':
         with Path(args.jsonl).open(encoding='utf-8') as source:

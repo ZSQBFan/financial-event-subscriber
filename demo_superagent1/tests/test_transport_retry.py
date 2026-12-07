@@ -5,7 +5,7 @@ import json
 import os
 import threading
 import unittest
-from concurrent.futures import CancelledError
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from http.client import IncompleteRead, RemoteDisconnected
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
@@ -48,6 +48,63 @@ class TransportRetryTests(unittest.TestCase):
         self.assertEqual((body['model'], body['reasoning_effort']), ('override-model', 'high'))
         self.assertEqual(result.params['tool_concurrency'], 2)
         self.assertEqual(result.payload, {'ok': True})
+
+    def test_concurrent_stages_keep_protocol_model_effort_and_credentials_per_request(self):
+        os.environ.update(LLM_ROUTER_MODEL='flash', LLM_WORKER_REASONING_EFFORT='high',
+                          LLM_TAGGER_API_KEY='tagger-key')
+        model = ModelAdapter('live', model='haiku', reasoning_effort='low',
+                             stage_overrides={'tagger': {'api': 'openai-responses'},
+                                              'worker': {'api': 'openai-responses'}})
+        expected = {
+            'tagger': ('responses', 'haiku', 'low', 'tagger-key'),
+            'router': ('completions', 'flash', 'low', 'test-key'),
+            'worker': ('responses', 'haiku', 'high', 'test-key'),
+        }
+        roles = {(endpoint, name, effort): stage for stage, (endpoint, name, effort, _) in expected.items()}
+        barrier = threading.Barrier(3)
+
+        def respond(request, **_):
+            body = json.loads(request.data)
+            endpoint = request.full_url.rsplit('/', 1)[-1]
+            responses = endpoint == 'responses'
+            effort = body['reasoning']['effort'] if responses else body['reasoning_effort']
+            stage = roles[endpoint, body['model'], effort]
+            self.assertEqual(request.get_header('Authorization'), 'Bearer ' + expected[stage][3])
+            self.assertNotIn('reasoning_effort' if responses else 'reasoning', body)
+            messages = body['input'] if responses else body['messages']
+            if messages[-1].get('type') == 'function_call_output':
+                self.assertEqual(stage, 'tagger')
+                self.assertEqual(messages[-1]['call_id'], 'directory')
+            else:
+                barrier.wait(timeout=5)
+                if stage == 'tagger':
+                    return self.json_response({'output': [{
+                        'type': 'function_call', 'call_id': 'directory', 'name': 'object_lookup',
+                        'arguments': json.dumps({'queries': ['Copper']}),
+                    }]})
+            text = json.dumps({'stage': stage})
+            if responses:
+                return self.json_response({'output': [{'type': 'message', 'content': [
+                    {'type': 'output_text', 'text': text}]}]})
+            return self.chat_response(text)
+
+        with patch('urllib.request.urlopen', side_effect=respond), ThreadPoolExecutor(max_workers=3) as pool:
+            jobs = {
+                'tagger': pool.submit(model.tag, {'title': 'Copper'}, []),
+                'router': pool.submit(model.plan_proposal, {}, {}, {}),
+                'worker': pool.submit(model.review, {'kind': 'object'}, [], []),
+            }
+            results = {stage: job.result(timeout=10) for stage, job in jobs.items()}
+        for stage, result in results.items():
+            with self.subTest(stage=stage):
+                self.assertIsNone(result.error)
+                self.assertEqual(result.payload, {'stage': stage})
+                endpoint, name, effort, _ = expected[stage]
+                api = 'openai-responses' if endpoint == 'responses' else 'openai-chat'
+                self.assertEqual((result.params['api'], result.model, result.params['reasoning_effort']),
+                                 (api, name, effort))
+        self.assertEqual(len(results['tagger'].requests), 2)
+        self.assertEqual(model.model_settings(), {'model': 'haiku', 'api': 'openai-chat', 'reasoning_effort': 'low'})
 
     def test_chat_recovers_on_fourth_attempt_of_same_request(self):
         usage = {'prompt_tokens': 2, 'completion_tokens': 1}
@@ -238,10 +295,101 @@ class TransportRetryTests(unittest.TestCase):
         self.assertEqual(len(result.requests), 1)
         self.assertFalse(result.requests[0]['retryable'])
 
+    def test_explicit_chat_limit_uses_max_completion_tokens_by_default(self):
+        model = ModelAdapter('live', max_output_tokens=2048)
+        with patch('urllib.request.urlopen', return_value=self.chat_response()) as http:
+            result = model.request('Return JSON', {})
+        self.assertEqual(result.payload, {'ok': True})
+        body = json.loads(http.call_args.args[0].data)
+        self.assertEqual(body['max_completion_tokens'], 2048)
+        self.assertNotIn('max_tokens', body)
+
+    def test_anthropic_preflight_reuses_metadata_only_for_same_model_and_key(self):
+        os.environ['LLM_WORKER_API_KEY'] = 'worker-key'
+        model = ModelAdapter('live', api='anthropic-messages', base_url='https://model.example.test')
+        metadata_replies = [self.json_response({'max_tokens': limit}) for limit in (2048, 4096)]
+        with patch('urllib.request.urlopen', side_effect=metadata_replies) as http:
+            prepared = model.prepare_model_settings()
+        self.assertEqual([call.args[0].get_header('X-api-key') for call in http.call_args_list],
+                         ['test-key', 'worker-key'])
+        self.assertEqual([prepared[stage]['max_output_tokens'] for stage in ('tagger', 'router', 'worker')],
+                         [2048, 2048, 4096])
+        os.environ['LLM_WORKER_API_KEY'] = 'changed-key'
+        reply = self.json_response({'stop_reason': 'end_turn', 'content': [{'type': 'text', 'text': '{"ok": true}'}]})
+        with patch('urllib.request.urlopen', return_value=reply) as http:
+            result = model.request('Return JSON', {}, stage='worker')
+        self.assertEqual(result.payload, {'ok': True})
+        http.assert_called_once()
+        request = http.call_args.args[0]
+        self.assertEqual(request.full_url, 'https://model.example.test/v1/messages')
+        self.assertEqual(request.get_header('X-api-key'), 'worker-key')
+        self.assertEqual(json.loads(request.data)['max_tokens'], 4096)
+
+    def test_anthropic_stream_replays_signed_thinking_and_tool_output(self):
+        event = self.event
+        usage = {'input_tokens': 2, 'output_tokens': 1}
+        start = event('message_start', message={'model': 'haiku', 'usage': usage})
+        calls = self.stream(
+            start,
+            event('content_block_start', index=0, content_block={'type': 'thinking', 'thinking': '', 'signature': ''}),
+            event('content_block_delta', index=0, delta={'type': 'thinking_delta', 'thinking': 'reason'}),
+            event('content_block_delta', index=0, delta={'type': 'signature_delta', 'signature': 'signed'}),
+            event('content_block_start', index=1, content_block={
+                'type': 'tool_use', 'id': 'lookup-1', 'name': 'object_lookup', 'input': {}}),
+            event('content_block_delta', index=1, delta={'type': 'input_json_delta', 'partial_json': '{"queries":'}),
+            event('content_block_delta', index=1, delta={'type': 'input_json_delta', 'partial_json': '["Copper"]}'}),
+            event('message_delta', delta={'stop_reason': 'tool_use'}, usage={'output_tokens': 5}),
+            event('message_stop'),
+        )
+        done = self.stream(
+            start, event('content_block_start', index=0, content_block={'type': 'text', 'text': ''}),
+            event('content_block_delta', index=0, delta={'type': 'text_delta', 'text': '{"ok": true}'}),
+            event('message_delta', delta={'stop_reason': 'end_turn'}, usage={'output_tokens': 3}),
+            event('message_stop'),
+        )
+        disconnected = self.stream(start, failure=IncompleteRead(b''))
+        lookup = {'type': 'function', 'function': {'name': 'object_lookup', 'description': 'Look up an object',
+                                                  'parameters': {'type': 'object'}}}
+        model = ModelAdapter('live', api='anthropic-messages', model='haiku', max_output_tokens=2048)
+        with patch('urllib.request.urlopen', side_effect=[disconnected, calls, done]) as http:
+            result = model.request('Return JSON', {}, [lookup],
+                                   local_tool=lambda name, args: {'found': args['queries']})
+        self.assertEqual(result.payload, {'ok': True}, result.error)
+        self.assertEqual(result.usage, {'input_tokens': 6, 'output_tokens': 9})
+        self.assertEqual([(row['turn'], row['attempt']) for row in result.requests], [(1, 1), (1, 2), (2, 1)])
+        first, retry, followup = [call.args[0] for call in http.call_args_list]
+        self.assertEqual(first.data, retry.data)
+        self.assertTrue(all(req.full_url.endswith('/v1/messages') and req.get_method() == 'POST'
+                            for req in (first, retry, followup)))
+        self.assertEqual(first.get_header('X-api-key'), 'test-key')
+        self.assertEqual(first.get_header('Anthropic-version'), '2023-06-01')
+        self.assertIsNone(first.get_header('Authorization'))
+        body = json.loads(followup.data)
+        self.assertEqual(body['thinking'], {'type': 'adaptive'})
+        self.assertEqual(body['output_config'], {'effort': 'low'})
+        self.assertEqual(body['max_tokens'], 2048)
+        self.assertEqual(body['tools'][0]['input_schema'], {'type': 'object'})
+        assistant, user = body['messages'][-2:]
+        self.assertEqual(assistant['content'][0], {'type': 'thinking', 'thinking': 'reason', 'signature': 'signed'})
+        self.assertEqual(assistant['content'][1]['input'], {'queries': ['Copper']})
+        self.assertEqual(user['role'], 'user')
+        self.assertEqual(user['content'], [{'type': 'tool_result', 'tool_use_id': 'lookup-1',
+                                            'content': '{"found": ["Copper"]}'}])
+        self.assertEqual(result.params['max_output_tokens_source'], 'configured')
+
+    def test_anthropic_rejects_truncation_even_when_text_is_json(self):
+        model = ModelAdapter('live', api='anthropic-messages', max_output_tokens=8)
+        reply = self.json_response({'stop_reason': 'max_tokens', 'content': [{'type': 'text', 'text': '{"ok": true}'}]})
+        with patch('urllib.request.urlopen', return_value=reply) as http:
+            result = model.request('Return JSON', {})
+        self.assertIsNone(result.payload)
+        self.assertIn('max_tokens', result.error)
+        self.assertEqual(http.call_count, 1)
+
     def test_model_has_no_client_token_or_timeout_cap_and_records_elapsed(self):
         for api in ('openai-chat', 'openai-responses'):
             with self.subTest(api=api), patch.dict(os.environ, {
-                'LLM_API': api, 'LLM_TIMEOUT': '120', 'LLM_MAX_OUTPUT_TOKENS': '6000',
+                'LLM_API': api, 'LLM_TIMEOUT': '120',
             }), patch('urllib.request.urlopen', return_value=(
                 self.responses_ok() if api == 'openai-responses' else self.chat_response(),
             )[0]) as http, patch('demo_superagent1.model.time.monotonic', side_effect=[0, 0, 360, 360]):
@@ -252,6 +400,7 @@ class TransportRetryTests(unittest.TestCase):
             body = json.loads(http.call_args.args[0].data)
             self.assertNotIn('max_output_tokens', body)
             self.assertNotIn('max_completion_tokens', body)
+            self.assertNotIn('max_tokens', body)
             self.assertIsNone(http.call_args.kwargs['timeout'])
 
     def test_chat_rejects_provider_truncation_even_when_partial_text_is_json(self):

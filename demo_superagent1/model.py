@@ -13,9 +13,11 @@ from itertools import count
 from threading import BoundedSemaphore
 from typing import Any, Callable
 
-from . import tools as web_tools
-from .config import (DEFAULT_API, DEFAULT_FAKE_MODEL, DEFAULT_MODE, DEFAULT_REASONING_EFFORT,
-                     DEFAULT_TAXONOMY, MODES, OBJECT_TAXONOMIES, TOOL_CONCURRENCY, configured_value)
+from . import anthropic_messages, tools as web_tools
+from .config import (ANTHROPIC_MESSAGES, APIS, CHAT_OUTPUT_TOKEN_FIELDS, DEFAULT_API, DEFAULT_FAKE_MODEL,
+                     DEFAULT_MODE, DEFAULT_REASONING_EFFORT, DEFAULT_TAXONOMY, MODEL_STAGES, MODES,
+                     OBJECT_TAXONOMIES, STAGE_MODEL_FIELDS, TOOL_CONCURRENCY, configured_value,
+                     model_api_key, positive_int, stage_model_env)
 from .object_tagging import DIRECTORY_TOOLS, DirectoryView
 from .output_repair import MISSING, describe_value, json_error, legacy_pointer, worker_fields
 from .prompts import (PROMPT_VERSION as PROMPT_VERSION, load_prompt, repair_prompt,
@@ -70,7 +72,9 @@ class ModelResult:
 class ModelAdapter:
     def __init__(self, mode: str = DEFAULT_MODE, *, taxonomy: str = DEFAULT_TAXONOMY,
                  model: str | None = None, base_url: str | None = None, api: str | None = None,
-                 reasoning_effort: str | None = None, tool_concurrency: int | None = None):
+                 reasoning_effort: str | None = None, tool_concurrency: int | None = None,
+                 stage_overrides: dict[str, dict[str, str | int | None]] | None = None,
+                 max_output_tokens: int | None = None, chat_output_token_field: str | None = None):
         if mode not in MODES:
             raise ValueError('mode must be fake or live')
         if taxonomy not in OBJECT_TAXONOMIES:
@@ -83,6 +87,66 @@ class ModelAdapter:
         self._base_url = base_url
         self._api = api
         self._reasoning_effort = reasoning_effort
+        self._max_output_tokens = configured_value(max_output_tokens, 'LLM_MAX_OUTPUT_TOKENS', None)
+        self._chat_output_token_field = configured_value(chat_output_token_field, 'LLM_CHAT_OUTPUT_TOKEN_FIELD', None)
+        self._prepared_routes = {}
+        self._stage_overrides = {}
+        for stage in MODEL_STAGES:
+            options = (stage_overrides or {}).get(stage, {})
+            overrides = {field: configured_value(options.get(field), stage_model_env(stage, field), None)
+                         for field in STAGE_MODEL_FIELDS}
+            self._stage_overrides[stage] = {field: value for field, value in overrides.items() if value is not None}
+
+    def model_settings(self, stage: str | None = None) -> dict[str, Any]:
+        defaults = dict(model=self.model, api=self.api, reasoning_effort=self.reasoning_effort,
+                        max_output_tokens=self._max_output_tokens, chat_output_token_field=self._chat_output_token_field)
+        settings = defaults | self._stage_overrides.get(stage, {})
+        return {field: value for field, value in settings.items() if value is not None}
+
+    def prepare_model_settings(self, stages=MODEL_STAGES) -> dict[str, dict[str, Any]]:
+        """Resolve each live route before a run starts its model tasks."""
+        base = self.base_url
+        discovered = {}
+        routes = {}
+        for stage in stages:
+            key = model_api_key(stage)
+            settings = self._resolve_model_settings(stage, self.model_settings(stage), base, key, discovered)
+            routes[stage] = (settings, base, key)
+        self._prepared_routes.update(routes)
+        return {stage: settings.copy() for stage, (settings, _, _) in routes.items()}
+
+    @staticmethod
+    def _resolve_model_settings(stage, settings, base, key, discovered):
+        api, model = settings['api'], settings['model']
+        if api not in APIS:
+            raise ValueError(f'{stage or "global"}: unsupported LLM_API {api}; expected {", ".join(APIS)}')
+        limit = settings.get('max_output_tokens')
+        if limit is not None:
+            try:
+                settings['max_output_tokens'] = positive_int(str(limit))
+            except ValueError:
+                raise ValueError(f'{stage or "global"}: max_output_tokens must be a positive integer') from None
+            settings['max_output_tokens_source'] = 'configured'
+        elif api == ANTHROPIC_MESSAGES:
+            route = (base, model, key)
+            try:
+                if not (base.strip() and key.strip() and model.strip()):
+                    raise ValueError('missing model, base URL or API key')
+                if route not in discovered:
+                    discovered[route] = anthropic_messages.model_output_limit(base, model, key)
+            except ValueError as exc:
+                flag = f'--{stage}-max-output-tokens' if stage else '--max-output-tokens'
+                raise ValueError(f'{stage or "global"} ({model}): {exc}; specify {flag} manually') from None
+            settings['max_output_tokens'] = discovered[route]
+            settings['max_output_tokens_source'] = 'gateway_model_metadata'
+        if api == 'openai-chat' and limit is not None:
+            field = settings.get('chat_output_token_field', CHAT_OUTPUT_TOKEN_FIELDS[0])
+            if field not in CHAT_OUTPUT_TOKEN_FIELDS:
+                raise ValueError(f'{stage or "global"}: chat_output_token_field must be one of {CHAT_OUTPUT_TOKEN_FIELDS}')
+            settings['chat_output_token_field'] = field
+        else:
+            settings.pop('chat_output_token_field', None)
+        return settings
 
     @property
     def base_url(self):
@@ -98,13 +162,17 @@ class ModelAdapter:
 
     def request(self, system: str, context: dict[str, Any], tools: list[dict] | None = None,
                 *, history_lookup: Callable | None = None,
-                local_tool: Callable | None = None) -> ModelResult:
+                local_tool: Callable | None = None, stage: str | None = None) -> ModelResult:
         start = time.monotonic()
-        api = self.api
-        base, key = self.base_url, os.getenv('LLM_API_KEY', '')
+        prepared = self._prepared_routes.get(stage)
+        if prepared is None:
+            settings, base, key = self.model_settings(stage), self.base_url, model_api_key(stage)
+        else:
+            settings, base, key = prepared
+        api, model = settings['api'], settings['model']
         user = load_prompt('user-input-prefix') + '\n' + json.dumps(context, ensure_ascii=False)
         prompt = json.dumps({'system': system, 'context': context, 'user': user}, ensure_ascii=False)
-        params = {'api': api, 'base_url': base, 'reasoning_effort': self.reasoning_effort,
+        params = {'api': api, 'base_url': base, 'reasoning_effort': settings['reasoning_effort'],
                    'prompt_sha256': hashlib.sha256(system.encode()).hexdigest(),
                    'tool_concurrency': self.tool_concurrency}
         tool_concurrency = self.tool_concurrency
@@ -112,43 +180,79 @@ class ModelAdapter:
         requests: list[dict[str, Any]] = []
 
         def result(payload=None, error=None, raw=None):
-            return ModelResult(payload, self.mode, self.model, prompt, int((time.monotonic()-start)*1000),
+            return ModelResult(payload, self.mode, model, prompt, int((time.monotonic()-start)*1000),
                                _combined_usage(requests), error, params, raw, tool_calls=history or None,
                                requests=requests)
 
-        if not base or not key or not self.model:
+        if not base or not key or not model:
             return result(error='missing LLM_BASE_URL/LLM_MODEL/LLM_API_KEY')
         if self.mode == 'fake':
             return result(error='request is live-only')
+        try:
+            if prepared is None:
+                settings = self._resolve_model_settings(stage, settings, base, key, {})
+        except ValueError as exc:
+            return result(error=str(exc))
         responses = api == 'openai-responses'
-        if responses:
+        anthropic = api == ANTHROPIC_MESSAGES
+        if anthropic:
+            endpoint = '/messages'
+            base = anthropic_messages.api_base(base)
+            messages = [{'role': 'user', 'content': user}]
+            body = {'model': model, 'system': system, 'messages': messages, 'stream': True,
+                    'thinking': {'type': 'adaptive'}, 'output_config': {'effort': params['reasoning_effort']}}
+            token_field = 'max_tokens'
+        elif responses:
             endpoint = '/responses'
             messages = [{'role': 'user', 'content': user}]
-            body = {'model': self.model, 'instructions': system, 'input': messages,
+            body = {'model': model, 'instructions': system, 'input': messages,
                     'reasoning': {'effort': params['reasoning_effort']},
                     'text': {'format': {'type': 'json_object'}}, 'store': False, 'stream': True}
-        elif api == 'openai-chat':
+            token_field = 'max_output_tokens'
+        else:
             endpoint = '/chat/completions'
             messages = [{'role': 'system', 'content': system}, {'role': 'user', 'content': user}]
-            body = {'model': self.model, 'messages': messages, 'response_format': {'type': 'json_object'},
+            body = {'model': model, 'messages': messages, 'response_format': {'type': 'json_object'},
                     'reasoning_effort': params['reasoning_effort']}
-        else:
-            return result(error=f'unsupported LLM_API: {api}')
+            token_field = settings.get('chat_output_token_field', CHAT_OUTPUT_TOKEN_FIELDS[0])
+        if 'max_output_tokens' in settings:
+            body[token_field] = settings['max_output_tokens']
+            params.update(max_output_tokens=settings['max_output_tokens'],
+                          max_output_tokens_source=settings['max_output_tokens_source'],
+                          output_token_field=token_field)
         allowed = {tool['function']['name'] for tool in tools or []}
         if tools:
-            body['tools'] = [{'type': 'function', 'strict': False, **t['function']} for t in tools] if responses else tools
-            body['tool_choice'] = 'auto'
+            if anthropic:
+                body['tools'] = [{'name': f['name'], 'description': f['description'], 'input_schema': f['parameters']}
+                                 for f in (tool['function'] for tool in tools)]
+                body['tool_choice'] = {'type': 'auto'}
+            else:
+                body['tools'] = [{'type': 'function', 'strict': False, **t['function']} for t in tools] if responses else tools
+                body['tool_choice'] = 'auto'
         deepseek_key = os.getenv('DEEPSEEK_API_KEY', '')
         data = None
         url = base.rstrip('/') + endpoint
+        request_options = {'headers': anthropic_messages.headers(key)} if anthropic else {}
         try:
             for turn in count(1):
                 data, error, _ = web_tools.request_with_retries(
-                    lambda: self._request_once(url, key, body), requests, self._request_error, key,
-                    turn=turn, model=self.model)
+                    lambda: self._request_once(url, key, body, **request_options),
+                    requests, self._request_error, key, turn=turn, model=model)
                 if error:
                     return result(error=error, raw=data)
-                if responses:
+                if anthropic:
+                    stop_reason = data.get('stop_reason')
+                    if stop_reason not in ('end_turn', 'tool_use', 'stop_sequence'):
+                        return result(error=f'Anthropic response incomplete: {stop_reason or data.get("error")}', raw=data)
+                    content = data.get('content', [])
+                    calls = [(block['id'], block.get('name'), block.get('input'))
+                             for block in content if block.get('type') == 'tool_use']
+                    if bool(calls) != (stop_reason == 'tool_use'):
+                        return result(error='Anthropic tool blocks do not match stop_reason', raw=data)
+                    if calls:
+                        messages.append({'role': 'assistant', 'content': content})
+                    text = ''.join(block.get('text', '') for block in content if block.get('type') == 'text')
+                elif responses:
                     output = data.get('output', [])
                     if data.get('status') in ('failed', 'incomplete'):
                         return result(error=f'response {data["status"]}: {data.get("incomplete_details") or data.get("error")}', raw=data)
@@ -172,13 +276,20 @@ class ModelAdapter:
                     if not allowed:
                         return result(error='unexpected tool calls', raw=data)
 
+                    tool_results = []
+
                     def append_tool_result(call_id, entry):
                         history.append(entry)
                         tool_requests = entry.get('requests')
                         if tool_requests and tool_requests[-1]['exhausted']:
                             return tool_requests[-1]['error']
                         encoded = json.dumps(entry['result'], ensure_ascii=False)
-                        if responses:
+                        if anthropic:
+                            tool_result = {'type': 'tool_result', 'tool_use_id': call_id, 'content': encoded}
+                            if isinstance(entry['result'], dict) and 'error' in entry['result']:
+                                tool_result['is_error'] = True
+                            tool_results.append(tool_result)
+                        elif responses:
                             messages.append({'type': 'function_call_output', 'call_id': call_id, 'output': encoded})
                         else:
                             messages.append({'role': 'tool', 'tool_call_id': call_id, 'content': encoded})
@@ -217,6 +328,8 @@ class ModelAdapter:
                         if batch_error:
                             return result(error=batch_error, raw=data)
                         index = batch_end
+                    if anthropic:
+                        messages.append({'role': 'user', 'content': tool_results})
                     continue
                 if not text or (isinstance(text, str) and not text.strip()):
                     return result(error='empty model response: 未收到非空输出，请按本轮格式提交 JSON 对象。', raw=data)
@@ -237,9 +350,11 @@ class ModelAdapter:
         return f'live request failed: {exc}'
 
     @staticmethod
-    def _request_once(url: str, key: str, body: dict[str, Any]):
-        req = urllib.request.Request(url, data=json.dumps(body).encode(),
-                                     headers={'Content-Type': 'application/json', 'Authorization': 'Bearer '+key, 'User-Agent': 'superagent1-demo/1.0'})
+    def _request_once(url: str, key: str, body: dict[str, Any], *, headers: dict[str, str] | None = None):
+        auth_headers = {'Authorization': 'Bearer ' + key} if headers is None else headers
+        req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={
+            'Content-Type': 'application/json', 'User-Agent': 'superagent1-demo/1.0', **auth_headers,
+        })
         with urllib.request.urlopen(req, timeout=None) as response:
             if 'text/event-stream' not in response.headers.get('Content-Type', ''):
                 data = json.loads(response.read())
@@ -247,6 +362,8 @@ class ModelAdapter:
                 if ModelAdapter._is_upstream_stream_interruption(data.get('error')):
                     raise web_tools.TransportInterrupted(f'upstream request failed: {data["error"]}', data, usage)
                 return data, None, usage
+            if headers is not None:
+                return anthropic_messages.read_stream(ModelAdapter._sse_data(response))
             return ModelAdapter._read_responses_stream(response)
 
     @staticmethod
@@ -347,7 +464,7 @@ class ModelAdapter:
         if self.mode == 'live':
             tools = DIRECTORY_TOOLS if self.taxonomy == 'hierarchical' else None
             return self.request(prompt, self._object_context(directory, message, feedback),
-                                tools=tools, local_tool=directory.invoke)
+                                tools=tools, local_tool=directory.invoke, stage='tagger')
         tags = []
         for obj in index:
             if obj['assignable']:
@@ -363,7 +480,7 @@ class ModelAdapter:
         prompt = tagger_prompt() + '\n\n' + load_prompt('tagger-reconsider-suffix')
         tools = DIRECTORY_TOOLS if self.taxonomy == 'hierarchical' else None
         return self.request(prompt, self._object_context(directory, message, feedback),
-                            tools=tools, local_tool=directory.invoke)
+                            tools=tools, local_tool=directory.invoke, stage='tagger')
 
     def repair_tag(self, message, index, original, feedback, *, draft):
         if self.mode != 'live':
@@ -376,12 +493,12 @@ class ModelAdapter:
                        allowed_paths=[path for path in feedback if path],
                        draft=draft, original_response=original.raw if draft is None else None,
                        previous_directory_results=original.tool_calls or [])
-        return self.request(prompt, context)
+        return self.request(prompt, context, stage='tagger')
 
     def plan_proposal(self, proposal: dict[str, Any], message: dict[str, Any], routing: dict[str, Any]) -> ModelResult:
         prompt = load_prompt('router-prompt')
         if self.mode == 'live':
-            return self.request(prompt, {'proposal': proposal, 'message': message, **routing})
+            return self.request(prompt, {'proposal': proposal, 'message': message, **routing}, stage='router')
         attach_ids = set(routing['attach_candidate_ids'])
         match = next((t for t in routing['pending_query_results']
                       if t['id'] in attach_ids and t['proposed_name'] == proposal['name']), None)
@@ -393,7 +510,7 @@ class ModelAdapter:
         if self.mode == 'live':
             tools = [*web_tools.TOOL_SCHEMAS, HISTORY_TOOL] if history_lookup else web_tools.TOOL_SCHEMAS
             return self.request(prompt, self._review_context(ticket, evidence, index, feedback),
-                                tools=tools, history_lookup=history_lookup)
+                                tools=tools, history_lookup=history_lookup, stage='worker')
         return ModelResult({'decision': 'approve', 'tag_name': ticket['proposed_name'], 'kind': ticket['kind'],
             'aliases': [], 'one_liner': 'fixture definition', 'scope_hint': '命中原词；不命中其他概念',
             'research_body': 'Synthetic entry supplies the definition for this deterministic offline fixture.', 'citations': [],
@@ -406,7 +523,8 @@ class ModelAdapter:
         context['previous_research'] = [{key: call[key] for key in ('name', 'arguments', 'result')}
                                         for call in previous_research]
         return self.request(worker_prompt(ticket) + '\n' + load_prompt('worker-reconsider-suffix'),
-                            context, tools=[*web_tools.TOOL_SCHEMAS, HISTORY_TOOL], history_lookup=history_lookup)
+                            context, tools=[*web_tools.TOOL_SCHEMAS, HISTORY_TOOL],
+                            history_lookup=history_lookup, stage='worker')
 
     @staticmethod
     def _review_context(ticket, evidence, index, feedback):
@@ -419,7 +537,9 @@ class ModelAdapter:
             context = self._review_context(ticket, evidence, index, feedback)
             context.update(original_decision=draft, previous_research=original.tool_calls or [],
                            repair_mode='rewrite', allowed_fields=worker_fields(ticket['kind']))
-            return self.request(prompt, context) if self.mode == 'live' else self.review(ticket, evidence, index, feedback)
+            if self.mode == 'live':
+                return self.request(prompt, context, stage='worker')
+            return self.review(ticket, evidence, index, feedback)
 
         prompt = worker_prompt(ticket, include_output=draft is None) + '\n\n' + repair_prompt(draft=draft)
         prompt += ' ' + load_prompt('worker-field-repair-suffix')
@@ -429,7 +549,7 @@ class ModelAdapter:
                        previous_research=original.tool_calls or [], repair_mode='fields' if draft is not None else 'regenerate',
                        repair_fields=fields, allowed_paths=fields)
         if self.mode == 'live':
-            return self.request(prompt, context)
+            return self.request(prompt, context, stage='worker')
         return self.review(ticket, evidence, index, feedback)
 
     def supplement_review(self, ticket, evidence, index, decision, previous_research, missing_fields) -> ModelResult:
@@ -453,5 +573,5 @@ class ModelAdapter:
         context = self._review_context(ticket, evidence, index, feedback)
         context.update(original_decision=decision, previous_research=previous_research, missing_fields=missing_fields)
         if self.mode == 'live':
-            return self.request(prompt, context, tools=web_tools.TOOL_SCHEMAS)
+            return self.request(prompt, context, tools=web_tools.TOOL_SCHEMAS, stage='worker')
         return ModelResult({'external_citations': []}, 'fake', self.model, prompt, 0)
