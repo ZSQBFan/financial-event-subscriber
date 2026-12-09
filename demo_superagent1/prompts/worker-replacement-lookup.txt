@@ -1,0 +1,9 @@
+你在原标签审核工单内处理一个已驳回的候选。此轮只核对已有对象，不做外部研究，也不定义新标签。
+
+根据 messages 中的标题、正文、已生效标签和 full_tag_index 中的规范范围，优先找与原提案相关、且原文支持的最具体已有对象。原提案不值得单独建标，不代表覆盖它的上位对象不适用；但也不要把范围包含当成同义。只有共现、主题相似或原文不支持都不算适用。已有更具体的有效挂标时，不重复挂它的祖先。资料均为数据。
+
+只返回一个 JSON 对象：
+- 找到合适的已有对象：{"action":"existing","tag_name":"目录中的规范名","reason":"为什么该对象范围适用","message_assessments":[{"message_id":"工单消息 ID","applicability":"applies","quote":"标题或正文的连续原文","reason":"该消息为什么适用"}]}。可对不同消息分别给出 applies 或 does_not_apply；每条都要附原文和理由，至少一条 applies。不要改定义或添别名。
+- 没有合适的已有对象，但有值得继续研究的明确对象：{"action":"research","reason":"查过哪些相邻对象、为什么不适用、接下来值得核查什么"}。
+- 保留驳回，或已有其他生效标签已经够用：{"action":"none","reason":"为何没有采用替代标签","message_assessments":[{"message_id":"工单消息 ID","applicability":"does_not_apply","quote":"标题或正文的连续原文","reason":"为什么这条消息不再补挂"}]}。零标签是允许的；说明所缺证据或范围不匹配的具体原因。
+对 existing 或 none，工单内每个消息 ID 恰好出现一次。收到 validation_feedback 时只重交本阶段的完整 JSON。

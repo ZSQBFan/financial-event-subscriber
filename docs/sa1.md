@@ -85,7 +85,13 @@ CLI、回放和 Python 的 `ModelAdapter().tag(...)` 默认都使用 `hierarchic
 
 Worker 同一轮反馈可同时列出可独立判断的格式与引文错误，并给出已核对的原文摘录。字段修订沿用补丁协议。Worker 回传整稿时，程序将允许路径内的改动转换为补丁并执行完整校验，发现越界改动或删除则反馈对应路径。完整决定含未定义的顶层字段时，仍在三轮预算内要求重写，把有依据的信息归入合法字段。
 
-Router 每个提案首次选择后最多修正三次，读取摘要、详情和 HTTP 重试单独计数。范围相同可接入待审工单的共享研究，也可在续审窗口内引用已结案工单并开启新一轮。相关主题的不同口径可以共享背景资料。新建的每个「消息 × 候选」均有独立工单和判决。同组依次审核，后续工单可以读取先前的研究、来源和决定，组与组之间可并发。续审保留历史挂标及原判决。
+Router 按新提案与旧工单的关系选择 `new`（独立审核）、`attach`（关联另一条消息的同名称、同口径工单）或 `group`（名称或口径不同，但可共享研究）。`attach` 的目标可在排队、审核中或已结案且仍在窗口内。代码在写入事务中复核资格，按目标当时的状态建单。目标若已结案，新工单记录 `reused_from` 并递增轮次，历史挂标及旧判决继续保留。
+
+Router 每个提案首次选择后最多修正三次，读取摘要、详情和 HTTP 重试单独计数。每个「消息 × 候选」均有独立工单和判决。同组依次审核，后续工单可以读取先前的研究、来源和决定，组与组之间可并发。
+
+并发期间目录、当前工单证据或已查询的历史发生变化时，实跑 Worker 收到上轮候选判决、当前证据和变化条目。可按需查询当前目录、相关工单和消息历史。`keep` 沿用原判，`revise` 提交完整修订，`full_review` 请求完整重审。续审遇到 JSON 解析或字段错误时，在同一份续审证据与变更上下文中最多修复三轮。可解析时按字段路径修补并重验，JSON 解析失败时按本轮预期格式重答，出现未定义字段时重写续审 JSON 并搬回有效信息。格式修复预算耗尽后才回退为完整重审。程序在写入事务内再次复核归属、快照及已查询结果。`model_runs` 记录续审回复、逐轮修复调用及用量、变化、上轮调用 ID 和回退原因。重启时，只有快照和已查结果仍匹配的候选才会恢复。
+
+实跑 Worker 的对象提案确认 `reject` 后，只注入旧标签核对提示。Worker 可按原文证据复用适用的已有对象，不修改它的定义或别名；没有合适的已有对象、但仍有值得研究的候选时，下一次只注入新对象研究提示。新对象须有明确范围、可核验的外部资料及原文挂标依据，获准后由原工单写入，不再经过 Router。Worker 可保留纯驳回，对没有采用替代标签的消息记录逐字原文和具体理由。替代决策保存在工单及 Worker 判决的 `rejection_resolution`，两阶段请求单独记入 `model_runs`，未触发的阶段不注入。已有标签仍按原规则保留；允许工单结案时消息是零标签。
 
 正式交付要求路由完成、所有关联工单进入终态，且消息至少有一个有效标签。重连耗尽的工单以 `failed` 结案，保留失败记录。其他工单结案后，消息可带已通过的标签正式交付。若没有有效标签，消息进入 `needs_review`。
 
@@ -110,6 +116,6 @@ python3 -B -m demo_superagent1.cli --db "$run_dir/replay/sa1.sqlite" export "$ru
 | [flow/handoff.py](../demo_superagent1/flow/handoff.py)、[flow/scheduler.py](../demo_superagent1/flow/scheduler.py) | 生成与确认交付；调度 SQLite 中的摄取、审核和交付任务 |
 | [flow/ledger.py](../demo_superagent1/flow/ledger.py)、[flow/tickets.py](../demo_superagent1/flow/tickets.py) | 阶段账本、模型运行记录和工单查询 |
 
-[db.py](../demo_superagent1/db.py) 管 SQLite schema 和兼容迁移，[objects.py](../demo_superagent1/objects.py) 管对象目录及查询，[model.py](../demo_superagent1/model.py) 管模型调用。修改实现时进对应模块；原有 [pipeline.py](../demo_superagent1/pipeline.py)、[durable_pipeline.py](../demo_superagent1/durable_pipeline.py) 和 [review_batch.py](../demo_superagent1/review_batch.py) 保留常用导入路径。
+[db.py](../demo_superagent1/db.py) 管 SQLite schema 和兼容迁移，[objects.py](../demo_superagent1/objects.py) 管对象目录及查询，[model.py](../demo_superagent1/model.py) 管模型调用。批量审核函数 `review_batch` 位于 [flow/review.py](../demo_superagent1/flow/review.py)。原有 [pipeline.py](../demo_superagent1/pipeline.py) 和 [durable_pipeline.py](../demo_superagent1/durable_pipeline.py) 保留常用导入路径。
 
 [测试与历史归档索引](README.md)

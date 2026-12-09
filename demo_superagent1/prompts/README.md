@@ -8,7 +8,8 @@
 | 提案路由及动作纠正 | [router-prompt.txt](router-prompt.txt) |
 | Worker 审核：现行分层对象、历史平面工单及两者共同规则 | [worker-object-intro.txt](worker-object-intro.txt)、[worker-legacy-intro.txt](worker-legacy-intro.txt)、[worker-review-rules.txt](worker-review-rules.txt)、[worker-review-output.txt](worker-review-output.txt) |
 | Worker 补外引 | [worker-supplement-citations.txt](worker-supplement-citations.txt) |
-| Worker 快照变更重审、整稿重写、字段修复追加说明 | [worker-reconsider-suffix.txt](worker-reconsider-suffix.txt)、[worker-rewrite-suffix.txt](worker-rewrite-suffix.txt)、[worker-field-repair-suffix.txt](worker-field-repair-suffix.txt) |
+| Worker 驳回后核对旧标签、按需研究新替代对象 | [worker-replacement-lookup.txt](worker-replacement-lookup.txt)、[worker-replacement-research.txt](worker-replacement-research.txt) |
+| Worker 快照变化续审、完整重审、整稿重写、字段修复 | [worker-reconsider-suffix.txt](worker-reconsider-suffix.txt)、[worker-full-re-review-suffix.txt](worker-full-re-review-suffix.txt)、[worker-rewrite-suffix.txt](worker-rewrite-suffix.txt)、[worker-field-repair-suffix.txt](worker-field-repair-suffix.txt) |
 | Tagger / Worker 共用的重新生成、字段补丁提示词 | [repair-regenerate.txt](repair-regenerate.txt)、[repair-fields.txt](repair-fields.txt) |
 | 用户消息中 JSON 输入前的说明 | [user-input-prefix.txt](user-input-prefix.txt) |
 

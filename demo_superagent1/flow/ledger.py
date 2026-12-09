@@ -66,6 +66,8 @@ def _stored_worker_result(db: Database, role: str, *, original_id: str | None = 
         if 'result_error' not in response:
             continue  # Pre-policy runs do not contain a replayable checkpoint.
         metadata = response.get('repair') or {}
+        if metadata.get('incremental') and row['error']:
+            return None  # A marked continuation is no longer a resumable candidate.
         if original_id is not None and metadata.get('original_model_run_id') != original_id:
             continue
         if repair_attempt is not None and metadata.get('attempt') != repair_attempt:

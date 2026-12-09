@@ -154,9 +154,9 @@ def apply_field_patches(draft, response, allowed_paths):
 
 
 
-def apply_repair_response(draft, response, allowed_paths):
-    """Accept a complete Worker draft only if it is equivalent to authorized patches."""
-    if not isinstance(response, dict) or 'patches' in response or 'decision' not in response:
+def apply_repair_response(draft, response, allowed_paths, *, result_key='decision'):
+    """Accept a complete draft only if it is equivalent to authorized patches."""
+    if not isinstance(response, dict) or 'patches' in response or result_key not in response:
         return apply_field_patches(draft, response, allowed_paths)
     allowed = set(allowed_paths)
     changes = []

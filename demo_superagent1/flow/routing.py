@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from ..config import REPAIR_LIMIT, concluded_ticket_reuse_days
 from ..db import Database, now, stable_id
 from ..model import ModelAdapter
+from ..objects import load_object_index
 from ..output_repair import MISSING, describe_value
 from .ledger import _json, audit, record_model
 from .tickets import ticket_detail, ticket_outline
@@ -16,7 +17,40 @@ def _scope(value):
     return ' '.join((value or '').split()).casefold()
 
 
-def _ticket_candidates(db, mid, item, days):
+def _parent_summary(objects, parent_ids, source, status):
+    parents = [{'id': pid, 'name': objects.get(pid, {}).get('name')}
+               for pid in dict.fromkeys(parent_ids)]
+    if any(parent['name'] is None for parent in parents):
+        status = 'unknown'
+    return {'source': source, 'status': status, 'parents': parents}
+
+
+def _suggested_parents(proposal, objects):
+    parent_ids = proposal.get('suggested_parent_ids') or []
+    status = 'tagger_suggested' if parent_ids else 'no_parent_suggestion'
+    return _parent_summary(objects, parent_ids, 'tagger', status)
+
+
+def _reviewed_parents(row, decision, objects, active_objects):
+    verdict = decision.get('decision')
+    if verdict in ('reject', 'defer'):
+        return _parent_summary(objects, [], 'worker', 'no_approved_object')
+    if verdict == 'approve':
+        target = decision.get('tag_name', row['proposed_name'])
+    elif verdict == 'approve_with_changes':
+        field = 'merge_to_existing' if decision.get('change') == 'merge_to_existing' else 'tag_name'
+        target = decision.get(field)
+    else:
+        target = None
+    approved = active_objects.get(target) if isinstance(target, str) else None
+    if approved is None:
+        return _parent_summary(objects, [], 'worker', 'unknown')
+    parent_ids = approved['parents']
+    status = 'worker_confirmed' if parent_ids else 'confirmed_top_level'
+    return _parent_summary(objects, parent_ids, 'worker', status)
+
+
+def _ticket_candidates(db, mid, item, days, *, objects=None):
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     rows = db.all("""SELECT t.id,t.proposed_name,t.kind,t.status,t.title,t.group_id,t.reused_from,t.round,
                       t.last_activity_at,t.decision_json,
@@ -27,7 +61,8 @@ def _ticket_candidates(db, mid, item, days):
                        (status IN ('queued','running') OR
                         (status='completed' AND ? > 0 AND julianday(last_activity_at)>=julianday(?)))
                      ORDER BY created_at,id""", (mid, item['kind'], days, cutoff))
-    candidates, actions = {}, {'attach': [], 'reopen': [], 'group': []}
+    candidates, actions = {}, {'attach': [], 'group': []}
+    active_objects = {node['name']: node for node in objects.values() if node['assignable']} if objects is not None else {}
     for source in rows:
         row = dict(source)
         proposal = json.loads(row.pop('proposal') or '{}')
@@ -38,10 +73,12 @@ def _ticket_candidates(db, mid, item, days):
         same = (_scope(row['proposed_name']) == _scope(item['name']) and
                 _scope(row['scope_hint']) == _scope(item.get('scope_hint')))
         if same and not row['same_message']:
-            action = 'reopen' if row['status'] == 'completed' else 'attach'
-            actions[action].append(row['id'])
+            actions['attach'].append(row['id'])
         elif not same:
             actions['group'].append(row['id'])
+        if objects is not None:
+            row['parent_context'] = (_reviewed_parents(row, decision, objects, active_objects)
+                                     if row['status'] == 'completed' else _suggested_parents(proposal, objects))
         candidates[row['id']] = row
     return candidates, actions
 
@@ -76,16 +113,19 @@ def _persist_route(db: Database, mid: str, item: dict, action: str, ticket_id: s
         if db.one('SELECT 1 FROM ticket_evidence WHERE message_id=? AND proposal_id=?', (mid, pid)):
             return
         current = now()
+        group_id = reused_from = None
+        round_number = 1
         if action != 'new':
             days = concluded_ticket_reuse_days() if days is None else days
-            _, allowed = _ticket_candidates(db, mid, item, days)
+            candidates, allowed = _ticket_candidates(db, mid, item, days)
             if ticket_id not in allowed[action]:
                 raise InvalidAttach(f'/ticket_id 收到 {describe_value(ticket_id)}，此工单当前不支持 {action!r}')
-            target = db.one('SELECT * FROM tickets WHERE id=?', (ticket_id,))
+            target = candidates[ticket_id]
+            group_id = _ensure_group(conn, target)
+            if action == 'attach' and target['status'] == 'completed':
+                reused_from = target['id']
+                round_number = target['round'] + 1
         tid = stable_id('ticket', pid)
-        group_id = _ensure_group(conn, target) if action != 'new' else None
-        reused_from = ticket_id if action == 'reopen' else None
-        round_number = target['round'] + 1 if reused_from else 1
         conn.execute('''INSERT INTO tickets(id,type,status,title,question,proposed_name,kind,created_at,last_activity_at,
                             group_id,reused_from,round) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)''',
                          (tid, 'tag_review', 'queued', f'Review {item["name"]}',
@@ -105,7 +145,9 @@ def _route_proposal(db: Database, mid: str, message: dict, item: dict, model: Mo
     corrections = attempt = 0
     feedback = None
     while True:
-        current, actions = _ticket_candidates(db, mid, item, days)
+        objects = {node['id']: node for node in load_object_index(db)} if item['kind'] == 'object' else None
+        current, actions = _ticket_candidates(db, mid, item, days, objects=objects)
+        proposal = {**item, 'parent_context': _suggested_parents(item, objects)} if objects is not None else item
         if not attempt:
             audit(db, mid, 'list_tag_review_tickets', {'kind': item['kind']}, list(current.values()))
         inspection = {tid: ([f'inspect_{level}' for level in ('outline', 'detail')
@@ -120,14 +162,18 @@ def _route_proposal(db: Database, mid: str, message: dict, item: dict, model: Mo
                                                      for example in examples)
         if len(legal) > 1:
             choice_hint += '。关联动作使用对应名单中的工单 ID'
-        context = {'pending_query_results': [{**row, **inspected.get(tid, {}), 'available_inspections': inspection[tid]}
-                                             for tid, row in current.items()],
-                   'attach_candidate_ids': actions['attach'], 'concluded_candidate_ids': actions['reopen'],
-                   'group_candidate_ids': actions['group'], 'concluded_reuse_window_days': days,
-                   'legal_actions': [*legal, *sorted(available)], 'final_choice_required': not available,
-                   'validation_feedback': f'{feedback}。{choice_hint}' if feedback else None}
+        context = {
+            'pending_query_results': [
+                {**row, **inspected.get(tid, {}), 'available_inspections': inspection[tid]}
+                for tid, row in current.items()
+            ],
+            'attach_candidate_ids': actions['attach'], 'group_candidate_ids': actions['group'],
+            'concluded_reuse_window_days': days,
+            'legal_actions': [*legal, *sorted(available)], 'final_choice_required': not available,
+            'validation_feedback': f'{feedback}。{choice_hint}' if feedback else None,
+        }
         attempt += 1
-        plan = model.plan_proposal(item, message, context)
+        plan = model.plan_proposal(proposal, message, context)
         model_run = record_model(db, f'proposal-plan:{mid}:{item["name"]}:{attempt}', plan)
         try:
             if plan.error:

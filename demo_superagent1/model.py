@@ -518,11 +518,41 @@ class ModelAdapter:
                                     'quote': f"Synthetic glossary entry: {ticket['proposed_name']}", 'source_type': 'fixture'}]},
             'fake', self.model, prompt, 0)
 
-    def reconsider_review(self, ticket, evidence, index, feedback, history_lookup, previous_research):
-        context = self._review_context(ticket, evidence, index, feedback)
-        context['previous_research'] = [{key: call[key] for key in ('name', 'arguments', 'result')}
-                                        for call in previous_research]
+    def resolve_rejected_tag(self, phase, context) -> ModelResult:
+        """Send only the prompt and tools for the current replacement phase."""
+        prompt = load_prompt(f'worker-replacement-{phase}')
+        tools = web_tools.TOOL_SCHEMAS if phase == 'research' else None
+        return self.request(prompt, context, tools=tools, stage='worker')
+
+    def reconsider_review(self, ticket, evidence, continuation, history_lookup, local_tool, local_tools):
+        context = {'ticket': ticket, 'evidence': evidence, **continuation}
         return self.request(worker_prompt(ticket) + '\n' + load_prompt('worker-reconsider-suffix'),
+                            context, tools=[*web_tools.TOOL_SCHEMAS, HISTORY_TOOL, *local_tools],
+                            history_lookup=history_lookup, local_tool=local_tool, stage='worker')
+
+    def repair_continuation(self, ticket, evidence, continuation, original, feedback, *, draft, mode):
+        prompt = worker_prompt(ticket) + '\n' + load_prompt('worker-reconsider-suffix')
+        if mode == 'rewrite':
+            prompt += ('\n根据 validation_feedback 重写续审 JSON。保留合法字段中仍有效的内容，'
+                       '把多余字段中有依据的信息移入合法字段。不要搜索或添加新材料。')
+        else:
+            prompt += '\n本轮为续审修复，按以下规则输出。\n' + repair_prompt(draft=draft)
+            if mode == 'fields' and '/action' in feedback and '/decision' in feedback:
+                prompt += ('\n若原判仍有效，可只将 /action 改成 keep。改选 keep 或 full_review 时，'
+                           '程序会移除原来值为 null 的 /decision。')
+        context = {'ticket': ticket, 'evidence': evidence, **continuation, 'draft': draft,
+                   'previous_tool_results': [{key: call.get(key) for key in ('name', 'arguments', 'result')}
+                                             for call in original.tool_calls or []
+                                             if call.get('name') not in ('web_search', 'web_fetch')],
+                   'repair_mode': mode, 'validation_feedback': feedback,
+                   'allowed_paths': [path for path in feedback if path] if mode == 'fields' else []}
+        return self.request(prompt, context, stage='worker')
+
+    def full_re_review(self, ticket, evidence, index, feedback, history_lookup, previous_research, new_canonical_names):
+        context = self._review_context(ticket, evidence, index, feedback)
+        context['previous_research'] = previous_research
+        context['new_canonical_names'] = new_canonical_names
+        return self.request(worker_prompt(ticket) + '\n' + load_prompt('worker-full-re-review-suffix'),
                             context, tools=[*web_tools.TOOL_SCHEMAS, HISTORY_TOOL],
                             history_lookup=history_lookup, stage='worker')
 

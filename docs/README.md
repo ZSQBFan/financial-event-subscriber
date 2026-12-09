@@ -15,7 +15,12 @@
 | [test_object_pipeline.py](../demo_superagent1/tests/test_object_pipeline.py) | 验证目录工具、原文查询、证据校验、审核及目录重组 |
 | [test_object_store.py](../demo_superagent1/tests/test_object_store.py) | 验证对象关系、存储和查询 |
 | [test_durable_pipeline.py](../demo_superagent1/tests/test_durable_pipeline.py) | 验证纯对象调度、并发到达、故障恢复及交接幂等 |
-| [test_tools.py](../demo_superagent1/tests/test_tools.py)、[test_transport_retry.py](../demo_superagent1/tests/test_transport_retry.py) | 验证工具协议与传输重试，使用模拟响应 |
+| [test_tools.py](../demo_superagent1/tests/test_tools.py) | 用模拟响应验证联网工具的参数、派发和失败处理 |
+| [test_transport_retry.py](../demo_superagent1/tests/test_transport_retry.py) | 用模拟响应验证模型与工具调用的重试、并发和用量记录 |
 | [test_fixtures.py](../demo_superagent1/tests/test_fixtures.py) | 验证统一样例包的清单、来源、引文和关键标签边界 |
 | [test_output_repair.py](../demo_superagent1/tests/test_output_repair.py) | 验证模型输出的字段级修复 |
 | [test_prompts.py](../demo_superagent1/tests/test_prompts.py) | 验证提示词独立编辑、请求级重读及 Worker 共享规则和修复拼装 |
+| [test_pending_group_review.py](../demo_superagent1/tests/test_pending_group_review.py) | 验证同组依次审核、共享资料与独立判决，以及结案续审的时间窗和幂等性 |
+| [test_pending_tagger.py](../demo_superagent1/tests/test_pending_tagger.py) | 验证 Tagger 双空复查、候选修复和引文唯一匹配 |
+| [test_pending_worker_repairs.py](../demo_superagent1/tests/test_pending_worker_repairs.py) | 验证 Worker 补丁及整稿的允许修改路径、越界改动与删除校验 |
+| [test_prompt_audit.py](../demo_superagent1/tests/test_prompt_audit.py) | 核对提示词对对象粒度、证据补充及格式错误定位的要求 |

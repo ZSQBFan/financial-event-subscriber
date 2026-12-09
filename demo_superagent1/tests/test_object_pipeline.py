@@ -141,6 +141,108 @@ class ObjectPipelineTests(unittest.TestCase):
         self.assertTrue(contexts[1]['final_choice_required'])
         self.assertEqual(2, len(self.db.all('SELECT * FROM ticket_evidence')))
 
+    def test_router_parent_context_keeps_agent_choices_across_branches(self):
+        first_parent = self.seed('US Treasuries')
+        other_parent = self.seed('UK Gilts')
+        model = ModelAdapter('live')
+        proposal = {'name': 'Two-year yield', 'quote': 'Two-year yield', 'scope_hint': 'Two-year yield'}
+        contexts = []
+
+        def ingest(mid, item, parent, replies):
+            tag = ModelResult({'proposals': [{**item, 'suggested_parent_ids': [parent]}]}, 'live', 'fixture', '', 0)
+
+            def respond(prompt, context, **options):
+                contexts.append(context)
+                self.assertIn('父级信息是判断线索', prompt)
+                return ModelResult(next(replies), 'live', 'fixture', prompt, 0)
+
+            with patch.object(model, 'tag', return_value=tag), patch.object(model, 'request', side_effect=respond):
+                ingest_message(self.db, {'id': mid, 'title': item['quote']}, model)
+            return self.db.one('SELECT ticket_id FROM ticket_evidence WHERE message_id=?', (mid,))[0]
+
+        first = ingest('first', proposal, first_parent, iter([{'action': 'new'}]))
+        second = ingest('second', proposal, other_parent,
+                        iter([{'action': 'inspect_detail', 'ticket_id': first}, {'action': 'new'}]))
+        conflict = contexts[1]
+        self.assertEqual(conflict['attach_candidate_ids'], [first])
+        self.assertEqual(conflict['proposal']['parent_context'], {
+            'source': 'tagger', 'status': 'tagger_suggested', 'parents': [{'id': other_parent, 'name': 'UK Gilts'}],
+        })
+        self.assertEqual(conflict['pending_query_results'][0]['parent_context'], {
+            'source': 'tagger', 'status': 'tagger_suggested', 'parents': [{'id': first_parent, 'name': 'US Treasuries'}],
+        })
+        self.assertNotIn('detail', conflict['pending_query_results'][0])
+        self.assertEqual(contexts[2]['pending_query_results'][0]['detail']['evidence'][0]['message']['id'], 'first')
+        self.assertIsNone(self.db.one('SELECT group_id FROM tickets WHERE id=?', (second,))[0])
+
+        different = {'name': 'Two-year auction', 'quote': 'Two-year auction', 'scope_hint': 'Issuance'}
+        third = ingest('third', different, other_parent, iter([{'action': 'group', 'ticket_id': first}]))
+        self.assertEqual(set(contexts[3]['group_candidate_ids']), {first, second})
+        groups = [self.db.one('SELECT group_id FROM tickets WHERE id=?', (tid,))[0] for tid in (first, third)]
+        self.assertIsNotNone(groups[0])
+        self.assertEqual(groups[0], groups[1])
+
+    def test_router_uses_completed_object_directory_and_distinguishes_missing_parents(self):
+        from demo_superagent1.flow.routing import _ticket_candidates
+        from demo_superagent1.objects import load_object_index
+        from demo_superagent1.pipeline import apply_worker_decision, ticket_detail
+
+        market = self.seed('Copper market')
+        metals = self.seed('Base metals')
+        self.seed('Canonical copper contract', [market, metals])
+        model = ModelAdapter('fake')
+        cases = {
+            'queued': ({}, None, 'no_parent_suggestion'),
+            'running': ({'suggested_parent_ids': [market]}, None, 'tagger_suggested'),
+            'unknown-parent': ({'suggested_parent_ids': ['missing']}, None, 'unknown'),
+            'top': ({}, {}, 'confirmed_top_level'),
+            'rejected': ({'suggested_parent_ids': [market]}, {'decision': 'reject'}, 'no_approved_object'),
+            'renamed': ({'suggested_parent_ids': [market]},
+                        {'decision': 'approve_with_changes', 'change': 'rename', 'tag_name': 'Renamed copper contract',
+                         'placement': {'parent_ids': [metals]}}, 'worker_confirmed'),
+            'merged': ({'suggested_parent_ids': [market]},
+                       {'decision': 'approve_with_changes', 'change': 'merge_to_existing',
+                        'merge_to_existing': 'Canonical copper contract'}, 'worker_confirmed'),
+            'missing-object': ({}, {}, 'unknown'),
+        }
+        tickets = {}
+        for name, (tag_fields, decision_fields, _) in cases.items():
+            proposal = {'name': name, 'quote': name, 'scope_hint': name, **tag_fields}
+            tag = ModelResult({'proposals': [proposal]}, 'fake', 'fixture', '', 0)
+            with patch.object(model, 'tag', return_value=tag):
+                ingest_message(self.db, {'id': name, 'title': name}, model)
+            tid = self.db.one('SELECT ticket_id FROM ticket_evidence WHERE message_id=?', (name,))[0]
+            tickets[name] = tid
+            if decision_fields is not None:
+                detail = ticket_detail(self.db, tid)
+                decision = model.review(detail, detail['evidence'], []).payload
+                if name == 'top':
+                    decision.pop('tag_name')
+                apply_worker_decision(self.db, tid, {**decision, **decision_fields})
+
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE tickets SET status='running' WHERE id=?", (tickets['running'],))
+            conn.execute("UPDATE tags SET status='inactive' WHERE name='missing-object'")
+            # Older proposals can retain a suggestion that no longer resolves.
+            conn.execute('UPDATE tag_proposals SET raw_json=? WHERE proposed_name=?',
+                         (json.dumps({'scope_hint': 'unknown-parent', 'suggested_parent_ids': ['missing']}),
+                          'unknown-parent'))
+        objects = {node['id']: node for node in load_object_index(self.db)}
+        candidates, actions = _ticket_candidates(self.db, 'probe', {'kind': 'object', 'name': 'probe'}, 7,
+                                                 objects=objects)
+        self.assertEqual(set(actions['group']), set(tickets.values()))
+        for name, expected in cases.items():
+            with self.subTest(name=name):
+                context = candidates[tickets[name]]['parent_context']
+                self.assertEqual(context['status'], expected[2])
+                self.assertEqual(context['source'], 'tagger' if expected[1] is None else 'worker')
+        self.assertEqual(candidates[tickets['unknown-parent']]['parent_context']['parents'],
+                         [{'id': 'missing', 'name': None}])
+        self.assertEqual(candidates[tickets['renamed']]['parent_context']['parents'],
+                         [{'id': metals, 'name': 'Base metals'}])
+        self.assertCountEqual(candidates[tickets['merged']]['parent_context']['parents'],
+                              [{'id': market, 'name': 'Copper market'}, {'id': metals, 'name': 'Base metals'}])
+
     def test_router_accepts_third_correction(self):
         proposal = {'name': 'OPEC+ supply policy', 'quote': 'OPEC+ extends curbs', 'scope_hint': 'Supply policy'}
         model = ModelAdapter('live')

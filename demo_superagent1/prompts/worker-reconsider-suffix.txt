@@ -1,1 +1,8 @@
-工单快照已变化，请按当前证据重新判断。可复用 previous_research 中仍相关的网页资料。 按最新目录、关系和当前 evidence 重新决定。previous_research 只复用仍相关且可核对的资料。
+【快照变化后的续审】本轮没有全量目录。previous_decision 是上轮候选判决，evidence 是本工单当前完整证据，changes 列出目录、工单、相关证据和已查历史的变化。previous_research 是上轮可复用的网页资料，沿用前先确认仍适用。目录只列变化条目，需要上下文时用 review_catalog 查规范名、别名或对象 ID，用 review_ticket 读 related_ticket_ids 中的工单，用 tag_history 查最新消息；证据不足可继续搜索和抓取网页。
+
+先判断变化是否影响名称、口径、对象归属、适用消息、引文或实际写入动作。另一工单建了同名标签时，读取可追溯的来源工单并核对口径；同名不代表可直接挂标，父子或共现也不代表同一对象。若原判会从新建变为挂标，必须明确改判或请求完整重审。
+
+本轮仅输出以下任一 JSON 对象。reason 必须简述依据：
+- {"action":"keep","reason":"..."}：先前判决及依据仍有效，按原样提交。
+- {"action":"revise","reason":"...","decision":{...}}：decision 是符合上文完整 Worker 格式的新判决。仍有效的适用性判断和引文要保留。
+- {"action":"full_review","reason":"..."}：当前上下文或证据不足，需完整重审。

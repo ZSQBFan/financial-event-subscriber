@@ -70,7 +70,7 @@ class GroupReviewTests(unittest.TestCase):
                 self.assertEqual(len(db.all('SELECT * FROM worker_decisions')), 2)
                 self.assertEqual(db.all('PRAGMA foreign_key_check'), [])
 
-    def test_reopen_has_window_preserves_history_and_is_idempotent(self):
+    def test_attach_to_completed_ticket_preserves_history_and_is_idempotent(self):
         with closing(Database(':memory:')) as db:
             model = ModelAdapter('fake')
             proposal = {'name': 'Copper', 'kind': 'object', 'quote': 'Copper rose', 'scope_hint': 'Copper prices'}
@@ -82,13 +82,12 @@ class GroupReviewTests(unittest.TestCase):
             original = dict(db.one('SELECT * FROM tickets'))
             old = dict(db.one('SELECT * FROM worker_decisions'))
             old_handoff = dict(db.one('SELECT * FROM handoffs'))
-            with patch.object(model, 'plan_proposal', return_value=ModelResult(
-                    {'action': 'reopen', 'ticket_id': original['id']}, 'fake', 'fixture', '', 0)):
-                ingest('second')
+            self.assertEqual(_ticket_candidates(db, 'second', proposal, 0)[1]['attach'], [])
+            ingest('second')
             fresh = db.one('SELECT * FROM tickets WHERE reused_from=?', (original['id'],))
             self.assertEqual(fresh['round'], 2)
             self.assertEqual(ticket_detail(db, fresh['id'])['prior_rounds'][0]['decision']['decision'], 'approve')
-            _persist_route(db, 'second', proposal, 'reopen', original['id'], 7)
+            _persist_route(db, 'second', proposal, 'attach', original['id'], 7)
             self.assertEqual(db.one('SELECT count(*) FROM tickets')[0], 2)
             review_pending(db, model)
             self.assertEqual(dict(db.one('SELECT * FROM worker_decisions WHERE id=?', (old['id'],))), old)
@@ -96,8 +95,33 @@ class GroupReviewTests(unittest.TestCase):
             self.assertEqual(db.one('SELECT decision_json FROM tickets WHERE id=?', (original['id'],))[0], original['decision_json'])
             with db.transaction() as conn:
                 conn.execute("UPDATE tickets SET last_activity_at='2000-01-01T00:00:00+00:00'")
-            self.assertEqual(_ticket_candidates(db, 'third', proposal, 7)[1]['reopen'], [])
-            self.assertEqual(_ticket_candidates(db, 'third', proposal, 0)[1]['reopen'], [])
+            self.assertEqual(_ticket_candidates(db, 'third', proposal, 7)[1]['attach'], [])
             ingest('third')
             newest = db.one("SELECT t.* FROM tickets t JOIN ticket_evidence e ON e.ticket_id=t.id WHERE e.message_id='third'")
             self.assertEqual((newest['reused_from'], newest['round']), (None, 1))
+
+    def test_attach_uses_status_at_write_time(self):
+        with closing(Database(':memory:')) as db:
+            model = ModelAdapter('fake')
+            proposal = {'name': 'Copper', 'quote': 'Copper rose', 'scope_hint': 'Copper prices'}
+            tag_result = ModelResult({'proposals': [proposal]}, 'fake', 'fixture', '', 0)
+            with patch.object(model, 'tag', return_value=tag_result):
+                ingest_message(db, {'id': 'first', 'title': 'Copper rose'}, model)
+                original_id = db.one('SELECT id FROM tickets')['id']
+
+                def plan(item, message, context):
+                    self.assertEqual(context['attach_candidate_ids'], [original_id])
+                    self.assertEqual(context['pending_query_results'][0]['status'], 'queued')
+                    self.assertNotIn('reopen', context['legal_actions'])
+                    self.assertNotIn('concluded_candidate_ids', context)
+                    review_pending(db, model)
+                    return ModelResult({'action': 'attach', 'ticket_id': original_id}, 'fake', 'fixture', '', 0)
+
+                with patch.object(model, 'plan_proposal', side_effect=plan) as planner:
+                    ingest_message(db, {'id': 'second', 'title': 'Copper rose'}, model)
+                planner.assert_called_once()
+
+            original = db.one('SELECT status,group_id FROM tickets WHERE id=?', (original_id,))
+            fresh = db.one('SELECT status,group_id,round FROM tickets WHERE reused_from=?', (original_id,))
+            self.assertEqual((original['status'], fresh['status'], fresh['round']), ('completed', 'queued', 2))
+            self.assertEqual(fresh['group_id'], original['group_id'])

@@ -55,4 +55,8 @@ archive_run=$(mktemp -d)
 python3 -B -m archive.demo_superagent1.testdata.generate --output "$archive_run/baseline"
 ```
 
+## 批量审核导入入口归档
+
+本机 `archive/demo_superagent1/review-batch-import/review_batch.py` 保存原 `demo_superagent1.review_batch` 转发模块。也可从 `v0.0.2` 标签查看原文件。现行批量审核函数位于 [flow/review.py](../demo_superagent1/flow/review.py)。
+
 [原 84 条回放报告](viking://user/zsqbfan/resources/financial-event-subscriber/2026-11-28-sa1-expanded84-terra-low-results.md) · [四版评测](viking://user/zsqbfan/resources/financial-event-subscriber/2026-12-03-sa1-v02-four-arm-pilot.md)

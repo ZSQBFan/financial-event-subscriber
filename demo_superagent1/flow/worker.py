@@ -279,7 +279,8 @@ def _object_index_decision(decision):
 
 
 def apply_worker_decision(db: Database, ticket_id: str, decision: dict[str, Any],
-                          model_result: ModelResult | None = None, *, write_guard=None) -> dict[str, Any]:
+                          model_result: ModelResult | None = None, *, write_guard=None,
+                          rejection_resolution=None) -> dict[str, Any]:
     ticket = db.one('SELECT * FROM tickets WHERE id=?',(ticket_id,))
     if not ticket: raise KeyError(ticket_id)
     from copy import deepcopy
@@ -291,17 +292,35 @@ def apply_worker_decision(db: Database, ticket_id: str, decision: dict[str, Any]
     live = model_result is not None and model_result.mode == 'live'
     action, target, existing = validate_worker_decision(db, ticket, decision, live=live,
                                                          evidence=evidence, normalize=True)
+    original_decision = decision
+    dtype = decision['decision']
+    if rejection_resolution is not None:
+        if dtype != 'reject' or ticket['kind'] != 'object':
+            raise ValueError('only rejected object proposals can use a rejection resolution')
+        original_decision = {**decision, 'rejection_resolution': deepcopy(rejection_resolution)}
     if ticket['status'] == 'completed':
         if write_guard:
             write_guard()
         saved = _binary_assessments(json.loads(ticket['decision_json']))
         if ticket['kind'] == 'object':
             saved = _object_index_decision(saved)
-        if saved != decision:
+        if saved != original_decision:
             raise ValueError('conflicting decision on completed ticket')
         for row in db.all('SELECT DISTINCT message_id FROM ticket_evidence WHERE ticket_id=?',(ticket_id,)): refresh_handoff(db,row['message_id'])
         return {'ticket_id':ticket_id,'idempotent':True}
-    dtype = decision['decision']
+    if rejection_resolution is not None:
+        resolution = original_decision['rejection_resolution']
+        resolution_action = resolution['action']
+        if resolution_action in ('existing', 'new'):
+            decision = {key: value for key, value in resolution.items() if key not in ('reason', 'action')}
+            decision.update(decision='approve', kind='object', aliases=[], research_body=resolution['reason'])
+            action, target, existing = validate_worker_decision(db, ticket, decision, live=live,
+                                                                evidence=evidence, normalize=True)
+            expected = 'attach' if resolution_action == 'existing' else 'new'
+            if action != expected:
+                raise ValueError(f'replacement target changed before commit: {target!r}')
+        elif resolution_action != 'none':
+            raise ValueError('a rejection resolution must have a final action')
     target_field = '/merge_to_existing' if action == 'merge' else '/tag_name'
     if action == 'merge' and not existing:
         raise ValueError(f'{target_field} 收到 {describe_value(target)}，目录没有该目标。'
@@ -337,7 +356,7 @@ def apply_worker_decision(db: Database, ticket_id: str, decision: dict[str, Any]
     changes_tag = action != 'reject' and (action != 'attach' or set(aliases) != set(existing_aliases))
     if changes_tag and (missing := _missing_materials(decision.get('external_citations'))):
         raise MissingMaterials(missing)
-    did = stable_id('decision',ticket_id,decision)
+    did = stable_id('decision',ticket_id,original_decision)
     object_assessments = {row['message_id']: row for row in assessments or []} if is_object else {}
     if is_object:
         from ..objects import apply_placement, ensure_object
@@ -350,7 +369,7 @@ def apply_worker_decision(db: Database, ticket_id: str, decision: dict[str, Any]
                 c.execute('INSERT INTO tags VALUES(?,?,?,?,?,?,?,?,?)',(target,ticket['kind'],_json(aliases),decision['one_liner'],decision['scope_hint'],'active','worker',now(),evidence[0]['proposal_id']))
             elif set(aliases) != set(existing_aliases):
                 c.execute('UPDATE tags SET aliases_json=? WHERE name=?', (_json(aliases), target))
-        c.execute('INSERT INTO worker_decisions VALUES(?,?,?,?,?,?,?,?,?,?)',(did,ticket_id,dtype,action,target if action!='reject' else None,ticket['proposed_name'],decision['research_body'],_json(decision.get('citations',[])),_json(decision),now()))
+        c.execute('INSERT INTO worker_decisions VALUES(?,?,?,?,?,?,?,?,?,?)',(did,ticket_id,dtype,action,target if action!='reject' else None,ticket['proposed_name'],original_decision['research_body'],_json(original_decision.get('citations',[])),_json(original_decision),now()))
         if is_object and action != 'reject':
             object_id = ensure_object(c, target)
             if placement is not None:
@@ -359,7 +378,7 @@ def apply_worker_decision(db: Database, ticket_id: str, decision: dict[str, Any]
                 except ValueError as exc:
                     raise ValueError(f'/placement {exc}。请核对有效目录 ID、组引用及父子关系') from exc
         for ev in evidence:
-            c.execute('UPDATE tag_proposals SET status=? WHERE id=?',('rejected' if action == 'reject' or ev['message_id'] not in applicable else 'approved', ev['proposal_id']))
+            c.execute('UPDATE tag_proposals SET status=? WHERE id=?',('rejected' if dtype == 'reject' or ev['message_id'] not in applicable else 'approved', ev['proposal_id']))
             mid = ev['message_id']
             if action == 'reject' or mid not in applicable:
                 continue
@@ -376,7 +395,7 @@ def apply_worker_decision(db: Database, ticket_id: str, decision: dict[str, Any]
             c.execute("""UPDATE ticket_groups SET research_body=?,research_decision_id=?
                          WHERE id=? AND research_decision_id IS NULL""",
                       (decision['research_body'], did, ticket['group_id']))
-        c.execute("UPDATE tickets SET status='completed',decision_json=?,research_body=?,completed_at=?,last_activity_at=? WHERE id=?",(_json(decision),decision['research_body'],now(),now(),ticket_id))
+        c.execute("UPDATE tickets SET status='completed',decision_json=?,research_body=?,completed_at=?,last_activity_at=? WHERE id=?",(_json(original_decision),original_decision['research_body'],now(),now(),ticket_id))
         if write_guard:
             for mid in messages:
                 set_stage(db, mid, 'worker', 'completed', result={'ticket_id': ticket_id, 'decision_id': did}, commit=False)

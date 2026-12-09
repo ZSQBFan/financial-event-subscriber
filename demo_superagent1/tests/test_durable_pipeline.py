@@ -10,7 +10,9 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from demo_superagent1 import pipeline
+from demo_superagent1.config import REPAIR_LIMIT
 from demo_superagent1.flow import intake, worker
+from demo_superagent1.flow.review import ReviewCoordinator
 from demo_superagent1.db import Database
 from demo_superagent1.durable_pipeline import coordinator_lock, enqueue, run_pipeline, sqlite_delivery
 from demo_superagent1.model import ModelAdapter, ModelResult
@@ -48,6 +50,355 @@ class DurablePipelineTests(unittest.TestCase):
             conn.execute('INSERT INTO tags VALUES (?,?,?,?,?,?,?,?,?)',
                          (name, 'object', '[]', name, name, 'active', 'fixture', 'now', None))
             return ensure_object(conn, name)
+
+    def test_unrelated_catalog_change_keeps_previous_worker_decision(self):
+        pipeline.ingest_message(self.db, self.first, ObjectFixtureModel())
+        self.seed('Unchanged object')
+        model = ModelAdapter('live')
+        reviewer = ReviewCoordinator(self.db, model)
+        claim = reviewer.claim(reviewer.candidates()[0])
+        original = {
+            'decision': 'approve', 'tag_name': 'Novel', 'kind': 'object', 'aliases': [],
+            'one_liner': 'Original definition', 'scope_hint': 'Original scope',
+            'research_body': 'Original research',
+            'external_citations': [{'source_url': 'https://example.test/novel', 'quote': 'Novel'}],
+        }
+        contexts = []
+
+        def reply(prompt, context, tools=None, **options):
+            contexts.append(context)
+            response = original if len(contexts) == 1 else {'action': 'keep', 'reason': 'Independent object'}
+            return ModelResult(response, 'live', 'fixture', prompt, 0)
+
+        with patch.object(model, 'request', side_effect=reply):
+            review = reviewer.prepare_serial(claim)
+            self.seed('Unrelated addition')
+            outcome = reviewer.commit(claim, review)
+
+        self.assertEqual(outcome['re_reviews'], 1)
+        self.assertEqual(len(contexts), 2)
+        self.assertNotIn('full_tag_index', contexts[1])
+        self.assertNotIn('Unchanged object', json.dumps(contexts[1]))
+        self.assertIn('Unrelated addition', json.dumps(contexts[1]['changes']))
+        self.assertEqual(contexts[1]['previous_decision'], original)
+        self.assertEqual(json.loads(self.db.one('SELECT decision_json FROM tickets')[0]), original)
+        self.assertEqual(tuple(self.db.one('SELECT tag_name,quote FROM message_tags')), ('Novel', 'Novel'))
+
+    def test_continuation_repairs_empty_revision_without_full_review(self):
+        original = self.worker_approval()
+        reason = 'The change is unrelated to the prior decision'
+        draft = {'action': 'revise', 'reason': reason, 'decision': None}
+        for response in ({'patches': [{'path': '/action', 'value': 'keep'}]}, {'action': 'keep', 'reason': reason}):
+            with self.subTest(response=response):
+                contexts, outcome, rows = self.run_continuation_repair([(draft, None), (response, None)])
+                self.assertEqual(outcome['action'], 'new')
+                self.assertEqual(len(contexts), 3)
+                correction = contexts[-1]
+                self.assertEqual(correction['repair_mode'], 'fields')
+                self.assertEqual(correction['draft'], draft)
+                self.assertEqual(correction['previous_decision'], original)
+                self.assertCountEqual(correction['allowed_paths'], ['/decision', '/action'])
+                self.assertIn('收到 null', correction['validation_feedback']['/decision'])
+                self.assertNotIn('full_tag_index', correction)
+                saved = next(row for row in rows if row['role'].endswith(':incremental-repair'))
+                audit = json.loads(saved['response_json'])['repair']
+                self.assertEqual(audit['attempt'], 1)
+                self.assertTrue(audit['original_model_run_id'])
+                self.assertEqual(saved['usage_json'], '{"total_tokens": 10}')
+
+    def test_continuation_regenerates_then_repairs_only_invalid_nested_fields(self):
+        original = self.worker_approval()
+        draft = {'action': 'revise', 'reason': 'Update wording', 'decision': {**original, 'kind': None}}
+        contexts, outcome, rows = self.run_continuation_repair([
+            (None, 'invalid model JSON: missing comma'), (draft, None),
+            ({'patches': [{'path': '/decision/research_body', 'value': 'Unrelated replacement'}]}, None),
+            ({'patches': [{'path': '/decision/kind', 'value': 'object'}]}, None),
+        ])
+        regenerate, first_patch, retry_patch = contexts[2:]
+        self.assertEqual(regenerate['repair_mode'], 'regenerate')
+        self.assertIn('missing comma', regenerate['validation_feedback'][''])
+        self.assertIsNone(regenerate['draft'])
+        self.assertEqual(first_patch['allowed_paths'], ['/decision/kind'])
+        self.assertEqual(retry_patch['draft'], draft)
+        self.assertEqual(retry_patch['allowed_paths'], ['/decision/kind'])
+        self.assertIn('/patches/0/path', retry_patch['validation_feedback'][''])
+        self.assertTrue(all('full_tag_index' not in context for context in contexts[1:]))
+        checkpoint = json.loads(rows[-1]['response_json'])
+        self.assertEqual(checkpoint['payload'], original)
+        self.assertEqual(len(checkpoint['repair']['continuation']['repair_model_run_ids']), REPAIR_LIMIT)
+        self.assertEqual(outcome['action'], 'new')
+
+    def test_continuation_repair_budget_falls_back_to_full_review(self):
+        original = self.worker_approval()
+        invalid = {'action': 'revise', 'reason': 'No revised decision', 'decision': None}
+        bad_patch = {'patches': [{'path': '/decision', 'value': None}]}
+        contexts, outcome, rows = self.run_continuation_repair(
+            [(invalid, None), *[(bad_patch, None)] * REPAIR_LIMIT, (original, None)])
+        self.assertEqual(len(contexts), REPAIR_LIMIT + 3)
+        self.assertTrue(all('full_tag_index' not in context for context in contexts[1:-1]))
+        self.assertIn('full_tag_index', contexts[-1])
+        checkpoint = json.loads(rows[-1]['response_json'])['repair']
+        self.assertIn('repair budget exhausted', checkpoint['continuation']['fallback_reason'])
+        self.assertEqual(len(checkpoint['continuation']['repair_model_run_ids']), REPAIR_LIMIT)
+        self.assertEqual(outcome['action'], 'new')
+
+    def test_continuation_rewrites_unknown_fields_with_original_draft(self):
+        draft = {'action': 'keep', 'reason': '', 'extra_note': 'The new object is unrelated to Novel'}
+        corrected = {'action': 'keep', 'reason': draft['extra_note']}
+        contexts, outcome, rows = self.run_continuation_repair([(draft, None), (corrected, None)])
+        repair = contexts[2]
+        self.assertEqual(repair['repair_mode'], 'rewrite')
+        self.assertEqual(repair['draft'], draft)
+        self.assertIn('The new object is unrelated to Novel', repair['validation_feedback']['/extra_note'])
+        self.assertNotIn('full_tag_index', repair)
+        self.assertEqual(outcome['action'], 'new')
+
+    def run_continuation_repair(self, responses):
+        with DatabaseConnection(':memory:') as db:
+            pipeline.ingest_message(db, self.first, ObjectFixtureModel())
+            model = ModelAdapter('live')
+            reviewer = ReviewCoordinator(db, model)
+            claim = reviewer.claim(reviewer.candidates()[0])
+            original = self.worker_approval()
+            replies = iter([(original, None), *responses])
+            contexts = []
+
+            def reply(prompt, context, **options):
+                contexts.append(context)
+                payload, error = next(replies)
+                return ModelResult(payload, 'live', 'fixture', prompt, 0, usage={'total_tokens': 10}, error=error)
+
+            with patch.object(model, 'request', side_effect=reply):
+                review = reviewer.prepare_serial(claim)
+                with db.transaction() as conn:
+                    conn.execute('INSERT INTO tags VALUES (?,?,?,?,?,?,?,?,?)',
+                                 ('Independent', 'object', '[]', '', '', 'active', 'fixture', 'now', None))
+                    ensure_object(conn, 'Independent')
+                outcome = reviewer.commit(claim, review)
+            rows = db.all("SELECT * FROM model_runs WHERE role LIKE 'worker:%' ORDER BY rowid")
+            return contexts, outcome, rows
+
+    def test_same_name_creation_requires_explicit_merge(self):
+        pipeline.ingest_message(self.db, self.first, ObjectFixtureModel())
+        model = ModelAdapter('live')
+        reviewer = ReviewCoordinator(self.db, model)
+        claim = reviewer.claim(reviewer.candidates()[0])
+        original = self.worker_approval()
+        revised = {**original, 'decision': 'approve_with_changes', 'change': 'merge_to_existing',
+                   'merge_to_existing': 'Novel', 'research_body': 'Confirmed equivalent scope'}
+        contexts = []
+
+        def reply(prompt, context, **options):
+            contexts.append(context)
+            if len(contexts) == 2:
+                self.assertEqual(options['local_tool']('review_catalog', {'queries': ['novel']})
+                                 ['matches']['novel'][0]['scope_hint'], 'Novel')
+                outcome = {'action': 'revise', 'decision': original, 'reason': 'Reused draft'}
+            elif len(contexts) == 3:
+                self.assertEqual(context['new_canonical_names'], ['Novel'])
+                outcome = original
+            else:
+                outcome = original if len(contexts) == 1 else revised
+            return ModelResult(outcome, 'live', 'fixture', prompt, 0)
+
+        with patch.object(model, 'request', side_effect=reply):
+            review = reviewer.prepare_serial(claim)
+            self.seed('Novel')
+            outcome = reviewer.commit(claim, review)
+
+        self.assertEqual(outcome['action'], 'merge')
+        self.assertEqual(len(contexts), 4)
+        self.assertIn('full_tag_index', contexts[2])
+        self.assertEqual(self.db.one('SELECT count(*) FROM worker_decisions')[0], 1)
+
+    def test_conflict_after_citation_supplement_reuses_merged_candidate(self):
+        pipeline.ingest_message(self.db, self.first, ObjectFixtureModel())
+        self.db.conn.execute('PRAGMA journal_mode=WAL')
+        model = ModelAdapter('live')
+        reviewer = ReviewCoordinator(self.db, model)
+        claim = reviewer.claim(reviewer.candidates()[0])
+        original = self.worker_approval()
+        citations = original['external_citations']
+        contexts = []
+
+        def reply(prompt, context, **options):
+            contexts.append(context)
+            if len(contexts) == 1:
+                result = {**original, 'external_citations': []}
+            elif len(contexts) == 2:
+                self.seed('Independent object')
+                result = {'external_citations': citations}
+            else:
+                result = {'action': 'keep', 'reason': 'Independent object'}
+            return ModelResult(result, 'live', 'fixture', prompt, 0)
+
+        with patch.object(model, 'request', side_effect=reply):
+            outcome = reviewer.commit(claim, reviewer.prepare_serial(claim))
+
+        self.assertEqual(outcome['re_reviews'], 1)
+        self.assertEqual(len(contexts), 3)
+        self.assertEqual(contexts[2]['previous_decision'], original)
+        self.assertEqual(self.db.one('SELECT count(*) FROM external_citations')[0], 1)
+        rows = self.db.all("SELECT id,role,response_json FROM model_runs WHERE role LIKE 'worker:%'")
+        supplement = next(row for row in rows if row['role'].endswith(':citation-supplement'))
+        continuation = next(row for row in rows if row['role'].endswith(':incremental-review'))
+        self.assertEqual(json.loads(continuation['response_json'])['repair']['previous_model_run_id'], supplement['id'])
+
+    def test_full_review_reuses_research_from_incremental_attempt(self):
+        pipeline.ingest_message(self.db, self.first, ObjectFixtureModel())
+        model = ModelAdapter('live')
+        reviewer = ReviewCoordinator(self.db, model)
+        claim = reviewer.claim(reviewer.candidates()[0])
+        research = {'name': 'web_search', 'arguments': {'query': 'Novel'}, 'result': {'results': ['Novel']}}
+        contexts = []
+
+        def reply(prompt, context, **options):
+            contexts.append(context)
+            if len(contexts) == 2:
+                return ModelResult({'action': 'full_review', 'reason': 'Need full context'}, 'live', 'fixture', prompt,
+                                   0, tool_calls=[research])
+            return ModelResult(self.worker_approval(), 'live', 'fixture', prompt, 0)
+
+        with patch.object(model, 'request', side_effect=reply):
+            review = reviewer.prepare_serial(claim)
+            self.seed('Unrelated addition')
+            outcome = reviewer.commit(claim, review)
+
+        self.assertEqual(outcome['action'], 'new')
+        self.assertEqual(len(contexts), 3)
+        self.assertEqual(contexts[2]['previous_research'], [research])
+
+    def test_changed_related_ticket_is_read_again_before_commit(self):
+        fixture = ObjectFixtureModel()
+        pipeline.ingest_message(self.db, self.first, fixture)
+        pipeline.ingest_message(self.db, {'id': 'other', 'title': 'Rival'}, fixture)
+        self.db.conn.execute('PRAGMA journal_mode=WAL')
+        model = ModelAdapter('live')
+        reviewer = ReviewCoordinator(self.db, model)
+        tickets = {ticket['proposed_name']: ticket for ticket in reviewer.candidates()}
+        claim = reviewer.claim(tickets['Novel'])
+        related = tickets['Rival']['id']
+        merge = {**self.worker_approval(), 'decision': 'approve_with_changes', 'change': 'merge_to_existing',
+                 'merge_to_existing': 'Novel'}
+        contexts = []
+
+        def reply(prompt, context, **options):
+            contexts.append(context)
+            if len(contexts) == 1:
+                return ModelResult(self.worker_approval(), 'live', 'fixture', prompt, 0)
+            self.assertEqual(context['related_ticket_ids'], [related])
+            found = options['local_tool']('review_ticket', {'ticket_id': related})
+            if len(contexts) == 2:
+                self.assertEqual(found['research_body'], 'Original research')
+                self.assertEqual(found['sources'][0]['quote'], 'Novel')
+                with self.db.transaction() as conn:
+                    conn.execute('UPDATE external_citations SET verified=1 WHERE ticket_id=?', (related,))
+            else:
+                self.assertEqual(context['changes']['changed_related_ticket_ids'], [related])
+                self.assertEqual(found['sources'][0]['verified'], 1)
+            return ModelResult({'action': 'revise', 'decision': merge, 'reason': 'Confirmed equivalent scope'},
+                               'live', 'fixture', prompt, 0)
+
+        with patch.object(model, 'request', side_effect=reply):
+            review = reviewer.prepare_serial(claim)
+            worker.apply_worker_decision(self.db, related, self.worker_approval())
+            outcome = reviewer.commit(claim, review)
+
+        self.assertEqual(outcome['action'], 'merge')
+        self.assertEqual(outcome['re_reviews'], 2)
+        self.assertEqual(len(contexts), 3)
+        self.assertEqual(self.db.one('SELECT count(*) FROM worker_decisions WHERE ticket_id=?', (claim.ticket_id,))[0], 1)
+
+    def test_re_review_reports_parent_edges_and_changed_tag_history(self):
+        fixture = ObjectFixtureModel()
+        pipeline.ingest_message(self.db, self.first, fixture)
+        pipeline.ingest_message(self.db, {'id': 'other', 'title': 'Rival'}, fixture)
+        parent_id = self.seed('Parent')
+        child_id = self.seed('Existing child')
+        model = ModelAdapter('live')
+        reviewer = ReviewCoordinator(self.db, model)
+        tickets = {ticket['proposed_name']: ticket for ticket in reviewer.candidates()}
+        claim = reviewer.claim(tickets['Novel'])
+        related = tickets['Rival']['id']
+        original = self.worker_approval()
+        contexts = []
+
+        def reply(prompt, context, **options):
+            contexts.append(context)
+            if len(contexts) == 1:
+                self.assertEqual(options['history_lookup'](['Parent'])['total'], 0)
+                outcome = original
+            else:
+                changes = context['changes']
+                child = next(item for item in changes['catalog'] if item['after']['id'] == child_id)
+                self.assertEqual(child['before']['parents'], [])
+                self.assertEqual(child['after']['parents'], [parent_id])
+                self.assertEqual(child['originating_ticket_ids'], [related])
+                history, = changes['tag_history']
+                self.assertEqual(history['before']['total'], 0)
+                self.assertEqual([row['message_id'] for row in history['after']['messages']], ['other'])
+                outcome = {'action': 'keep', 'reason': 'The parent describes a separate dimension'}
+            return ModelResult(outcome, 'live', 'fixture', prompt, 0)
+
+        placed = {**original, 'tag_name': 'Rival', 'placement': {'reparent': [
+            {'child_id': child_id, 'add_parent_ids': [parent_id]}]}}
+        with patch.object(model, 'request', side_effect=reply):
+            review = reviewer.prepare_serial(claim)
+            worker.apply_worker_decision(self.db, related, placed)
+            with self.db.transaction() as conn:
+                conn.execute('''INSERT INTO message_tags
+                             SELECT message_id, ?, source, why, quote, proposal_id, decision_id
+                             FROM message_tags WHERE message_id=? AND tag_name=?''', ('Parent', 'other', 'Rival'))
+            outcome = reviewer.commit(claim, review)
+
+        self.assertEqual(outcome['action'], 'new')
+        self.assertEqual(outcome['re_reviews'], 1)
+        self.assertEqual(len(contexts), 2)
+
+    def test_restart_uses_only_a_matching_continuation_checkpoint(self):
+        for changes_after_stop in (False, True):
+            with self.subTest(changes_after_stop=changes_after_stop):
+                with DatabaseConnection(self.path.with_name(f'checkpoint-{changes_after_stop}.sqlite')) as db:
+                    db.conn.execute('PRAGMA journal_mode=WAL')
+                    pipeline.ingest_message(db, self.first, ObjectFixtureModel())
+                    model = ModelAdapter('live')
+                    reviewer = ReviewCoordinator(db, model)
+                    claim = reviewer.claim(reviewer.candidates()[0])
+
+                    def reply(prompt, context, **options):
+                        decision = ({'action': 'keep', 'reason': 'Independent object'}
+                                    if 'previous_decision' in context else self.worker_approval())
+                        return ModelResult(decision, 'live', 'fixture', prompt, 0)
+
+                    def stop_after_checkpoint(db, tid, decision, **kwargs):
+                        raise Interrupted
+
+                    with patch.object(model, 'request', side_effect=reply):
+                        review = reviewer.prepare_serial(claim)
+                        with db.transaction() as conn:
+                            conn.execute('INSERT INTO tags VALUES (?,?,?,?,?,?,?,?,?)',
+                                         ('Unrelated', 'object', '[]', '', '', 'active', 'fixture', 'now', None))
+                            ensure_object(conn, 'Unrelated')
+                        with patch('demo_superagent1.flow.review.apply_worker_decision', side_effect=stop_after_checkpoint):
+                            with self.assertRaises(Interrupted):
+                                reviewer.commit(claim, review)
+                    if changes_after_stop:
+                        with db.transaction() as conn:
+                            conn.execute("UPDATE tags SET scope_hint='Changed while stopped' WHERE name='Unrelated'")
+                    with DatabaseConnection(Path(db.path)) as reopened, patch.object(model, 'request', side_effect=reply) as llm:
+                        output, = pipeline.review_pending(reopened, model, concurrency=1)
+                    self.assertEqual(llm.call_count, int(changes_after_stop))
+                    self.assertEqual(output['action'], 'new')
+                    self.assertEqual(db.one('SELECT count(*) FROM worker_decisions')[0], 1)
+
+    @staticmethod
+    def worker_approval():
+        return {
+            'decision': 'approve', 'tag_name': 'Novel', 'kind': 'object', 'aliases': [],
+            'one_liner': 'Original definition', 'scope_hint': 'Original scope',
+            'research_body': 'Original research',
+            'external_citations': [{'source_url': 'https://example.test/novel', 'quote': 'Novel'}],
+        }
 
     def test_new_group_member_during_review_keeps_separate_evidence(self):
         started = threading.Event()
