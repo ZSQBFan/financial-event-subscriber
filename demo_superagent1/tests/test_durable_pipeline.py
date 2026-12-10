@@ -4,6 +4,7 @@ import io
 import json
 import threading
 import unittest
+from contextlib import closing
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,12 +12,12 @@ from unittest.mock import patch
 
 from demo_superagent1 import pipeline
 from demo_superagent1.config import REPAIR_LIMIT
-from demo_superagent1.flow import intake, worker
+from demo_superagent1.flow import intake, routing, worker
 from demo_superagent1.flow.review import ReviewCoordinator
 from demo_superagent1.db import Database
 from demo_superagent1.durable_pipeline import coordinator_lock, enqueue, run_pipeline, sqlite_delivery
 from demo_superagent1.model import ModelAdapter, ModelResult
-from demo_superagent1.objects import ensure_object
+from demo_superagent1.objects import apply_placement, ensure_object
 
 
 class Interrupted(BaseException):
@@ -51,6 +52,182 @@ class DurablePipelineTests(unittest.TestCase):
                          (name, 'object', '[]', name, name, 'active', 'fixture', 'now', None))
             return ensure_object(conn, name)
 
+    def test_running_router_does_not_hold_up_ready_delivery(self):
+        self.seed('Seed')
+        for mid in ('ready-first', 'ready-second'):
+            pipeline.ingest_message(self.db, {'id': mid, 'title': 'Seed'}, ObjectFixtureModel())
+        enqueue(self.db, self.first)
+        routing = threading.Event()
+        delivered = threading.Event()
+
+        class Router(ObjectFixtureModel):
+            def plan_proposal(self, proposal, message, context):
+                routing.set()
+                if not delivered.wait(2):
+                    raise AssertionError('second ready delivery waited for the Router response')
+                return super().plan_proposal(proposal, message, context)
+
+        def deliver(payload):
+            receipt = sqlite_delivery(self.sink, payload)
+            if payload['message_id'] == 'ready-first':
+                if not routing.wait(2):
+                    raise AssertionError('Router did not start')
+            if payload['message_id'] == 'ready-second':
+                delivered.set()
+            return receipt
+
+        stats = run_pipeline(self.db, Router(), deliver, poll_interval=0.01)
+        self.assertEqual(stats['delivered'], 3)
+
+    def test_batch_drains_router_before_review_and_keeps_tagger_running(self):
+        for message in (self.first, self.second):
+            enqueue(self.db, message)
+        router_started = threading.Event()
+        later_tagging = threading.Event()
+        path = self.path
+        outer = self
+
+        class Model(ObjectFixtureModel):
+            def tag(self, message, index, feedback=None):
+                if message['id'] == 'second':
+                    if not router_started.wait(5):
+                        raise AssertionError('first Router did not start')
+                    later_tagging.set()
+                return super().tag(message, index, feedback)
+
+            def plan_proposal(self, proposal, message, context):
+                if message['id'] == 'first':
+                    router_started.set()
+                    if not later_tagging.wait(5):
+                        raise AssertionError('Tagger was idle while Router waited')
+                return super().plan_proposal(proposal, message, context)
+
+            def review(self, ticket, evidence, index, feedback=None, history_lookup=None):
+                with closing(Database(path)) as reader:
+                    outer.assertEqual(reader.one("SELECT count(*) FROM pipeline_inbox WHERE status='completed'")[0], 2)
+                return super().review(ticket, evidence, index, feedback, history_lookup)
+
+        result = run_pipeline(self.db, Model(), partial(sqlite_delivery, self.sink),
+                              taggers=1, reviewers=2, batch_ordered=True, poll_interval=0.01)
+        self.assertEqual(result['delivered'], 2)
+        self.assertEqual(result['re_reviews'], 0)
+        self.assertEqual(self.db.one('SELECT count(DISTINCT group_id) FROM tickets')[0], 1)
+
+    def test_watch_waits_for_all_proposals_before_reviewing_message(self):
+        message = {**self.first, 'body': 'Novel and Other'}
+        enqueue(self.db, message)
+        self.seed('Seed')
+        for mid in ('ready-first', 'ready-second'):
+            pipeline.ingest_message(self.db, {'id': mid, 'title': 'Seed'}, ObjectFixtureModel())
+        second_route = threading.Event()
+        delivered = threading.Event()
+        outer = self
+        path = self.path
+
+        class Model(ObjectFixtureModel):
+            def tag(self, message, index, feedback=None):
+                result = super().tag(message, index, feedback)
+                result.payload['proposals'].append({'name': 'Other', 'quote': 'Other', 'scope_hint': 'Other'})
+                return result
+
+            def plan_proposal(self, proposal, message, context):
+                if proposal['name'] == 'Other':
+                    second_route.set()
+                    if not delivered.wait(5):
+                        raise AssertionError('coordinator did not advance delivery')
+                return super().plan_proposal(proposal, message, context)
+
+            def review(self, ticket, evidence, index, feedback=None, history_lookup=None):
+                with closing(Database(path)) as reader:
+                    outer.assertEqual(reader.one("SELECT status FROM pipeline_inbox WHERE message_id='first'")[0],
+                                      'completed')
+                return super().review(ticket, evidence, index, feedback, history_lookup)
+
+        def deliver(payload):
+            receipt = sqlite_delivery(self.sink, payload)
+            if payload['message_id'] == 'ready-first':
+                outer.assertTrue(second_route.wait(5))
+            if payload['message_id'] == 'ready-second':
+                delivered.set()
+            return receipt
+
+        result = run_pipeline(self.db, Model(), deliver, taggers=1, reviewers=1, poll_interval=0.01)
+        self.assertEqual(result['reviews'], 2)
+        self.assertEqual(result['delivered'], 3)
+
+    def test_retag_allows_coordinator_to_start_another_delivery(self):
+        self.seed('Seed')
+        for mid in ('ready-first', 'ready-second'):
+            pipeline.ingest_message(self.db, {'id': mid, 'title': 'Seed'}, ObjectFixtureModel())
+        enqueue(self.db, self.first)
+        retagging = threading.Event()
+        delivered = threading.Event()
+        path = self.path
+
+        class Retagger(ObjectFixtureModel):
+            def tag(self, message, index, feedback=None):
+                if not any(node['name'] == 'Novel' for node in index):
+                    with closing(Database(path)) as db, db.transaction(immediate=True) as conn:
+                        conn.execute('INSERT INTO tags VALUES (?,?,?,?,?,?,?,?,?)',
+                                     ('Novel', 'object', '[]', 'Novel', 'Novel', 'active', 'fixture', 'now', None))
+                        ensure_object(conn, 'Novel')
+                else:
+                    retagging.set()
+                    if not delivered.wait(2):
+                        raise AssertionError('retag blocked the next delivery')
+                return super().tag(message, index, feedback)
+
+        def deliver(payload):
+            receipt = sqlite_delivery(self.sink, payload)
+            if payload['message_id'] == 'ready-first':
+                retagging.wait(2)
+            if payload['message_id'] == 'ready-second':
+                delivered.set()
+            return receipt
+
+        stats = run_pipeline(self.db, Retagger(), deliver, taggers=1, poll_interval=0.01)
+        self.assertEqual(stats['delivered'], 3)
+        self.assertTrue(retagging.is_set())
+        self.assertEqual(self.db.one('SELECT count(*) FROM tickets')[0], 0)
+
+    def test_worker_re_review_allows_coordinator_to_start_another_delivery(self):
+        seed_id = self.seed('Seed')
+        fixture = ObjectFixtureModel()
+        for mid in ('ready-first', 'ready-second'):
+            pipeline.ingest_message(self.db, {'id': mid, 'title': 'Seed'}, fixture)
+        pipeline.ingest_message(self.db, self.first, fixture)
+        pipeline.ingest_message(self.db, {'id': 'other', 'title': 'Different', 'body': 'Different'}, fixture)
+        second_snapshot = threading.Event()
+        rereviewing = threading.Event()
+        delivered = threading.Event()
+
+        class Reviewer(ObjectFixtureModel):
+            def review(self, ticket, evidence, index, feedback=None, history_lookup=None):
+                if ticket['proposed_name'] == 'Different':
+                    if second_snapshot.is_set():
+                        rereviewing.set()
+                        if not delivered.wait(2):
+                            raise AssertionError('Worker re-review blocked the next delivery')
+                    second_snapshot.set()
+                elif not second_snapshot.wait(2):
+                    raise AssertionError('independent Worker did not take its snapshot')
+                result = super().review(ticket, evidence, index, feedback, history_lookup)
+                result.payload['placement'] = {'parent_ids': [seed_id]}
+                return result
+
+        def deliver(payload):
+            receipt = sqlite_delivery(self.sink, payload)
+            if payload['message_id'] == 'ready-first':
+                rereviewing.wait(2)
+            if payload['message_id'] == 'ready-second':
+                delivered.set()
+            return receipt
+
+        stats = run_pipeline(self.db, Reviewer(), deliver, reviewers=2, poll_interval=0.01)
+        self.assertTrue(rereviewing.is_set())
+        self.assertEqual(stats['re_reviews'], 1)
+        self.assertEqual(stats['delivered'], 4)
+
     def test_unrelated_catalog_change_keeps_previous_worker_decision(self):
         pipeline.ingest_message(self.db, self.first, ObjectFixtureModel())
         self.seed('Unchanged object')
@@ -75,14 +252,84 @@ class DurablePipelineTests(unittest.TestCase):
             self.seed('Unrelated addition')
             outcome = reviewer.commit(claim, review)
 
-        self.assertEqual(outcome['re_reviews'], 1)
-        self.assertEqual(len(contexts), 2)
-        self.assertNotIn('full_tag_index', contexts[1])
-        self.assertNotIn('Unchanged object', json.dumps(contexts[1]))
-        self.assertIn('Unrelated addition', json.dumps(contexts[1]['changes']))
-        self.assertEqual(contexts[1]['previous_decision'], original)
+        self.assertEqual(outcome['re_reviews'], 0)
+        self.assertEqual(len(contexts), 1)
+        self.assertTrue(outcome['catalog_addition_reused'])
         self.assertEqual(json.loads(self.db.one('SELECT decision_json FROM tickets')[0]), original)
         self.assertEqual(tuple(self.db.one('SELECT tag_name,quote FROM message_tags')), ('Novel', 'Novel'))
+
+    def test_catalog_addition_checks_every_parent_path_and_existing_target(self):
+        model = ModelAdapter('live')
+        root = self.seed('Shared root')
+        other = self.seed('Separate root')
+        left = self.seed('Left branch')
+        right = self.seed('Right branch')
+        target = self.seed('Existing target')
+        with self.db.transaction() as conn:
+            for child, parents in ((left, [root]), (right, [other, root]), (target, [left])):
+                apply_placement(conn, child, {'parent_ids': parents}, 'fixture')
+        pipeline.ingest_message(self.db, self.first, ObjectFixtureModel())
+        reviewer = ReviewCoordinator(self.db, model)
+        claim = reviewer.claim(reviewer.candidates()[0])
+        decision = {**self.worker_approval(), 'decision': 'approve_with_changes',
+                    'change': 'merge_to_existing', 'merge_to_existing': 'Existing target'}
+        replies = [ModelResult(decision, 'live', 'fixture', '', 0),
+                   ModelResult({'action': 'keep', 'reason': 'Distinct scopes'}, 'live', 'fixture', '', 0)]
+        with patch.object(model, 'request', side_effect=replies) as request:
+            review = reviewer.prepare_serial(claim)
+            child = self.seed('New descendant')
+            with self.db.transaction() as conn:
+                apply_placement(conn, child, {'parent_ids': [right]}, 'fixture')
+            outcome = reviewer.commit(claim, review)
+        self.assertEqual(outcome['action'], 'merge')
+        self.assertEqual(outcome['re_reviews'], 1)
+        self.assertFalse(outcome['catalog_addition_reused'])
+        self.assertEqual(request.call_count, 2)
+
+    def test_tagger_http_slot_released_for_tool_wait_while_window_stays_full(self):
+        tool_started = threading.Event()
+        second_http_finished = threading.Event()
+        served = []
+        self.seed('Seed')
+        for mid in ('first', 'second', 'third'):
+            enqueue(self.db, {'id': mid, 'title': 'Seed'})
+
+        class Tagger(ObjectFixtureModel):
+            def tag(self, message, index, feedback=None):
+                if message['id'] == 'second' and not tool_started.wait(3):
+                    raise AssertionError('first Tagger did not enter the tool')
+                result = live.request('Tag', {'id': message['id']}, [tool], local_tool=local_tool, stage='tagger')
+                if result.error:
+                    raise AssertionError(result.error)
+                return super().tag(message, index, feedback)
+
+        tool = {'type': 'function', 'function': {'name': 'directory', 'description': 'test tool',
+                                                 'parameters': {'type': 'object'}}}
+        live = ModelAdapter('live', model='fixture', api='openai-responses', base_url='https://model.example.test')
+
+        def local_tool(name, args):
+            tool_started.set()
+            if not second_http_finished.wait(3):
+                raise AssertionError('the second Tagger could not acquire the HTTP slot during the tool wait')
+            return {}
+
+        def send(url, key, body, **options):
+            mid = json.loads(body['input'][0]['content'].split('\n', 1)[1])['id']
+            served.append(mid)
+            if mid == 'first' and len(body['input']) == 1:
+                return ({'output': [{'type': 'function_call', 'name': 'directory', 'call_id': 'call-1',
+                                     'arguments': '{}'}]}, None, None)
+            if mid == 'second':
+                second_http_finished.set()
+            return ({'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': '{}'}]}]}, None, None)
+
+        with patch.dict('os.environ', {'LLM_API_KEY': 'fixture-key'}), patch.object(live, '_request_once', side_effect=send):
+            stats = run_pipeline(self.db, Tagger(), partial(sqlite_delivery, self.sink), taggers=1)
+        self.assertTrue(tool_started.is_set())
+        self.assertEqual(stats['intake_window'], 2)
+        self.assertEqual(stats['peak_intake_jobs'], 2)
+        self.assertEqual(stats['delivered'], 3)
+        self.assertLess(served.index('second'), len(served) - 1 - served[::-1].index('first'))
 
     def test_continuation_repairs_empty_revision_without_full_review(self):
         original = self.worker_approval()
@@ -159,6 +406,10 @@ class DurablePipelineTests(unittest.TestCase):
             model = ModelAdapter('live')
             reviewer = ReviewCoordinator(db, model)
             claim = reviewer.claim(reviewer.candidates()[0])
+            with db.transaction() as conn:
+                conn.execute('INSERT INTO tags VALUES (?,?,?,?,?,?,?,?,?)',
+                             ('Existing', 'object', '[]', '', '', 'active', 'fixture', 'now', None))
+                ensure_object(conn, 'Existing')
             original = self.worker_approval()
             replies = iter([(original, None), *responses])
             contexts = []
@@ -171,9 +422,7 @@ class DurablePipelineTests(unittest.TestCase):
             with patch.object(model, 'request', side_effect=reply):
                 review = reviewer.prepare_serial(claim)
                 with db.transaction() as conn:
-                    conn.execute('INSERT INTO tags VALUES (?,?,?,?,?,?,?,?,?)',
-                                 ('Independent', 'object', '[]', '', '', 'active', 'fixture', 'now', None))
-                    ensure_object(conn, 'Independent')
+                    conn.execute("UPDATE tags SET scope_hint='Changed' WHERE name='Existing'")
                 outcome = reviewer.commit(claim, review)
             rows = db.all("SELECT * FROM model_runs WHERE role LIKE 'worker:%' ORDER BY rowid")
             return contexts, outcome, rows
@@ -226,7 +475,9 @@ class DurablePipelineTests(unittest.TestCase):
             if len(contexts) == 1:
                 result = {**original, 'external_citations': []}
             elif len(contexts) == 2:
-                self.seed('Independent object')
+                self.seed('Alias addition')
+                with self.db.transaction() as conn:
+                    conn.execute('UPDATE tags SET aliases_json=? WHERE name=?', ('["Novel"]', 'Alias addition'))
                 result = {'external_citations': citations}
             else:
                 result = {'action': 'keep', 'reason': 'Independent object'}
@@ -250,6 +501,7 @@ class DurablePipelineTests(unittest.TestCase):
         reviewer = ReviewCoordinator(self.db, model)
         claim = reviewer.claim(reviewer.candidates()[0])
         research = {'name': 'web_search', 'arguments': {'query': 'Novel'}, 'result': {'results': ['Novel']}}
+        self.seed('Existing')
         contexts = []
 
         def reply(prompt, context, **options):
@@ -261,7 +513,8 @@ class DurablePipelineTests(unittest.TestCase):
 
         with patch.object(model, 'request', side_effect=reply):
             review = reviewer.prepare_serial(claim)
-            self.seed('Unrelated addition')
+            with self.db.transaction() as conn:
+                conn.execute("UPDATE tags SET scope_hint='Changed' WHERE name='Existing'")
             outcome = reviewer.commit(claim, review)
 
         self.assertEqual(outcome['action'], 'new')
@@ -361,6 +614,10 @@ class DurablePipelineTests(unittest.TestCase):
                 with DatabaseConnection(self.path.with_name(f'checkpoint-{changes_after_stop}.sqlite')) as db:
                     db.conn.execute('PRAGMA journal_mode=WAL')
                     pipeline.ingest_message(db, self.first, ObjectFixtureModel())
+                    with db.transaction() as conn:
+                        conn.execute('INSERT INTO tags VALUES (?,?,?,?,?,?,?,?,?)',
+                                     ('Existing', 'object', '[]', '', '', 'active', 'fixture', 'now', None))
+                        ensure_object(conn, 'Existing')
                     model = ModelAdapter('live')
                     reviewer = ReviewCoordinator(db, model)
                     claim = reviewer.claim(reviewer.candidates()[0])
@@ -376,15 +633,13 @@ class DurablePipelineTests(unittest.TestCase):
                     with patch.object(model, 'request', side_effect=reply):
                         review = reviewer.prepare_serial(claim)
                         with db.transaction() as conn:
-                            conn.execute('INSERT INTO tags VALUES (?,?,?,?,?,?,?,?,?)',
-                                         ('Unrelated', 'object', '[]', '', '', 'active', 'fixture', 'now', None))
-                            ensure_object(conn, 'Unrelated')
+                            conn.execute("UPDATE tags SET scope_hint='Changed' WHERE name='Existing'")
                         with patch('demo_superagent1.flow.review.apply_worker_decision', side_effect=stop_after_checkpoint):
                             with self.assertRaises(Interrupted):
                                 reviewer.commit(claim, review)
                     if changes_after_stop:
                         with db.transaction() as conn:
-                            conn.execute("UPDATE tags SET scope_hint='Changed while stopped' WHERE name='Unrelated'")
+                            conn.execute("UPDATE tags SET scope_hint='Changed while stopped' WHERE name='Existing'")
                     with DatabaseConnection(Path(db.path)) as reopened, patch.object(model, 'request', side_effect=reply) as llm:
                         output, = pipeline.review_pending(reopened, model, concurrency=1)
                     self.assertEqual(llm.call_count, int(changes_after_stop))
@@ -405,6 +660,7 @@ class DurablePipelineTests(unittest.TestCase):
         delivery_started = threading.Event()
         second_tagging = threading.Event()
         second_routing = threading.Event()
+        second_route_committed = threading.Event()
         received = []
         failure = []
         outer = self
@@ -428,8 +684,15 @@ class DurablePipelineTests(unittest.TestCase):
                 received.append(ids)
                 if ids == ('first',):
                     started.set()
-                    outer.assertTrue(second_routing.wait(5))
+                    outer.assertTrue(second_route_committed.wait(5))
                 return super().review(ticket, evidence, index, feedback, history_lookup)
+
+        persist_route = routing._persist_route
+
+        def mark_route_committed(db, mid, *args, **kwargs):
+            persist_route(db, mid, *args, **kwargs)
+            if mid == 'second':
+                second_route_committed.set()
 
         def producer():
             try:
@@ -453,7 +716,8 @@ class DurablePipelineTests(unittest.TestCase):
         worker = threading.Thread(target=producer)
         worker.start()
         try:
-            outcome = run_pipeline(self.db, Reviewer(), deliver, poll_interval=0.01)
+            with patch.object(routing, '_persist_route', side_effect=mark_route_committed):
+                outcome = run_pipeline(self.db, Reviewer(), deliver, poll_interval=0.01)
         finally:
             worker.join(6)
         self.assertEqual(failure, [])
@@ -621,7 +885,7 @@ class DurablePipelineTests(unittest.TestCase):
         with patch.dict('os.environ', {'LLM_API': 'openai-responses', 'LLM_MODEL': 'fixture',
                                        'LLM_BASE_URL': 'https://model.example.test/v1', 'LLM_API_KEY': 'fixture-key'}), \
                 patch('urllib.request.urlopen', side_effect=lambda *args, **kwargs: InterruptedResponse(stream)) as http:
-            result = run_pipeline(self.db, model, deliver, reviewers=1)
+            result = run_pipeline(self.db, model, deliver, reviewers=1, multiplier=1)
         self.assertEqual(http.call_count, 4)
         self.assertEqual((result['review_failed'], result['delivered']), (1, 1))
         failed = self.db.one("SELECT status,decision_json FROM tickets WHERE proposed_name='Rival'")
@@ -746,8 +1010,8 @@ class DurablePipelineTests(unittest.TestCase):
         run_pipeline(self.db, ObjectFixtureModel(), delivery)
         self.assertEqual(len(delivered), batches)
         self.assertEqual(len(set(delivered)), batches)
-        self.assertLessEqual(report['peak_intake_jobs'], 2)
-        self.assertLessEqual(report['peak_review_jobs'], 2)
+        self.assertLessEqual(report['peak_intake_jobs'], 4)
+        self.assertLessEqual(report['peak_review_jobs'], 4)
         self.assertEqual(self.db.one("SELECT count(*) FROM pipeline_inbox WHERE status='completed'")[0], batches)
         self.assertEqual(self.db.one("SELECT count(*) FROM handoff_delivery WHERE status='delivered'")[0], batches)
 

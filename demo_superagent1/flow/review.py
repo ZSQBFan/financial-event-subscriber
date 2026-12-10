@@ -5,6 +5,7 @@ import json
 from collections import deque
 from concurrent.futures import Executor, ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from functools import partial
 from time import monotonic
 from uuid import uuid4
 
@@ -18,7 +19,8 @@ from .group_research import eligible_group_review
 from .handoff import refresh_worker_handoff
 from .ledger import (_json, _payload_fingerprint, _stored_worker_result, archive_session,
                      record_model, set_stage)
-from .review_changes import REVIEW_TOOLS, catalog_lookup, review_changes, review_ticket, web_research
+from .model_wait import run_inline
+from .review_changes import REVIEW_TOOLS, catalog_lookup, review_changes, review_ticket, unrelated_catalog_additions, web_research
 from .review_replacement import RejectionResolutionError, resolve_rejection
 from .tickets import list_pending_tickets, load_index, ticket_detail, ticket_review_state
 from .worker import (MissingMaterials, WorkerFormatError, WorkerKindConflict, WorkerRewriteRequired,
@@ -62,7 +64,7 @@ def _review_tickets(db, model, tickets, *, prepared, write_guard, incremental=Fa
 
             def checked_write():
                 try:
-                    write_guard()
+                    write_guard(decision)
                 except StaleReview as conflict:
                     conflict.candidate = replace(original, payload=decision, error=None, tool_calls=review_research)
                     conflict.candidate_id = rid
@@ -73,7 +75,7 @@ def _review_tickets(db, model, tickets, *, prepared, write_guard, incremental=Fa
                     and isinstance(decision, dict) and decision.get('decision') == 'reject'):
                 validate_worker_decision(db, ticket, _binary_assessments(decision), live=True,
                                          evidence=detail['evidence'])
-                resolution = resolve_rejection(db, model, ticket, detail['evidence'], index, decision, rid,
+                resolution = yield from resolve_rejection(db, model, ticket, detail['evidence'], index, decision, rid,
                                                guard=checked_write, resume=resume)
             return apply_worker_decision(db, tid, decision, model_result=model_result, write_guard=checked_write,
                                          rejection_resolution=resolution)
@@ -83,7 +85,7 @@ def _review_tickets(db, model, tickets, *, prepared, write_guard, incremental=Fa
                 if _format_error(result.error):
                     raise WorkerFormatError(result.error)
                 raise ValueError(result.error)
-            return apply_candidate(result.payload, result)
+            return (yield from apply_candidate(result.payload, result))
 
         def apply_or_supplement(result):
             nonlocal rid, current, supplement_id
@@ -98,7 +100,7 @@ def _review_tickets(db, model, tickets, *, prepared, write_guard, incremental=Fa
                             feedback = {**rewrite.feedback, **issues.feedback}
                             raise WorkerRewriteRequired('；'.join(feedback.values()), feedback) from issues
                         raise
-                return apply(result)
+                return (yield from apply(result))
             except MissingMaterials as exc:
                 if incremental:
                     raise
@@ -111,8 +113,8 @@ def _review_tickets(db, model, tickets, *, prepared, write_guard, incremental=Fa
                     previous_research = [*(original.tool_calls or [])]
                     if result is not original:
                         previous_research.extend(result.tool_calls or [])
-                    supplemented = model.supplement_review(dict(ticket), detail['evidence'], index,
-                                                          result.payload, previous_research, exc.fields)
+                    supplemented = yield partial(model.supplement_review, dict(ticket), detail['evidence'], index,
+                                                 result.payload, previous_research, exc.fields)
                     supplement_id = record_model(db, role + ':citation-supplement', supplemented, repair={
                         'original_model_run_id': original_id, 'base_model_run_id': base_id,
                         'missing_fields': exc.fields})
@@ -125,8 +127,8 @@ def _review_tickets(db, model, tickets, *, prepared, write_guard, incremental=Fa
                     rejected = {**revised, 'decision': 'reject',
                                 'research_body': revised['research_body'] + '\n\n补充后仍缺少：' + '、'.join(missing),
                                 'material_rejection': {'missing_fields': missing, 'original_decision': result.payload['decision']}}
-                    return apply_candidate(rejected, result)
-                return apply_candidate(revised, result)
+                    return (yield from apply_candidate(rejected, result))
+                return (yield from apply_candidate(revised, result))
 
         try:
             draft = original.payload if isinstance(original.payload, dict) else None
@@ -137,7 +139,7 @@ def _review_tickets(db, model, tickets, *, prepared, write_guard, incremental=Fa
                 try:
                     if patch_error:
                         raise patch_error
-                    result_item = apply_or_supplement(candidate)
+                    result_item = yield from apply_or_supplement(candidate)
                     break
                 except WorkerFormatError as exc:
                     if incremental:
@@ -161,11 +163,13 @@ def _review_tickets(db, model, tickets, *, prepared, write_guard, incremental=Fa
                             (not saved[1].error or _format_error(saved[1].error))):
                         repair_id, repaired, _ = saved
                     else:
-                        repaired = model.repair_review(dict(ticket), detail['evidence'], index, original, feedback,
-                                                       draft=rewrite_source if repair_mode == 'rewrite' else draft,
-                                                       rewrite=repair_mode == 'rewrite')
+                        repaired = yield partial(model.repair_review, dict(ticket), detail['evidence'], index,
+                                                 original, feedback,
+                                                 draft=rewrite_source if repair_mode == 'rewrite' else draft,
+                                                 rewrite=repair_mode == 'rewrite')
                         repair_id = record_model(db, role + ':format-repair', repaired, repair=repair_audit)
                     rid, current = repair_id, repaired
+                    write_guard()
                     review_research.extend(web_research(repaired.tool_calls))
                     patch_error = None
                     if repaired.error and not _format_error(repaired.error):
@@ -411,9 +415,9 @@ class ReviewCoordinator:
         image = self.db.conn.serialize() if path == ':memory:' else None
         return executor.submit(self._read_review, path, image, claim)
 
-    def _read_review(self, path: str, image: bytes | None, claim: Claim):
+    def _read_review(self, path: str, image: bytes | None, claim: Claim, *, previous=None, fallback=None):
         with Database.review_reader(path, image) as reader:
-            return self._prepare(reader, claim)
+            return self._prepare(reader, claim, previous, fallback=fallback)
 
     def _prepare(self, reader: Database, claim: Claim, previous: Review | None = None, *,
                  fallback: Review | None = None) -> Review:
@@ -573,12 +577,20 @@ class ReviewCoordinator:
         # ephemeral database use a detached image, keeping the writer available.
         path = self.db.path
         image = self.db.conn.serialize() if path == ':memory:' else None
-        with Database.review_reader(path, image) as reader:
-            return self._prepare(reader, claim, previous, fallback=fallback)
+        return self._read_review(path, image, claim, previous=previous, fallback=fallback)
 
     def commit(self, claim: Claim, review: Review) -> dict:
+        return run_inline(self.commit_steps(claim, review))
+
+    def commit_steps(self, claim: Claim, review: Review):
         db, tid = self.db, claim.ticket_id
         conflicts = 0
+        reused_addition = False
+
+        def prepare_again(*, previous=None, fallback=None):
+            path = db.path
+            image = db.conn.serialize() if path == ':memory:' else None
+            return partial(self._read_review, path, image, claim, previous=previous, fallback=fallback)
 
         def check_owner():
             row = db.one('SELECT token FROM review_claims WHERE ticket_id=?', (tid,))
@@ -586,17 +598,27 @@ class ReviewCoordinator:
             if not row or row['token'] != claim.token or ticket['status'] == 'completed':
                 raise SupersededReview(tid)
 
-        def guard():
+        def guard(decision=None):
+            nonlocal reused_addition
             check_owner()
-            if (_snapshot(db, tid).version != review.snapshot.version
-                    or not _observations_match(db, tid, review.history, review.related_tickets)):
+            current = _snapshot(db, tid)
+            if not _observations_match(db, tid, review.history, review.related_tickets):
                 raise StaleReview(tid)
+            if current.version == review.snapshot.version:
+                return
+            candidate = review.result.payload if decision is None else decision
+            if not unrelated_catalog_additions(review.snapshot, current, candidate):
+                raise StaleReview(tid)
+            if decision is not None:
+                reused_addition = True
 
         def finish(row):
             return {**row, 'conflicts': conflicts, 're_reviews': min(conflicts, self.max_re_reviews),
-                    'completion_ms': (monotonic() - claim.started) * 1000}
+                    'completion_ms': (monotonic() - claim.started) * 1000,
+                    'catalog_addition_reused': reused_addition and 'decision_id' in row}
 
         while True:
+            reused_addition = False
             try:
                 check_owner()
                 snapshot = review.snapshot
@@ -615,15 +637,16 @@ class ReviewCoordinator:
                 guard()
                 prepared = snapshot.detail, snapshot.index, rid, review.result, bool(review.checkpoint_id)
                 try:
-                    output, = _review_tickets(db, self.model, [claim.ticket], prepared=prepared, write_guard=guard,
-                                              incremental=review.incremental,
-                                              new_canonical_names=(audit or {}).get('new_canonical_names', ()))
+                    results = yield from _review_tickets(
+                        db, self.model, [claim.ticket], prepared=prepared, write_guard=guard,
+                        incremental=review.incremental, new_canonical_names=(audit or {}).get('new_canonical_names', ()))
+                    output, = results
                 except InvalidContinuation as exc:
                     guard()
                     with db.transaction(immediate=True) as conn:
                         conn.execute('UPDATE model_runs SET error=? WHERE id=?', ('worker validation: ' + str(exc), rid))
                     audit = {**audit, 'fallback_reason': str(exc)}
-                    review = self.prepare_serial(claim, fallback=replace(review, audit=audit))
+                    review = yield prepare_again(fallback=replace(review, audit=audit))
                     continue
             except SupersededReview:
                 return finish({'ticket_id': tid, 'status': 'superseded'})
@@ -648,7 +671,7 @@ class ReviewCoordinator:
                     return finish({'ticket_id': tid, 'status': 'failed', 'failure_kind': 'snapshot_conflict'})
                 previous = replace(review, result=conflict.candidate or review.result,
                                    checkpoint_id=conflict.candidate_id or rid)
-                review = self.prepare_serial(claim, previous)
+                review = yield prepare_again(previous=previous)
             else:
                 with db.transaction(immediate=True) as conn:
                     conn.execute('DELETE FROM review_claims WHERE ticket_id=? AND token=?', (tid, claim.token))

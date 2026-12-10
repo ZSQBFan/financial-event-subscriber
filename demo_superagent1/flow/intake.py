@@ -5,6 +5,7 @@ import json
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 from ..config import REPAIR_LIMIT, tagger_concurrency
@@ -16,6 +17,7 @@ from ..output_repair import apply_field_patches, describe_value, format_error as
 from .handoff import _mark_handoff_blocked, refresh_handoff
 from .ledger import (_json, _payload_fingerprint, archive_session, audit, record_model,
                      set_stage, stage_row)
+from .model_wait import TaggerCall, run_inline
 from .routing import RouteError, _route_proposal
 from .tickets import _proposal_key, _routed_evidence
 
@@ -143,6 +145,10 @@ def ingest_batch(db, messages, model, *, concurrency=None):
 
 def ingest_message(db: Database, message: dict[str, Any], model: ModelAdapter, *,
                    prepared: TaggerWork | None = None) -> dict[str, Any]:
+    return run_inline(intake_steps(db, message, model, prepared=prepared))
+
+
+def intake_steps(db, message, model, *, prepared=None):
     message = dict(message); message.setdefault('revision', 1); mid = message['id']
     input_fp = content_hash(message)
     existing = db.one('SELECT * FROM messages WHERE id=?', (mid,))
@@ -169,13 +175,15 @@ def ingest_message(db: Database, message: dict[str, Any], model: ModelAdapter, *
                        for row in gated[key]] for key in ('tags', 'proposals')}
     else:
         set_stage(db, mid, 'tagger', 'running', input_fingerprint=input_fp)
-        if prepared and prepared.index_version == _payload_fingerprint(index):
-            attempts = prepared.attempts
-        else:
-            if prepared:
+        version = _payload_fingerprint(index)
+        while prepared is None or prepared.index_version != version:
+            if prepared is not None:
                 audit(db, mid, 'tagger_snapshot_conflict', {'old': prepared.index_version},
-                      {'current': _payload_fingerprint(index), 'action': 'retag'})
-            attempts = _tagger_attempts(model, message, index)
+                      {'current': version, 'action': 'retag'})
+            prepared = yield TaggerCall(partial(prepare_tagger, model, message, index))
+            index = load_object_index(db)
+            version = _payload_fingerprint(index)
+        attempts = prepared.attempts
         for attempt, (result, gated, errors, repair) in enumerate(attempts, 1):
             record_model(db, f'superagent-1:{mid}:attempt-{attempt}', result, repair=repair)
             audit(db, mid, 'gate', {'attempt': attempt}, {'output': gated, 'errors': errors})
@@ -205,7 +213,7 @@ def ingest_message(db: Database, message: dict[str, Any], model: ModelAdapter, *
         if key in routed:
             continue
         try:
-            _route_proposal(db, mid, message, item, model)
+            yield from _route_proposal(db, mid, message, item, model)
         except RouteError as exc:
             semantic = exc.kind == 'routing_semantic'
             error = str(exc)

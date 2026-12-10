@@ -5,6 +5,7 @@ import json
 import time
 import urllib.error
 import urllib.request
+from contextlib import nullcontext
 from http.client import HTTPException
 from typing import Any
 from urllib.parse import urlsplit
@@ -47,30 +48,32 @@ def _read_http_error(exc: urllib.error.HTTPError) -> tuple[str, dict[str, Any]]:
 
 
 def request_with_retries(send, attempts: list[dict[str, Any]], describe_error,
-                         secret: str, **metadata):
+                         secret: str, *, attempt_slot=None, **metadata):
     """Retry only one logical request and append one record per real attempt."""
     for number in range(1, MAX_TRANSPORT_ATTEMPTS + 1):
-        started = time.monotonic()
-        retryable = False
-        try:
-            data, error, usage = send()
-        except TransportInterrupted as exc:
-            data, usage, error, retryable = exc.data, exc.usage, str(exc), True
-        except urllib.error.HTTPError as exc:
-            retryable = is_retryable_transport(exc)
-            detail, reported = _read_http_error(exc)
-            data = {'model': reported.get('model')}
-            usage = reported.get('usage')
-            error = describe_error(exc, detail)
-        except Exception as exc:
-            data, usage = None, None
-            retryable = is_retryable_transport(exc)
-            error = describe_error(exc)
+        with attempt_slot if attempt_slot is not None else nullcontext():
+            started = time.monotonic()
+            retryable = False
+            try:
+                data, error, usage = send()
+            except TransportInterrupted as exc:
+                data, usage, error, retryable = exc.data, exc.usage, str(exc), True
+            except urllib.error.HTTPError as exc:
+                retryable = is_retryable_transport(exc)
+                detail, reported = _read_http_error(exc)
+                data = {'model': reported.get('model')}
+                usage = reported.get('usage')
+                error = describe_error(exc, detail)
+            except Exception as exc:
+                data, usage = None, None
+                retryable = is_retryable_transport(exc)
+                error = describe_error(exc)
+            elapsed_ms = int((time.monotonic() - started) * 1000)
         if error and secret:
             error = error.replace(secret, '[REDACTED]')
         attempts.append({**metadata, 'attempt': number, 'usage': usage, 'error': error,
                          'reported_model': data.get('model') if isinstance(data, dict) else None,
-                         'elapsed_ms': int((time.monotonic() - started) * 1000),
+                         'elapsed_ms': elapsed_ms,
                          'retryable': retryable, 'exhausted': retryable and number == MAX_TRANSPORT_ATTEMPTS})
         if not retryable or number == MAX_TRANSPORT_ATTEMPTS:
             return data, error, usage

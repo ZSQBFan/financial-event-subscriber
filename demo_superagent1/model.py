@@ -8,6 +8,7 @@ import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from dataclasses import dataclass
 from itertools import count
 from threading import BoundedSemaphore
@@ -23,6 +24,10 @@ from .output_repair import MISSING, describe_value, json_error, legacy_pointer, 
 from .prompts import (PROMPT_VERSION as PROMPT_VERSION, load_prompt, repair_prompt,
                       tagger_prompt, worker_prompt)
 from .tag_history import HISTORY_TOOL
+
+# Only scheduler executor threads bind a permit. Tool pools use their own limits.
+model_attempt_slot = ContextVar('model_attempt_slot', default=None)
+
 
 _JSON_FENCE = re.compile(r'```(?:json)?[ \t]*\r?\n(.*?)\r?\n```', re.IGNORECASE | re.DOTALL)
 
@@ -237,7 +242,7 @@ class ModelAdapter:
             for turn in count(1):
                 data, error, _ = web_tools.request_with_retries(
                     lambda: self._request_once(url, key, body, **request_options),
-                    requests, self._request_error, key, turn=turn, model=model)
+                    requests, self._request_error, key, attempt_slot=model_attempt_slot.get(), turn=turn, model=model)
                 if error:
                     return result(error=error, raw=data)
                 if anthropic:

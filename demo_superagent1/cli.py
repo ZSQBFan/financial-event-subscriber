@@ -94,7 +94,7 @@ def dispatch(args, db):
                                   reviewers=args.reviewers, delivery_limit=args.delivery_attempts,
                                   retry_failed=args.retry_failed, watch=args.watch,
                                   batch_ordered=args.batch_ordered, stop=stop, poll_interval=args.poll_interval,
-                                  max_re_reviews=args.max_re_reviews)
+                                  max_re_reviews=args.max_re_reviews, multiplier=args.window_multiplier)
         finally:
             signal.signal(signal.SIGINT, previous)
         code = int(any(output[key] for key in ('intake_failed', 'review_failed', 'delivery_failed')))

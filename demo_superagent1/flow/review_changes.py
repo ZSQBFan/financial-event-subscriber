@@ -138,3 +138,70 @@ def review_changes(db, old, new):
         changes['updated_group_ticket_ids'] = [row['id'] for before, after in rounds if (row := after or before)]
         related.update(changes['updated_group_ticket_ids'])
     return changes, related
+
+
+def unrelated_catalog_additions(old, new, decision):
+    """Allow only append-only object changes unrelated to the actual candidate."""
+    if old.detail != new.detail or old.related_evidence != new.related_evidence:
+        return False
+    if old.detail['kind'] != 'object' or not isinstance(decision, dict):
+        return False
+    if decision.get('decision') not in ('approve', 'approve_with_changes'):
+        return False
+    if any(new.tags.get(name) != row for name, row in old.tags.items()):
+        return False
+    before = {row['id']: row for row in old.index}
+    after = {row['id']: row for row in new.index}
+    added = after.keys() - before.keys()
+    if not added or not before.keys() <= after.keys():
+        return False
+    for identity, row in before.items():
+        current = after[identity]
+        if any(current.get(k) != v for k, v in row.items() if k != 'has_children'):
+            return False
+        if row['has_children'] and not current['has_children']:
+            return False
+    if new.tags.keys() - old.tags.keys() != {after[i]['name'] for i in added if after[i]['assignable']}:
+        return False
+
+    def names(values):
+        return {v.strip().casefold() for v in values if isinstance(v, str) and v.strip()}
+
+    target = (decision.get('merge_to_existing') if decision.get('change') == 'merge_to_existing'
+              else decision.get('tag_name', old.detail['proposed_name']))
+    aliases = decision.get('aliases', [])
+    if not isinstance(target, str) or not isinstance(aliases, list):
+        return False
+    candidate_names = names([target, old.detail['proposed_name'], *aliases])
+    roots = set()
+    for identity, row in before.items():
+        if row['name'] == target:
+            roots.add(identity)
+            candidate_names.update(names(row['aliases']))
+    placement = decision.get('placement') or {}
+    # Changes to existing edges or new navigation groups need normal review.
+    if not isinstance(placement, dict) or placement.keys() - {'parent_ids'}:
+        return False
+    parents = placement.get('parent_ids', [])
+    if not isinstance(parents, list) or any(not isinstance(i, str) or i not in before for i in parents):
+        return False
+    roots.update(parents)
+
+    def ancestors(ids):
+        visited = set()
+        pending = list(ids)
+        while pending:
+            identity = pending.pop()
+            if identity not in visited:
+                visited.add(identity)
+                pending.extend(after[identity]['parents'])
+        return visited
+
+    related = ancestors(roots)
+    for identity in added:
+        row = after[identity]
+        if candidate_names & names([row['name'], *row['aliases']]):
+            return False
+        if related & ancestors([identity]):
+            return False
+    return True

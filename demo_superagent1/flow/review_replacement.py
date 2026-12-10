@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from functools import partial
 
 from ..config import REPAIR_LIMIT
 from ..output_repair import format_error
@@ -124,7 +125,7 @@ def resolve_rejection(db, model, ticket, evidence, index, rejection, original_id
         feedback = {}
         for attempt in range(REPAIR_LIMIT + 1):
             guard()
-            result = model.resolve_rejected_tag(phase, {**base, 'validation_feedback': feedback})
+            result = yield partial(model.resolve_rejected_tag, phase, {**base, 'validation_feedback': feedback})
             run_id = record_model(db, role, result, repair={'original_model_run_id': original_id,
                                                            'context_fingerprint': signature, 'attempt': attempt + 1})
             guard()
@@ -142,7 +143,7 @@ def resolve_rejection(db, model, ticket, evidence, index, rejection, original_id
             db.conn.commit()
         raise RejectionResolutionError('替代标签阶段修复次数已用尽：' + error)
 
-    result = run_phase('lookup', context)
+    result = yield from run_phase('lookup', context)
     if result['action'] == 'research':
-        return run_phase('research', {**context, 'lookup_reason': result['reason']})
+        return (yield from run_phase('research', {**context, 'lookup_reason': result['reason']}))
     return result

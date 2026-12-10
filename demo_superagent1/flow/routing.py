@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from functools import partial
 from datetime import datetime, timedelta, timezone
 
 from ..config import REPAIR_LIMIT, concluded_ticket_reuse_days
@@ -139,7 +140,7 @@ def _persist_route(db: Database, mid: str, item: dict, action: str, ticket_id: s
         conn.execute('UPDATE tickets SET last_activity_at=? WHERE id=?', (current, tid))
 
 
-def _route_proposal(db: Database, mid: str, message: dict, item: dict, model: ModelAdapter) -> None:
+def _route_proposal(db: Database, mid: str, message: dict, item: dict, model: ModelAdapter):
     days = concluded_ticket_reuse_days()
     inspected = {}
     corrections = attempt = 0
@@ -173,7 +174,7 @@ def _route_proposal(db: Database, mid: str, message: dict, item: dict, model: Mo
             'validation_feedback': f'{feedback}。{choice_hint}' if feedback else None,
         }
         attempt += 1
-        plan = model.plan_proposal(proposal, message, context)
+        plan = yield partial(model.plan_proposal, proposal, message, context)
         model_run = record_model(db, f'proposal-plan:{mid}:{item["name"]}:{attempt}', plan)
         try:
             if plan.error:

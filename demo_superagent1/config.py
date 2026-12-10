@@ -24,6 +24,7 @@ DEEPSEEK_BASE_URL = 'https://api.deepseek.com'
 
 TAGGER_CONCURRENCY = 4
 REVIEW_CONCURRENCY = 4
+WINDOW_MULTIPLIER = 2
 TOOL_CONCURRENCY = 8
 MAX_RE_REVIEWS = 2
 DELIVERY_ATTEMPTS = 4
@@ -45,6 +46,10 @@ def tagger_concurrency(value=None):
 
 def review_concurrency(value=None):
     return int(configured_value(value, 'LLM_REVIEW_CONCURRENCY', REVIEW_CONCURRENCY))
+
+
+def window_multiplier(value=None):
+    return positive_int(configured_value(value, 'LLM_WINDOW_MULTIPLIER', WINDOW_MULTIPLIER))
 
 
 def review_retries(value=None):
@@ -118,8 +123,12 @@ def model_overrides(args):
 
 
 def add_scheduler_arguments(parser):
-    parser.add_argument('--taggers', type=positive_int, help='override LLM_TAGGER_CONCURRENCY')
-    parser.add_argument('--reviewers', type=positive_int, help='override LLM_REVIEW_CONCURRENCY')
+    parser.add_argument('--taggers', type=positive_int,
+                        help=f'override LLM_TAGGER_CONCURRENCY (default: {TAGGER_CONCURRENCY})')
+    parser.add_argument('--reviewers', type=positive_int,
+                        help=f'override LLM_REVIEW_CONCURRENCY (default: {REVIEW_CONCURRENCY})')
+    parser.add_argument('--window-multiplier', type=positive_int,
+                        help=f'override LLM_WINDOW_MULTIPLIER (default: {WINDOW_MULTIPLIER})')
     parser.add_argument('--delivery-attempts', type=positive_int, default=DELIVERY_ATTEMPTS)
     parser.add_argument('--poll-interval', type=positive_float, default=POLL_INTERVAL, metavar='SECONDS')
     add_review_retry_argument(parser)
