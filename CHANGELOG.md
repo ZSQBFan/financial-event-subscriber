@@ -4,7 +4,9 @@
 
 ## [Unreleased]
 
-本节记录最近一个发布标签之后、尚未随新版本发布的变更。标题的比较链接只包含已推送到 GitHub 的提交。
+下一版本的开发变更将在此记录。
+
+## [v0.0.3] - 2026-12-13
 
 ### 新增
 
@@ -73,6 +75,6 @@
 - 开发时把重要变更写入 `Unreleased`，注明影响和必要的迁移操作。临时实验与逐条 Git 提交另有记录。
 - 发布时只把本次发布包含的条目移到带版本号和日期的小节，补上发布链接，并把 `Unreleased` 的比较链接更新到新标签。
 
-[Unreleased]: https://github.com/ZSQBFan/financial-event-subscriber/compare/v0.0.2...main
+[Unreleased]: https://github.com/ZSQBFan/financial-event-subscriber/compare/v0.0.3...main
+[v0.0.3]: https://github.com/ZSQBFan/financial-event-subscriber/releases/tag/v0.0.3
 [v0.0.2]: https://github.com/ZSQBFan/financial-event-subscriber/releases/tag/v0.0.2
-[v0.0.1]: https://github.com/ZSQBFan/financial-event-subscriber/releases/tag/v0.0.1
