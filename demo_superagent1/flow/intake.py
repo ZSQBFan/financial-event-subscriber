@@ -13,12 +13,12 @@ from ..db import Database, content_hash, now, stable_id
 from ..model import ModelAdapter
 from ..object_tagging import gate_objects
 from ..objects import load_object_index
-from ..output_repair import apply_field_patches, describe_value, format_error as _format_error
+from fes_shared.llm.repair import RepairSession
 from .handoff import _mark_handoff_blocked, refresh_handoff
 from .ledger import (_json, _payload_fingerprint, archive_session, audit, record_model,
                      set_stage, stage_row)
 from .model_wait import TaggerCall, run_inline
-from .routing import RouteError, _route_proposal
+from .routing import RouteError, _model_call, _route_proposal
 from .tickets import _proposal_key, _routed_evidence
 
 
@@ -45,7 +45,6 @@ def _tagger_attempts(model, message, index):
 
 
 def _validate_tagger_attempts(model, message, index, original, budget):
-    draft, feedback, patch_error = None, {}, None
     visible_ids = {obj['id'] for obj in index if not obj['parents'] or model.taxonomy == 'hierarchical-full'}
     for call in original.tool_calls or []:
         result = call.get('result', {})
@@ -53,48 +52,52 @@ def _validate_tagger_attempts(model, message, index, original, budget):
         if key and isinstance(result, dict):
             for entries in result.get(key, {}).values():
                 visible_ids.update(entry['id'] for entry in entries)
-    for attempt in range(budget + 1):
-        repair = None
-        if attempt:
-            repair = {'attempt': attempt, 'mode': 'fields' if draft is not None else 'regenerate',
-                      'validation_feedback': feedback, 'fields': [path for path in feedback if path],
-                      'previous_error': patch_error}
-            result = model.repair_tag(message, index, original, feedback, draft=draft)
-        else:
-            result = original
-        if result.error and not _format_error(result.error):
-            yield result, None, [result.error], repair
+    session = RepairSession(limit=budget, result_key=('tags', 'proposals'))
+    result = original
+    step = session.advance(response=result)
+    attempt = 0
+    repair = None
+    while True:
+        response_yielded = False
+        if step.status == 'failed':
+            yield result, None, [step.error or result.error], repair
             return
-        patch_error = None
-        if result.error:
-            patch_error = result.error
-        elif draft is None:
-            if isinstance(result.payload, dict):
-                draft = result.payload
+        if step.status == 'validate':
+            draft = step.draft
+            violations = {}
+            checked_ids = visible_ids if original.mode == 'live' and (attempt or original.requests is not None) else None
+            gated, warnings = gate_objects(message, draft, index, feedback=violations, visible_ids=checked_ids)
+            patch_error = step.previous_error
+            if patch_error:
+                feedback = {**violations, '': patch_error}
+                yield result, None, [patch_error, *warnings], repair
+            elif violations:
+                feedback = violations
+                yield result, None, warnings, repair
             else:
-                patch_error = f'根节点应为 JSON 对象，收到 {describe_value(result.payload)}。请重出完整 JSON 对象。'
-        else:
-            try:
-                draft = apply_field_patches(draft, result.payload, [path for path in feedback if path])
-            except ValueError as exc:
-                patch_error = str(exc)
-        if draft is None:
-            feedback = {'': patch_error}
-            yield result, None, [patch_error], repair
-            continue
-        violations = {}
-        # Durable live responses carry the request trace; fixture adapters can supply a pre-vetted object.
-        checked_ids = visible_ids if original.mode == 'live' and (attempt or original.requests is not None) else None
-        gated, warnings = gate_objects(message, draft, index, feedback=violations, visible_ids=checked_ids)
-        if patch_error:
-            feedback = {**violations, '': patch_error}
-            yield result, None, [patch_error, *warnings], repair
-        elif violations:
-            feedback = violations
-            yield result, None, warnings, repair
-        else:
-            yield result, gated, warnings, repair
-            return
+                yield result, gated, warnings, repair
+                return
+            response_yielded = True
+            step = session.advance(feedback=feedback)
+            if step.status == 'failed':
+                return
+
+        if step.status == 'repair' and not response_yielded:
+            yield result, None, [step.request.previous_error or result.error], repair
+
+        request = step.request
+        repair = {
+            'attempt': request.attempt,
+            'mode': request.mode,
+            'validation_feedback': request.feedback,
+            'fields': request.allowed_paths,
+            'allowed_remove_paths': request.allowed_remove_paths,
+            'previous_error': request.previous_error,
+        }
+        result = _model_call(model.repair_tag, message, index, original, request.feedback,
+                             draft=request.draft, previous_result=request.previous_result)()
+        attempt = request.attempt
+        step = session.advance(response=result)
 
 
 def prepare_tagger(model, message, index):

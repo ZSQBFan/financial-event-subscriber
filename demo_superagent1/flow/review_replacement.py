@@ -5,6 +5,8 @@ import json
 from copy import deepcopy
 from functools import partial
 
+from fes_shared.llm.repair import RepairSession
+
 from ..config import REPAIR_LIMIT
 from ..output_repair import format_error
 from ..quotes import find_quote
@@ -122,26 +124,46 @@ def resolve_rejection(db, model, ticket, evidence, index, rejection, original_id
             previous = deepcopy(saved[1].payload)
             if not validate_resolution(previous, phase, messages, index, reserved_names):
                 return previous
-        feedback = {}
-        for attempt in range(REPAIR_LIMIT + 1):
+        session = RepairSession(limit=REPAIR_LIMIT, result_key='action', full_response_only=True)
+        request_context = {**base, 'validation_feedback': {}}
+        previous_result = None
+        attempt = 1
+        repair_audit = {}
+        while True:
             guard()
-            result = yield partial(model.resolve_rejected_tag, phase, {**base, 'validation_feedback': feedback})
-            run_id = record_model(db, role, result, repair={'original_model_run_id': original_id,
-                                                           'context_fingerprint': signature, 'attempt': attempt + 1})
+            saved = (_stored_worker_result(db, role, original_id=original_id, repair_attempt=attempt)
+                     if resume else None)
+            if (saved and saved[2].get('context_fingerprint') == signature and
+                    (not saved[1].error or format_error(saved[1].error))):
+                run_id, result, _ = saved
+            else:
+                result = yield partial(model.resolve_rejected_tag, phase, request_context,
+                                        previous_result=previous_result)
+                run_id = record_model(db, role, result, repair={**repair_audit, 'original_model_run_id': original_id,
+                                                               'context_fingerprint': signature, 'attempt': attempt})
             guard()
-            if result.error and not format_error(result.error):
+            step = session.advance(response=result)
+            if step.status == 'validate':
+                draft = step.draft
+                feedback = validate_resolution(draft, phase, messages, index, reserved_names)
+                step = session.advance(feedback=feedback)
+                if step.status == 'complete':
+                    return draft
+            if step.status == 'failed' and step.failure_kind == 'transport':
                 exhausted = (any(row.get('exhausted') for row in result.requests or []) or
                              any(row.get('exhausted') for call in result.tool_calls or [] for row in call.get('requests', [])))
                 raise RejectionResolutionError(result.error, transport=exhausted)
-            draft = deepcopy(result.payload)
-            feedback = ({'': result.error} if result.error else
-                        validate_resolution(draft, phase, messages, index, reserved_names))
-            if not feedback:
-                return draft
-            error = '；'.join(feedback.values())
+            error = '；'.join(session.feedback.values())
             db.conn.execute('UPDATE model_runs SET error=COALESCE(error,?) WHERE id=?', (error, run_id))
             db.conn.commit()
-        raise RejectionResolutionError('替代标签阶段修复次数已用尽：' + error)
+            if step.status == 'failed':
+                raise RejectionResolutionError('替代标签阶段修复次数已用尽：' + error)
+            request = step.request
+            previous_result = request.previous_result
+            request_context = {**base, 'validation_feedback': request.feedback, 'repair_mode': request.mode,
+                               'draft': request.draft, 'allowed_paths': request.allowed_paths}
+            attempt = request.attempt + 1
+            repair_audit = request.metadata()
 
     result = yield from run_phase('lookup', context)
     if result['action'] == 'research':

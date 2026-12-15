@@ -1,6 +1,6 @@
 # SA1 运行说明
 
-SA1 `v0.0.3` 延续分层纯对象索引。对象节点有稳定 ID，目录边描述范围包含。正式挂标保留逐字引文，涨跌、幅度和条件随原文保存。
+已发布 SA1 `v0.0.3` 延续分层纯对象索引。本文同时说明 [Unreleased](../CHANGELOG.md) 的开发行为。对象节点有稳定 ID，目录边描述范围包含。正式挂标保留逐字引文，涨跌、幅度和条件随原文保存。
 
 ## 检查样例包
 
@@ -64,6 +64,17 @@ Tagger、Router、Worker 可分别设置 `--<stage>-model`、`--<stage>-reasonin
 
 各环节共用 `LLM_BASE_URL` 或 `--base-url`。网关按模型分组发放密钥时，可在环境中分别设置 `LLM_TAGGER_API_KEY`、`LLM_ROUTER_API_KEY` 和 `LLM_WORKER_API_KEY`，其余环节继续使用 `LLM_API_KEY`。
 
+下面的命令展示同一次 SA1 回放中 Tagger、Router、Worker 分别使用不同模型和协议的配置方式。环节命令参数覆盖同名环节环境变量，环节环境变量覆盖全局模型参数；接口地址可通过 `LLM_BASE_URL` 或 `--base-url` 共用，密钥从环境变量读取。
+
+```bash
+export LLM_API_KEY='GATEWAY_KEY'
+python3 -B -m scripts.sa1_replay replay --mode live --limit 1 --output "$run_dir/stage-config" \
+  --base-url https://MODEL_GATEWAY/v1 \
+  --tagger-model MODEL_A --tagger-api anthropic-messages --tagger-reasoning-effort low \
+  --router-model MODEL_B --router-api openai-chat --router-reasoning-effort low \
+  --worker-model MODEL_C --worker-api openai-responses --worker-reasoning-effort high
+```
+
 ```bash
 python3 -B -m scripts.sa1_replay replay --mode live --limit 1 --output "$run_dir/mixed" \
   --base-url https://api.savorheart.com/v1 \
@@ -76,13 +87,21 @@ python3 -B -m scripts.sa1_replay replay --mode live --limit 1 --output "$run_dir
 
 配置输出上限后，Anthropic Messages 发送 `max_tokens`，Responses 发送 `max_output_tokens`，Chat Completions 默认发送 `max_completion_tokens`。旧 Chat 网关需要 `max_tokens` 时，可为该环节设置 `--<stage>-chat-output-token-field max_tokens`。未设置输出上限时，两种 OpenAI 协议省略上限字段。Anthropic Messages 则使用同一网关、模型和密钥查询 `GET /v1/models/{model}`。若返回正整数 `max_tokens`，生成请求使用该值。若查询失败或缺少有效上限，SA1 会在创建回放目录和发出生成请求前停止，提示为对应环节传入 `--<stage>-max-output-tokens`。显式配置后跳过查询。
 
-模型请求沿用无客户端超时的行为，工具调用数和轮次也由业务需要决定。每次模型调用及其网络尝试分别记录耗时。断流会按当前模型轮次重试，最多首次请求加三次重连。上游因输出长度停止时，即使收到可解析的 JSON，该响应也会记为不完整。
+SA1 保留旧版网络请求行为，忽略 `LLM_TIMEOUT`，模型请求没有客户端超时。工具调用数和轮次由业务需要决定。每次模型调用及其网络尝试分别记录耗时。断流会按当前模型轮次重试，最多首次请求加三次重连。上游因输出长度停止时，即使收到可解析的 JSON，该响应也会记为不完整。
 
 CLI、回放和 Python 的 `ModelAdapter().tag(...)` 默认都使用 `hierarchical`，按需展开目录或按名称查找对象。传入 `--taxonomy hierarchical-full` 或 Python 参数 `taxonomy='hierarchical-full'` 可全量读取同一目录，用于成本对照。平面打标实验的复现入口见 [历史归档](sa1-legacy-archive.md)。
 
 模型响应优先按裸 JSON 对象解析。若正文恰好是一个带 `json` 标记或无语言标记的 Markdown 代码块，且块内为完整 JSON 对象，SA1 剥除一层围栏后执行相同的字段与业务校验。围栏外带说明、多个块或截断对象仍触发格式错误。原始响应保存在 `model_runs.response_json`，兼容命中记为 `model_runs.params_json` 中的 `output_normalization: markdown_json_fence`。
 
-模型收到可修复的输出错误时，反馈会列出字段路径、实际值和修正依据。Tagger 首次输出有效双空会复查一次，第二次仍为空则进入 `needs_review`。引文优先逐字匹配。句首大小写或等价引号字形不同但能唯一定位时，写入对应原文。数字、符号和词边界参与校验。
+模型收到可修复的输出错误时，反馈会列出字段路径、实际值和修正依据。单次分析中的 JSON 修订保留初始请求、既有 assistant 可见回复与工具往返，每轮向同一对话追加本轮反馈。字段修订、格式重答和结构重写分别说明预期输出。三种协议保留各自的消息和工具块格式，修订轮关闭工具。供应商缓存命中和费用变化需根据实际响应单独测量。
+
+Tagger、Router 与 Worker 的字段修订优先返回 `{"patches":[{"path":"/字段路径","value":"新值"}]}`，每条只含 `path` 和 `value`。允许路径来自本轮 `allowed_paths`，补丁应用后重新执行完整业务校验。整稿回复先与当前草稿逐项比较，只有差异全部落在允许路径内才转换为补丁。删除字段、缩短数组或改动其他路径会反馈具体位置。JSON 解析失败时重答完整对象，Worker 的未知字段需结构重写时按合法字段重答。共享修订器另支持精确的 `allowed_remove_paths` 与 `{"op":"remove","path":"/字段路径"}`，消息树通过该接口授权具体删除，`value: null` 表示写入 JSON null。
+
+连续历史按消息、提案和研究阶段隔离。新消息、目录变化后的重新打标、Tagger 有效双空复查、Worker 新续审或完整重审，以及替代方案的新研究阶段均建立各自的初始请求，之后的格式修订在本次请求链内续聊。Router 同一提案的摘要/详情读取及修订保留连续历史，每个新提案重新开始。
+
+`ModelResult.conversation` 保存 `api`、`system` 和 `messages`。`model_runs.prompt_text` 保存当次请求实际输入，`response_json` 保存该轮结果及对话快照。Worker 恢复检查点时使用保存的对话。较早的检查点可从原 `prompt`、原始响应及已有工具结果恢复可见上下文，缺少原工具 ID 的结果以 `previous_tool_results` 补充。仍有 ID 的未完成工具调用会配上明确的执行错误结果，以便下一轮满足协议配对要求。
+
+Tagger 首次输出有效双空会复查一次，第二次仍为空则进入 `needs_review`。引文优先逐字匹配。句首大小写或等价引号字形不同但能唯一定位时，写入对应原文。数字、符号和词边界参与校验。
 
 Worker 同一轮反馈可同时列出可独立判断的格式与引文错误，并给出已核对的原文摘录。字段修订沿用补丁协议。Worker 回传整稿时，程序将允许路径内的改动转换为补丁并执行完整校验，发现越界改动或删除则反馈对应路径。完整决定含未定义的顶层字段时，仍在三轮预算内要求重写，把有依据的信息归入合法字段。
 
@@ -122,5 +141,7 @@ python3 -B -m demo_superagent1.cli --db "$run_dir/replay/sa1.sqlite" export "$ru
 | [flow/ledger.py](../demo_superagent1/flow/ledger.py)、[flow/tickets.py](../demo_superagent1/flow/tickets.py) | 阶段账本、模型运行记录和工单查询 |
 
 [db.py](../demo_superagent1/db.py) 管 SQLite schema 和兼容迁移，[objects.py](../demo_superagent1/objects.py) 管对象目录及查询，[model.py](../demo_superagent1/model.py) 管模型调用。批量审核函数 `review_batch` 位于 [flow/review.py](../demo_superagent1/flow/review.py)。原有 [pipeline.py](../demo_superagent1/pipeline.py) 和 [durable_pipeline.py](../demo_superagent1/durable_pipeline.py) 保留常用导入路径。
+
+`fes_shared.llm` 提供共享路由解析、三种协议的 HTTP 客户端及结构化输出修订原语。SA1 仍通过 `ModelAdapter` 维护其业务请求流程；`demo_superagent1.output_repair`、`demo_superagent1.conversation`、`demo_superagent1.anthropic_messages` 和 `demo_superagent1.model.ModelResult` 保留为兼容导入入口。共享客户端使用 Python 标准库 HTTP 能力，不要求安装供应商 SDK。
 
 [测试与历史归档索引](README.md)

@@ -17,6 +17,8 @@ def _json(v: Any) -> str:
 def record_model(db: Database, role: str, result: ModelResult, *, repair: dict | None = None) -> str:
     rid = stable_id('run', role, result.prompt, result.elapsed_ms, now())
     response = {'payload': result.payload, 'raw': result.raw, 'result_error': result.error}
+    if result.conversation is not None:
+        response['conversation'] = result.conversation
     if repair is not None:
         response['repair'] = repair
     if result.tool_calls:
@@ -75,6 +77,6 @@ def _stored_worker_result(db: Database, role: str, *, original_id: str | None = 
         result = ModelResult(response.get('payload'), row['mode'], row['model'], row['prompt_text'],
                              row['elapsed_ms'], json.loads(row['usage_json'] or 'null'), response['result_error'],
                              json.loads(row['params_json']), response.get('raw'), response.get('tool_calls'),
-                             response.get('requests'))
+                             response.get('requests'), response.get('conversation'))
         return row['id'], result, metadata
     return None

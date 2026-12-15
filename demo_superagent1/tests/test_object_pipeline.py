@@ -73,18 +73,23 @@ class ObjectPipelineTests(unittest.TestCase):
                         'live', 'fixture', 'patch', 0),
         ])
         requests = []
+        model_results = []
 
         def reply(prompt, context, tools=None, **options):
             requests.append((context, tools))
-            return next(responses)
+            result = next(responses)
+            model_results.append(result)
+            return result
 
         with patch.object(model, 'request', side_effect=reply):
             ingest_message(self.db, message, model)
         self.assertEqual(len(requests), 3)
+        initial_context, initial_tools = requests[0]
+        self.assertEqual({key: initial_context['message'][key] for key in message}, message)
+        self.assertEqual({row['name'] for row in initial_context['root_objects']}, {'Copper', 'Zinc'})
+        self.assertIsNotNone(initial_tools)
+        self.assertIn('Zinc', json.dumps(model_results[0].tool_calls, ensure_ascii=False))
         for context, tools in requests[1:]:
-            self.assertEqual(context['message'], requests[0][0]['message'])
-            self.assertEqual(context['root_objects'], requests[0][0]['root_objects'])
-            self.assertIn('Zinc', json.dumps(context['previous_directory_results']))
             self.assertIsNone(tools)
         self.assertEqual(requests[1][0]['repair_mode'], 'regenerate')
         self.assertEqual(requests[2][0]['repair_mode'], 'fields')

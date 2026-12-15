@@ -1,10 +1,27 @@
 # 变更日志
 
-本文件记录 Financial Event Subscriber 的重要开发变化。目前发布范围为 SA1；采集与 SA2 尚处于设计阶段。每条说明实际改变了什么，以及用户或维护者是否需要调整用法。详细运行方法、实验成绩和旧版复现分别见 [SA1 运行说明](docs/sa1.md)、[评分规范与历史成绩](docs/sa1-tagging-benchmark.md)和[旧版归档](docs/sa1-legacy-archive.md)。
+本文件记录 Financial Event Subscriber 的重要开发变化。目前发布范围包括 SA1、共享模型组件和 Message Tree MVP；采集与 SA2 尚处于设计阶段。每条说明实际改变了什么，以及用户或维护者是否需要调整用法。详细运行方法、实验成绩和旧版复现分别见 [SA1 运行说明](docs/sa1.md)、[评分规范与历史成绩](docs/sa1-tagging-benchmark.md)和[旧版归档](docs/sa1-legacy-archive.md)。
 
 ## [Unreleased]
 
-下一版本的开发变更将在此记录。
+后续开发变化从这里开始记录。
+
+## [v0.0.4] - 2026-12-15
+
+### 新增
+
+- [消息树 MVP](docs/message-tree-mvp.md) 支持原文留存、订阅状态与任务历史查询、到期结果回流和时序样例回放。消息树使用独立的 SQLite 文件，通过持久队列投递至 SA1 收件箱。现有 SA1 命令和数据库无需迁移。
+- 新增 `fes_shared.llm`，集中提供三种模型协议的 HTTP 传输、路由配置解析、对话历史处理及业务无关的 JSON 修订组件。SA1 保留 `demo_superagent1.anthropic_messages`、`demo_superagent1.conversation`、`demo_superagent1.output_repair` 和 `demo_superagent1.model.ModelResult` 等既有导入兼容入口；Message Tree 改由共享 `ModelClient` 发送模型请求。
+
+### 变更
+
+- 消息树新决策的 `evidence` 使用必填 `quote` 和可选 `field`，通过 `fes_shared.quotes` 与 SA1 共享连续原文定位及有限等价匹配。新输出中的 `start`、`end` 作为未知字段反馈并精确删除，历史已存 JSON 继续原样读回。提示词、回放夹具和生成脚本同步采用仅引文格式，日历来源快照保留原始事件时间 `start`。
+- [消息树提示词](docs/message-tree-model.md#prompt-evaluation) 增加已有订阅更新、未来材料提取、仅标题消息和引文修订示例。仅给出日期时提示模型使用当地全天窗口。后续评测重点比较单次合并和并行独立双路，默认调用方式保持不变。
+- 消息树及 SA1 Tagger、Router、Worker 的单次分析内 JSON 修订沿用原始请求与后续轮次组成的连续对话。字段修订优先提交 `patches`，整稿回复逐项核对相对当前草稿的差异，仅接受允许路径内的改动，再执行完整业务校验。消息树使用精确的 `allowed_remove_paths` 授权删除。解析失败时按合法结构重新输出，Worker 继续区分字段修订和结构重写。
+- 连续修订在 Anthropic Messages、OpenAI Chat Completions 和 Responses 中保留对应协议的 assistant 回复、工具调用和工具结果。是否命中供应商缓存及实际 token、费用变化需独立实测，连续对话本身不代表已有缓存收益。
+- Worker 运行记录保存对话快照供检查点恢复使用。新消息、新提案和明确重新发起的分析建立独立请求链，历史失败与原验收记录继续保留。
+- Worker 复用已有标签时默认沿用 Tagger 已提交的消息引文，`citations` 和逐条判断中的 `quote` 可以省略。只有新建、改名、合并、新增别名或需要额外消息依据的特殊判断才补充引文，外部资料要求保持不变。
+- 修订会话由调用方分步驱动，模型请求和业务校验、写入仍由各自应用负责；快照可用于暂停后恢复，不会在恢复时自动重发请求或执行业务操作。
 
 ## [v0.0.3] - 2026-12-13
 
@@ -75,6 +92,7 @@
 - 开发时把重要变更写入 `Unreleased`，注明影响和必要的迁移操作。临时实验与逐条 Git 提交另有记录。
 - 发布时只把本次发布包含的条目移到带版本号和日期的小节，补上发布链接，并把 `Unreleased` 的比较链接更新到新标签。
 
-[Unreleased]: https://github.com/ZSQBFan/financial-event-subscriber/compare/v0.0.3...main
+[Unreleased]: https://github.com/ZSQBFan/financial-event-subscriber/compare/v0.0.4...main
+[v0.0.4]: https://github.com/ZSQBFan/financial-event-subscriber/releases/tag/v0.0.4
 [v0.0.3]: https://github.com/ZSQBFan/financial-event-subscriber/releases/tag/v0.0.3
 [v0.0.2]: https://github.com/ZSQBFan/financial-event-subscriber/releases/tag/v0.0.2
