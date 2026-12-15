@@ -2,16 +2,30 @@
 from __future__ import annotations
 
 import json
+import inspect
 from functools import partial
 from datetime import datetime, timedelta, timezone
 
 from ..config import REPAIR_LIMIT, concluded_ticket_reuse_days
 from ..db import Database, now, stable_id
+from fes_shared.llm.repair import RepairSession
+from fes_shared.llm.repair.patches import apply_repair_response
 from ..model import ModelAdapter
 from ..objects import load_object_index
-from ..output_repair import MISSING, describe_value
+from ..output_repair import MISSING, describe_value, pointer
 from .ledger import _json, audit, record_model
 from .tickets import ticket_detail, ticket_outline
+
+
+def _model_call(method, *args, previous_result=None, **kwargs):
+    """Keep pre-conversation fixture adapters usable without swallowing call errors."""
+    target = getattr(method, 'side_effect', None)
+    target = target if callable(target) else method
+    parameters = inspect.signature(target).parameters.values()
+    if any(parameter.name == 'previous_result' or parameter.kind == parameter.VAR_KEYWORD
+           for parameter in parameters):
+        kwargs['previous_result'] = previous_result
+    return partial(method, *args, **kwargs)
 
 
 def _scope(value):
@@ -143,18 +157,21 @@ def _persist_route(db: Database, mid: str, item: dict, action: str, ticket_id: s
 def _route_proposal(db: Database, mid: str, message: dict, item: dict, model: ModelAdapter):
     days = concluded_ticket_reuse_days()
     inspected = {}
-    corrections = attempt = 0
-    feedback = None
+    session = RepairSession(limit=REPAIR_LIMIT, result_key='action',
+                            apply_response=_apply_route_repair_response)
+    attempt = 0
+    previous_result = None
     while True:
         objects = {node['id']: node for node in load_object_index(db)} if item['kind'] == 'object' else None
         current, actions = _ticket_candidates(db, mid, item, days, objects=objects)
         proposal = {**item, 'parent_context': _suggested_parents(item, objects)} if objects is not None else item
         if not attempt:
             audit(db, mid, 'list_tag_review_tickets', {'kind': item['kind']}, list(current.values()))
+        request = session.request
         inspection = {tid: ([f'inspect_{level}' for level in ('outline', 'detail')
                              if level not in inspected.get(tid, {})]
-                            if not corrections and 'detail' not in inspected.get(tid, {}) else [])
-                      for tid in current}
+                            if request is None and 'detail' not in inspected.get(tid, {}) else [])
+                       for tid in current}
         available = {action for options in inspection.values() for action in options}
         legal = ['new', *(action for action, ids in actions.items() if ids)]
         examples = [{'action': 'new'}]
@@ -171,49 +188,157 @@ def _route_proposal(db: Database, mid: str, message: dict, item: dict, model: Mo
             'attach_candidate_ids': actions['attach'], 'group_candidate_ids': actions['group'],
             'concluded_reuse_window_days': days,
             'legal_actions': [*legal, *sorted(available)], 'final_choice_required': not available,
-            'validation_feedback': f'{feedback}。{choice_hint}' if feedback else None,
+            'validation_feedback': None,
         }
+        if request is not None:
+            context.update(
+                attempt=request.attempt,
+                repair_mode=request.mode,
+                draft=request.draft,
+                allowed_paths=request.allowed_paths,
+                allowed_remove_paths=request.allowed_remove_paths,
+                field_feedback=request.feedback,
+                repair_response_error=request.previous_error,
+                validation_feedback=f'{"；".join(request.feedback.values())}。{choice_hint}',
+                revision_instructions=_route_revision_instructions(request.mode, request.allowed_remove_paths),
+            )
         attempt += 1
-        plan = yield partial(model.plan_proposal, proposal, message, context)
-        model_run = record_model(db, f'proposal-plan:{mid}:{item["name"]}:{attempt}', plan)
-        try:
-            if plan.error:
-                lower = plan.error.lower()
-                kind = ('transport_timeout' if 'timed out' in lower or 'timeout' in lower else
-                        'routing_semantic' if lower.startswith(('invalid model json:', 'empty model response')) else
-                        'routing_request_error')
-                raise RouteError(plan.error, kind)
-            if not isinstance(plan.payload, dict):
-                raise RouteError(f'路由响应根节点应为含 action 的对象，收到 {describe_value(plan.payload)}')
-            payload = plan.payload
-            action, tid = payload.get('action', MISSING), payload.get('ticket_id', MISSING)
-            if action is MISSING:
-                wrong_keys = [f'收到键 {json.dumps(key, ensure_ascii=False)}，值为 {describe_value(payload[key])}'
-                              for key in ('/action', 'final_choice') if key in payload]
-                detail = '。' + '；'.join(wrong_keys) + '。请使用键 "action"' if wrong_keys else ''
-                raise RouteError('/action 缺失' + detail)
-            if action not in context['legal_actions']:
-                raise RouteError(f'/action 收到 {describe_value(action)}，动作不在可选范围')
-            if action != 'new':
-                permitted = actions[action] if action in actions else [
-                    candidate for candidate, options in inspection.items() if action in options]
-                if not isinstance(tid, str) or tid not in permitted:
-                    issue = '/ticket_id 缺失' if tid is MISSING else f'/ticket_id 收到 {describe_value(tid)}'
-                    raise InvalidAttach(f'{issue}，请选择允许执行 {action!r} 的工单 ID：{permitted!r}')
-            if action in ('inspect_outline', 'inspect_detail'):
-                level = action.removeprefix('inspect_')
-                expanded = ticket_outline(db, tid) if level == 'outline' else ticket_detail(db, tid)
-                inspected.setdefault(tid, {})[level] = expanded
-                audit(db, mid, f'get_tag_review_ticket_{level}', {'id': tid, 'proposal': item}, expanded)
-                continue
-            _persist_route(db, mid, item, action, None if action == 'new' else tid, days)
-        except RouteError as exc:
-            if exc.kind != 'routing_semantic':
-                raise
-            if corrections >= REPAIR_LIMIT:
-                raise type(exc)(f'{exc}。{choice_hint}') from exc
-            corrections += 1
-            feedback = str(exc)
+        plan = yield _model_call(model.plan_proposal, proposal, message, context,
+                                 previous_result=request.previous_result if request else previous_result)
+        repair = request.metadata() if request is not None else None
+        step = session.advance(response=plan)
+        previous_result = plan
+        model_run = record_model(db, f'proposal-plan:{mid}:{item["name"]}:{attempt}', plan, repair=repair)
+        if step.status == 'failed':
+            if step.failure_kind == 'budget':
+                raise RouteError(f'{step.error}。{choice_hint}', 'routing_semantic')
+            lower = (step.error or '').lower()
+            kind = 'transport_timeout' if 'timed out' in lower or 'timeout' in lower else 'routing_request_error'
+            raise RouteError(step.error or 'routing model call failed', kind)
+        if step.status == 'repair':
             continue
+
+        payload = step.draft
+        fields = ({'': step.previous_error} if payload is None and step.previous_error else
+                  _route_validation(payload, context, actions, inspection) if payload is not None else {})
+        if step.previous_error and payload is not None and not fields:
+            fields[''] = step.previous_error
+        remove_fields = _route_remove_paths(payload)
+        if fields:
+            allowed_paths = [path for path in fields if path.startswith('/')]
+            if payload is not None and payload.get('action') in ('inspect_outline', 'inspect_detail') \
+                    and '/ticket_id' in fields:
+                # An incomplete inspection has no executable target, so let the
+                # model choose another currently legal route action.
+                allowed_paths.append('/action')
+            repair_step = session.advance(
+                feedback=fields,
+                allowed_paths=allowed_paths,
+                allowed_remove_paths=remove_fields,
+            )
+            if repair_step.status == 'failed':
+                raise RouteError(f'{repair_step.error}。{choice_hint}')
+            continue
+
+        action, tid = payload['action'], payload.get('ticket_id')
+        if action in ('inspect_outline', 'inspect_detail'):
+            level = action.removeprefix('inspect_')
+            expanded = ticket_outline(db, tid) if level == 'outline' else ticket_detail(db, tid)
+            inspected.setdefault(tid, {})[level] = expanded
+            audit(db, mid, f'get_tag_review_ticket_{level}', {'id': tid, 'proposal': item}, expanded)
+            session.advance(feedback={})
+            session = RepairSession(limit=REPAIR_LIMIT, result_key='action',
+                                    apply_response=_apply_route_repair_response)
+            continue
+
+        try:
+            _persist_route(db, mid, item, action, None if action == 'new' else tid, days)
+        except InvalidAttach as exc:
+            refreshed, refreshed_actions = _ticket_candidates(db, mid, item, days, objects=objects)
+            refreshed_inspection = {candidate: inspection.get(candidate, []) for candidate in refreshed}
+            refreshed_legal = ['new', *(name for name, ids in refreshed_actions.items() if ids)]
+            refreshed_available = {name for options in refreshed_inspection.values() for name in options}
+            refreshed_context = {
+                **context,
+                'legal_actions': [*refreshed_legal, *sorted(refreshed_available)],
+                'attach_candidate_ids': refreshed_actions['attach'],
+                'group_candidate_ids': refreshed_actions['group'],
+            }
+            fields = _route_validation(payload, refreshed_context, refreshed_actions, refreshed_inspection)
+            fields.setdefault('/ticket_id', str(exc))
+            repair_step = session.advance(
+                feedback=fields,
+                allowed_paths=[path for path in fields if path.startswith('/')],
+                allowed_remove_paths=_route_remove_paths(payload),
+            )
+            if repair_step.status == 'failed':
+                raise RouteError(f'{repair_step.error}。{choice_hint}', 'routing_semantic') from exc
+            continue
+        session.advance(feedback={})
         audit(db, mid, 'proposal_plan', {'proposal': item, 'candidate_ids': actions['attach'], 'model_run_id': model_run}, payload)
         return
+
+
+def _route_revision_instructions(mode, remove_paths):
+    if mode == 'regenerate':
+        return ('上轮未得到可校验的路由对象。请根据 validation_feedback 重新生成完整 JSON 对象，'
+                '包含合法 action，关联动作还需提供 ticket_id。只输出完整 JSON 对象，不输出 patches。')
+    instructions = (
+        '仅修改 allowed_paths 中指出的路径。字段修订请只输出 '
+        '{"patches":[{"path":"/path","value":...}]}，'
+        '保留其他合法字段原值，不得改 action 以绕过 ticket_id 校验。')
+    if remove_paths:
+        instructions += (
+            ' 仅允许删除 allowed_remove_paths 中列出的路径，删除操作格式为 '
+            '{"patches":[{"path":"/path","op":"remove"}]}，不得包含 value。')
+    return instructions
+
+
+def _apply_route_repair_response(draft, response, allowed_paths, *, result_key, allowed_remove_paths):
+    if isinstance(response, dict) and result_key in response and 'patches' not in response \
+            and 'final_choice' in draft and '/final_choice' in allowed_remove_paths:
+        response = {**response, 'final_choice': draft['final_choice']}
+    updated = apply_repair_response(
+        draft, response, allowed_paths, result_key=result_key,
+        allowed_remove_paths=allowed_remove_paths,
+    )
+    if result_key in updated and '/final_choice' in allowed_remove_paths:
+        updated.pop('final_choice', None)
+    return updated
+
+
+def _route_validation(payload, context, actions, inspection):
+    """Authorize conditional route fields together, preserving unrelated draft data."""
+    fields = {}
+    for key in payload.keys() - {'action', 'ticket_id', 'reason'}:
+        location = pointer(key)
+        fields[location] = (f'{location} 是多余字段，请删除或放入合法字段。'
+                             '路线响应只保留 action、ticket_id、reason')
+    action, tid = payload.get('action', MISSING), payload.get('ticket_id', MISSING)
+    if action is MISSING:
+        wrong_keys = [f'收到键 {json.dumps(key, ensure_ascii=False)}，值为 {describe_value(payload[key])}'
+                      for key in ('/action', 'final_choice') if key in payload]
+        detail = '。' + '；'.join(wrong_keys) + '。请使用键 "action"' if wrong_keys else ''
+        fields['/action'] = f'{json.dumps("/action")} 缺失' + detail
+    elif not isinstance(action, str) or action not in context['legal_actions']:
+        fields['/action'] = f'/action 收到 {describe_value(action)}，动作不在可选范围'
+    if '/action' in fields:
+        if tid is not MISSING or any(actions.values()):
+            fields['/ticket_id'] = '/ticket_id 与 /action 联动；关联动作填写对应名单的 ID，new 可填写 null'
+    elif action != 'new':
+        permitted = actions[action] if action in actions else [
+            candidate for candidate, options in inspection.items() if action in options]
+        if not isinstance(tid, str) or tid not in permitted:
+            issue = '/ticket_id 缺失' if tid is MISSING else f'/ticket_id 收到 {describe_value(tid)}'
+            fields['/ticket_id'] = f'{issue}，请选择允许执行 {action!r} 的工单 ID：{permitted!r}'
+    elif tid is not MISSING and tid is not None:
+        fields['/ticket_id'] = f'/ticket_id 收到 {describe_value(tid)}，new 动作应填写 null 或省略此字段'
+    return fields
+
+
+def _route_remove_paths(payload):
+    """Return only malformed top-level fields that a route repair may remove."""
+    if not isinstance(payload, dict):
+        return []
+    return [pointer(key) for key in payload
+            if key not in {'action', 'ticket_id', 'reason'}]

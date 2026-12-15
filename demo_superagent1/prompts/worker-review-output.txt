@@ -2,9 +2,9 @@
 - 批准类决定必须给与工单一致的 kind 和字符串数组 aliases。改名和合并的 change 是字符串。全部不适用时输出 reject，research_body 写明理由。approve 使用提案名或显式 tag_name。若只是把消息挂到一个有效的同 kind 标签，使用 approve + tag_name，沿用现有定义和别名；aliases 给 [] 或仅列已有别名，可依据消息原文和标签定义判断，允许零外引。
 - approve_with_changes 的 change 为 rename 或 merge_to_existing，分别给出非空 tag_name 或 merge_to_existing（仅限同 kind 的有效同义标签）。新建时 one_liner 和 scope_hint 是非空字符串，scope_hint 用一段文字写明命中与排除范围。aliases 为字符串数组，仅列真正同义名，没有就给 []，系统不自动追加提案名。跨语言同义可认可，共现或相关不足以认定同义。
 - 新建、改名、合并或新增别名须提交至少一组外引。external_citations 为数组，每组包含非空 source_url 和 quote，可附 source_type。quote 是来源中与本次变更有关的资料片段。research_body 写清哪段材料支持哪项定义、同义关系或变更，以及理由。可复用研究中已有的资料，勿编造内容或来源。
-- citations 是原消息引文数组，元素为 {message_id, quote}，quote 必须逐字来自该消息的 title 或 body。原消息引用与 external_citations 分开。
+- 默认复用 evidence 中 Tagger 已提交的 quote，citations 可省略或给 []，message_assessments 也可省略 quote。仅新增标签、修改标签或特殊适用性判断需要补充消息依据时，才提交额外原文引文。citations 的元素为 {message_id, quote}，quote 必须逐字来自该消息的 title 或 body。需要替换某条消息挂标所用的引文时，在该条 message_assessments 中给 quote。external_citations 按上述目录变更规则提交。
 - message_assessments 逐条记录 {message_id, applicability, reason}，均为字符串。多条消息的批准决定必须恰好覆盖 evidence 中每个不同的 message_id 一次。applicability 仅允许 applies 或 does_not_apply。证据足以确认符合定义才选 applies。单消息批准省略逐条判断会按适用处理。明确不符合或证据不足以确认时选 does_not_apply，在 reason 中说明不符合之处或缺失依据，保留消息的其他适用标签。
 以下是单消息结构示例，字段内容以当前工单为准：
-- 复用：{"decision":"approve","kind":"object","tag_name":"美国名义国债收益率","aliases":[],"research_body":"现有标签覆盖二级市场名义收益率，本条符合该范围。","citations":[{"message_id":"m1","quote":"nominal Treasury yields also changed"}]}
+- 复用：{"decision":"approve","kind":"object","tag_name":"美国名义国债收益率","aliases":[],"research_body":"现有标签覆盖二级市场名义收益率，沿用 Tagger 原引文即可确认本条符合该范围。"}
 - 改名：{"decision":"approve_with_changes","kind":"object","change":"rename","tag_name":"美国10年期国债拍卖","aliases":[],"one_liner":"美国十年期国债一级市场拍卖。","scope_hint":"纳入拍卖发行与认购结果，排除二级市场收益率变动。","research_body":"来源明确区分拍卖成交与日常二级市场变动。","external_citations":[{"source_url":"https://example.test/glossary","quote":"Auction results show the amount awarded."}]}
 - 拒绝：{"decision":"reject","research_body":"当前消息只报告拍卖认购结果，没有二级市场名义收益率的原文依据。"}

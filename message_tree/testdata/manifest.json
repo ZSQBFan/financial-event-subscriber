@@ -1,0 +1,81 @@
+{
+  "classification_counts": {
+    "derived_synthetic": 3,
+    "engineering_synthetic": 21,
+    "real": 6
+  },
+  "counts": {
+    "development_scenarios": 13,
+    "holdout_scenarios": 8,
+    "processor_input_messages": 27,
+    "scenarios": 21,
+    "task_result_records": 6
+  },
+  "generation": "scripts/message_tree_fixtures.py",
+  "gold_isolation": {
+    "expected_file": "<split>/expected.jsonl",
+    "physically_separate_from_processor_messages": true,
+    "processor_may_read_expected": false,
+    "split_unit": "scenario event chain"
+  },
+  "package": "message-tree-replay-fixtures",
+  "processor_contract": {
+    "excludes": [
+      "scenarios.json",
+      "task_results.jsonl before inject_tool_result",
+      "processor_stubs.jsonl outside fixture-stub mode",
+      "expected.jsonl",
+      "provenance.jsonl"
+    ],
+    "inputs": [
+      "messages.jsonl current message",
+      "active subscriptions",
+      "deterministic now"
+    ],
+    "method": "analyze(message, active_subscriptions, now)"
+  },
+  "processor_stubs": {
+    "file": "<split>/processor_stubs.jsonl",
+    "mode": "fixture_stub_not_model_result",
+    "one_decision_per_input_and_task_returned_message": true
+  },
+  "schema_version": 1,
+  "source_archives": {
+    "calendar": {
+      "event_count": 354,
+      "excluded_fields": [
+        "calendar_event_id",
+        "account identifiers",
+        "sync metadata"
+      ],
+      "file_entries": 89,
+      "name": "market-calendar-dsh-migration-20261210-200730.zip",
+      "selected_event_indexes": [
+        322,
+        352,
+        353
+      ],
+      "sha256": "3cdf96c1e07730597898352cf58b1cfd75f112e3f1fcbbb4ee9c839fe6b7ae1f"
+    },
+    "news": {
+      "actual_item_count": 1163,
+      "declared_item_count_sum": 1161,
+      "file_entries": 121,
+      "item_count_mismatches": [
+        {
+          "actual": 10,
+          "declared": 9,
+          "member": "2026-09-02-1900.json"
+        },
+        {
+          "actual": 10,
+          "declared": 9,
+          "member": "2026-09-09-1900.json"
+        }
+      ],
+      "name": "飞书每日新闻_2026-08-09至2026-12-12.zip",
+      "sha256": "b43a3c764edb2880ae173aea8fa9c521305ad840c98606743d99d1ec2477b232"
+    }
+  },
+  "task_result_release": "A task result is eligible only after its scenario inject_tool_result event; result messages are persisted and pass through unified ingest."
+}

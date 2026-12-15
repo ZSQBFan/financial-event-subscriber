@@ -1,0 +1,329 @@
+[
+  {
+    "description": "A service shutdown date without a retrievable announcement target creates no subscription.",
+    "events": [
+      {
+        "at": "2026-11-05T19:00:00+08:00",
+        "type": "advance_clock"
+      },
+      {
+        "at": "2026-11-05T19:00:00+08:00",
+        "message_id": "news_conductor",
+        "type": "inject_external_message"
+      }
+    ],
+    "initial_now": "2026-11-05T09:00:00+08:00",
+    "message_ids": [
+      "news_conductor"
+    ],
+    "scenario_id": "dev-real-conductor-no-target",
+    "split": "development",
+    "task_result_ids": []
+  },
+  {
+    "description": "A month-only launch forecast has no concrete retrieval date.",
+    "events": [
+      {
+        "at": "2026-11-05T19:00:00+08:00",
+        "type": "advance_clock"
+      },
+      {
+        "at": "2026-11-05T19:00:00+08:00",
+        "message_id": "news_nothing",
+        "type": "inject_external_message"
+      }
+    ],
+    "initial_now": "2026-11-05T09:00:00+08:00",
+    "message_ids": [
+      "news_nothing"
+    ],
+    "scenario_id": "dev-unspecified-nothing-date",
+    "split": "development",
+    "task_result_ids": []
+  },
+  {
+    "description": "Two independent title/body records discuss results around the same date.",
+    "events": [
+      {
+        "at": "2026-11-04T19:00:00+08:00",
+        "type": "advance_clock"
+      },
+      {
+        "at": "2026-11-04T19:00:00+08:00",
+        "message_id": "news_amd",
+        "type": "inject_external_message"
+      },
+      {
+        "at": "2026-11-04T19:00:00+08:00",
+        "message_id": "news_smci",
+        "type": "inject_external_message"
+      }
+    ],
+    "initial_now": "2026-11-03T20:00:00-08:00",
+    "message_ids": [
+      "news_amd",
+      "news_smci"
+    ],
+    "scenario_id": "dev-retrospective-earnings-window",
+    "split": "development",
+    "task_result_ids": []
+  },
+  {
+    "description": "A redacted calendar ledger-derived message carries a precise primary-source release time.",
+    "events": [
+      {
+        "at": "2026-11-11T07:00:00+08:00",
+        "message_id": "calendar_tsmc",
+        "type": "inject_external_message"
+      }
+    ],
+    "initial_now": "2026-11-11T07:00:00+08:00",
+    "message_ids": [
+      "calendar_tsmc"
+    ],
+    "scenario_id": "dev-calendar-derived-tsmc-december",
+    "split": "development",
+    "task_result_ids": []
+  },
+  {
+    "description": "A second source-backed TSMC release is isolated in its own scenario chain.",
+    "events": [
+      {
+        "at": "2026-12-09T07:00:00+08:00",
+        "message_id": "calendar_tsmc_jan",
+        "type": "inject_external_message"
+      }
+    ],
+    "initial_now": "2026-12-09T07:00:00+08:00",
+    "message_ids": [
+      "calendar_tsmc_jan"
+    ],
+    "scenario_id": "dev-calendar-derived-tsmc-january",
+    "split": "development",
+    "task_result_ids": []
+  },
+  {
+    "description": "Distinct acquisitions create separate subscriptions even when their targets overlap.",
+    "events": [
+      {
+        "at": "2027-02-01T09:00:00+08:00",
+        "message_id": "same_a",
+        "type": "inject_external_message"
+      },
+      {
+        "at": "2027-02-01T09:00:00+08:00",
+        "message_id": "same_b",
+        "type": "inject_external_message"
+      },
+      {
+        "at": "2027-02-18T09:00:00+08:00",
+        "type": "advance_clock"
+      },
+      {
+        "at": "2027-02-18T09:00:00+08:00",
+        "message_id": "annual_report",
+        "type": "inject_external_message"
+      }
+    ],
+    "initial_now": "2027-02-01T09:00:00+08:00",
+    "message_ids": [
+      "same_a",
+      "same_b",
+      "annual_report"
+    ],
+    "scenario_id": "dev-independent-same-target",
+    "split": "development",
+    "task_result_ids": []
+  },
+  {
+    "description": "An explicit new date updates the existing scheduled target.",
+    "events": [
+      {
+        "at": "2027-02-01T10:00:00+08:00",
+        "type": "advance_clock"
+      },
+      {
+        "at": "2027-02-01T10:00:00+08:00",
+        "message_id": "investor_day",
+        "type": "inject_external_message"
+      },
+      {
+        "at": "2027-02-20T10:00:00+08:00",
+        "type": "advance_clock"
+      },
+      {
+        "at": "2027-02-20T10:00:00+08:00",
+        "message_id": "investor_day_moved",
+        "type": "inject_external_message"
+      }
+    ],
+    "initial_now": "2027-02-01T09:00:00+08:00",
+    "message_ids": [
+      "investor_day",
+      "investor_day_moved"
+    ],
+    "scenario_id": "dev-reschedule-explicit-date",
+    "split": "development",
+    "task_result_ids": []
+  },
+  {
+    "description": "An explicit cancellation closes the matching target.",
+    "events": [
+      {
+        "at": "2027-02-01T10:00:00+08:00",
+        "type": "advance_clock"
+      },
+      {
+        "at": "2027-02-01T10:00:00+08:00",
+        "message_id": "investor_day",
+        "type": "inject_external_message"
+      },
+      {
+        "at": "2027-03-01T10:00:00+08:00",
+        "type": "advance_clock"
+      },
+      {
+        "at": "2027-03-01T10:00:00+08:00",
+        "message_id": "investor_day_cancel",
+        "type": "inject_external_message"
+      }
+    ],
+    "initial_now": "2027-02-01T09:00:00+08:00",
+    "message_ids": [
+      "investor_day",
+      "investor_day_cancel"
+    ],
+    "scenario_id": "dev-cancel-explicit-target",
+    "split": "development",
+    "task_result_ids": []
+  },
+  {
+    "description": "A delay without a replacement time must not invent a schedule.",
+    "events": [
+      {
+        "at": "2027-02-28T10:00:00+08:00",
+        "type": "advance_clock"
+      },
+      {
+        "at": "2027-02-28T10:00:00+08:00",
+        "message_id": "product_plan",
+        "type": "inject_external_message"
+      },
+      {
+        "at": "2027-03-01T10:00:00+08:00",
+        "type": "advance_clock"
+      },
+      {
+        "at": "2027-03-01T10:00:00+08:00",
+        "message_id": "date_unspecified",
+        "type": "inject_external_message"
+      }
+    ],
+    "initial_now": "2027-02-28T09:00:00+08:00",
+    "message_ids": [
+      "product_plan",
+      "date_unspecified"
+    ],
+    "scenario_id": "dev-delay-without-new-time",
+    "split": "development",
+    "task_result_ids": []
+  },
+  {
+    "description": "A vague future product plan remains a no-subscription case.",
+    "events": [
+      {
+        "at": "2027-03-02T10:00:00+08:00",
+        "message_id": "no_date_product",
+        "type": "inject_external_message"
+      }
+    ],
+    "initial_now": "2027-03-02T10:00:00+08:00",
+    "message_ids": [
+      "no_date_product"
+    ],
+    "scenario_id": "dev-no-date-boundary",
+    "split": "development",
+    "task_result_ids": []
+  },
+  {
+    "description": "A date range creates a bounded retrieval window and partial result is ingested.",
+    "events": [
+      {
+        "at": "2027-04-01T09:00:00+08:00",
+        "message_id": "market_report",
+        "type": "inject_external_message"
+      },
+      {
+        "at": "2027-05-05T09:00:00+08:00",
+        "type": "advance_clock"
+      },
+      {
+        "at": "2027-05-05T09:00:00+08:00",
+        "task_result_id": "partial-report",
+        "type": "inject_tool_result"
+      },
+      {
+        "at": "2027-05-05T09:00:00+08:00",
+        "type": "run_due_tasks"
+      }
+    ],
+    "initial_now": "2027-04-01T09:00:00+08:00",
+    "message_ids": [
+      "market_report"
+    ],
+    "scenario_id": "dev-window-with-partial-result",
+    "split": "development",
+    "task_result_ids": [
+      "partial-report"
+    ]
+  },
+  {
+    "description": "A retrieval tool error remains an execution error, not business failure.",
+    "events": [
+      {
+        "at": "2027-06-01T09:00:00+08:00",
+        "message_id": "tool_error_plan",
+        "type": "inject_external_message"
+      },
+      {
+        "at": "2027-06-02T09:00:00+08:00",
+        "type": "advance_clock"
+      },
+      {
+        "at": "2027-06-02T09:00:00+08:00",
+        "task_result_id": "g-page-error",
+        "type": "inject_tool_result"
+      },
+      {
+        "at": "2027-06-02T09:00:00+08:00",
+        "type": "run_due_tasks"
+      }
+    ],
+    "initial_now": "2027-06-01T09:00:00+08:00",
+    "message_ids": [
+      "tool_error_plan"
+    ],
+    "scenario_id": "dev-tool-error-is-not-fail",
+    "split": "development",
+    "task_result_ids": [
+      "g-page-error"
+    ]
+  },
+  {
+    "description": "A title-only real news record is retained without fabricated body text.",
+    "events": [
+      {
+        "at": "2026-12-12T19:00:00+08:00",
+        "message_id": "news_macau",
+        "type": "inject_external_message"
+      }
+    ],
+    "initial_now": "2026-12-12T19:00:00+08:00",
+    "message_ids": [
+      "news_macau"
+    ],
+    "scenario_id": "dev-title-only-macau",
+    "split": "development",
+    "task_result_ids": []
+  }
+]

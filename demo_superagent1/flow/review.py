@@ -9,6 +9,8 @@ from functools import partial
 from time import monotonic
 from uuid import uuid4
 
+from fes_shared.llm.repair import RepairSession
+
 from ..config import REPAIR_LIMIT, review_concurrency, review_retries
 from ..db import Database, now
 from ..model import ModelAdapter, ModelResult
@@ -131,61 +133,51 @@ def _review_tickets(db, model, tickets, *, prepared, write_guard, incremental=Fa
                 return (yield from apply_candidate(revised, result))
 
         try:
-            draft = original.payload if isinstance(original.payload, dict) else None
-            candidate = original
-            patch_error = None
-            rewrite_source = None
-            for attempt in range(REPAIR_LIMIT + 1):
-                try:
-                    if patch_error:
-                        raise patch_error
-                    result_item = yield from apply_or_supplement(candidate)
-                    break
-                except WorkerFormatError as exc:
-                    if incremental:
-                        raise
-                    db.conn.execute('UPDATE model_runs SET error=COALESCE(error,?) WHERE id=?',
-                                    ('worker validation: ' + str(exc), rid))
-                    db.conn.commit()
-                    if attempt == REPAIR_LIMIT:
-                        raise
-                    feedback = exc.feedback if patch_error is None else {**feedback, '': str(exc)}
-                    if isinstance(exc, WorkerRewriteRequired) and rewrite_source is None:
-                        rewrite_source = candidate.payload
-                    repair_mode = ('rewrite' if rewrite_source is not None else
-                                   'fields' if draft is not None else 'regenerate')
-                    repair_fields = [path for path in feedback if path] if repair_mode != 'rewrite' else []
-                    repair_audit = {'original_model_run_id': original_id, 'mode': repair_mode, 'fields': repair_fields,
-                                    'attempt': attempt + 1, 'validation_feedback': feedback}
-                    saved = (_stored_worker_result(db, role + ':format-repair', original_id=original_id,
-                                                   repair_attempt=attempt + 1) if resume else None)
-                    if (saved and saved[2].get('mode') == repair_mode and
-                            (not saved[1].error or _format_error(saved[1].error))):
-                        repair_id, repaired, _ = saved
+            session = RepairSession(limit=REPAIR_LIMIT, result_key='decision')
+            step = session.advance(response=original)
+            last_issue = None
+            while True:
+                if step.status == 'failed':
+                    if step.failure_kind == 'transport':
+                        raise ValueError(step.error)
+                    raise last_issue or WorkerFormatError(step.error)
+                if step.status == 'validate':
+                    try:
+                        if step.previous_error:
+                            raise WorkerFormatError(step.previous_error, session.feedback)
+                        candidate = replace(session.previous_result, payload=step.draft, error=None)
+                        result_item = yield from apply_or_supplement(candidate)
+                    except WorkerFormatError as exc:
+                        if incremental:
+                            raise
+                        last_issue = exc
+                        db.conn.execute('UPDATE model_runs SET error=COALESCE(error,?) WHERE id=?',
+                                        ('worker validation: ' + str(exc), rid))
+                        db.conn.commit()
+                        step = session.advance(feedback=exc.feedback, rewrite=isinstance(exc, WorkerRewriteRequired))
                     else:
-                        repaired = yield partial(model.repair_review, dict(ticket), detail['evidence'], index,
-                                                 original, feedback,
-                                                 draft=rewrite_source if repair_mode == 'rewrite' else draft,
-                                                 rewrite=repair_mode == 'rewrite')
-                        repair_id = record_model(db, role + ':format-repair', repaired, repair=repair_audit)
-                    rid, current = repair_id, repaired
-                    write_guard()
-                    review_research.extend(web_research(repaired.tool_calls))
-                    patch_error = None
-                    if repaired.error and not _format_error(repaired.error):
-                        raise ValueError(repaired.error)
-                    if draft is None or repair_mode == 'rewrite':
-                        if isinstance(repaired.payload, dict) and not repaired.error:
-                            draft = repaired.payload
-                        candidate = repaired
-                    else:
-                        try:
-                            if repaired.error:
-                                raise ValueError(repaired.error)
-                            draft = apply_repair_response(draft, repaired.payload, repair_fields)
-                        except ValueError as error:
-                            patch_error = WorkerFormatError(str(error))
-                        candidate = replace(repaired, payload=draft, error=None)
+                        session.advance(feedback={})
+                        break
+                if step.status != 'repair':
+                    continue
+                request = step.request
+                repair_mode = request.mode
+                repair_fields = request.allowed_paths if repair_mode == 'fields' else []
+                repair_audit = {**request.metadata(), 'original_model_run_id': original_id, 'fields': repair_fields}
+                saved = (_stored_worker_result(db, role + ':format-repair', original_id=original_id,
+                                               repair_attempt=request.attempt) if resume else None)
+                if (saved and saved[2].get('mode') == repair_mode and
+                        (not saved[1].error or _format_error(saved[1].error))):
+                    repair_id, repaired, _ = saved
+                else:
+                    repaired = yield partial(model.repair_review, dict(ticket), detail['evidence'], index,
+                                              original, request.feedback, draft=request.draft,
+                                              rewrite=repair_mode == 'rewrite', previous_result=request.previous_result)
+                    repair_id = record_model(db, role + ':format-repair', repaired, repair=repair_audit)
+                rid, current = repair_id, repaired
+                write_guard()
+                review_research.extend(web_research(repaired.tool_calls))
+                step = session.advance(response=repaired)
             result_item.update(model_run_id=rid)
             if repair_id:
                 result_item.update(original_model_run_id=original_id, repair_mode=repair_mode, repair_fields=repair_fields)
@@ -532,45 +524,35 @@ class ReviewCoordinator:
                       incremental=True, continuation_repairs=repairs)
 
     def _repair_continuation(self, reader, snapshot, summary, context, original):
-        draft = None
+        session = RepairSession(limit=REPAIR_LIMIT, result_key='action', sticky_rewrite=False,
+                                apply_response=lambda draft, response, paths, **_: (
+                                    _apply_continuation_patches(draft, response, paths)))
         repairs = []
-        response = original
-        mode = 'regenerate'
-        for attempt in range(REPAIR_LIMIT + 1):
-            if response.error and not _format_error(response.error):
-                return None, tuple(repairs), response.error
-            feedback = {}
-            try:
-                if response.error:
-                    raise ValueError(response.error)
-                if mode == 'fields':
-                    draft = _apply_continuation_patches(draft, response.payload, allowed_paths)
-                elif isinstance(response.payload, dict):
-                    draft = response.payload
-                else:
-                    raise ValueError(f'根节点应为 JSON 对象，收到 {describe_value(response.payload)}。请重出完整 JSON 对象。')
-            except ValueError as exc:
-                feedback[''] = str(exc)
-
-            rewrite = mode == 'rewrite' and bool(feedback)
-            if draft is not None:
+        step = session.advance(response=original)
+        while True:
+            if step.status == 'failed':
+                prefix = 'continuation ' if step.failure_kind == 'budget' else ''
+                return None, tuple(repairs), prefix + step.error
+            if step.status == 'validate':
+                feedback, rewrite = {}, False
                 try:
-                    _check_continuation_fields(draft, reader, snapshot)
+                    _check_continuation_fields(step.draft, reader, snapshot)
                 except InvalidContinuation as exc:
                     return None, tuple(repairs), str(exc)
                 except WorkerFormatError as exc:
-                    feedback.update(exc.feedback)
-                    rewrite |= isinstance(exc, WorkerRewriteRequired)
-            if not feedback:
-                return draft, tuple(repairs), None
-            if attempt == REPAIR_LIMIT:
-                return None, tuple(repairs), 'continuation repair budget exhausted: ' + '；'.join(feedback.values())
-            mode = ('rewrite' if rewrite else 'fields' if draft is not None else 'regenerate')
-            allowed_paths = [path for path in feedback if path] if mode == 'fields' else []
-            response = self.model.repair_continuation(summary, snapshot.detail['evidence'], context, original, feedback,
-                                                      draft=draft, mode=mode)
-            repairs.append((response, {'attempt': attempt + 1, 'mode': mode, 'fields': allowed_paths,
-                                       'validation_feedback': feedback}))
+                    feedback = exc.feedback
+                    rewrite = isinstance(exc, WorkerRewriteRequired)
+                step = session.advance(feedback=feedback, rewrite=rewrite)
+                if step.status == 'complete':
+                    return step.draft, tuple(repairs), None
+            if step.status != 'repair':
+                continue
+            request = step.request
+            response = self.model.repair_continuation(summary, snapshot.detail['evidence'], context, original,
+                                                      request.feedback, draft=request.draft, mode=request.mode,
+                                                      previous_result=request.previous_result)
+            repairs.append((response, request.metadata()))
+            step = session.advance(response=response)
 
     def prepare_serial(self, claim: Claim, previous: Review | None = None, *, fallback: Review | None = None) -> Review:
         # File readers have a separate connection even during re-review. For an

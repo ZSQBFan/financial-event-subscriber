@@ -7,11 +7,18 @@
 | 环节 | 输入与产出 | 状态 |
 | --- | --- | --- |
 | 采集 | A 订阅公告与日历，B 按观察名单搜索，C 从配置的信源独立发现。各模块统一输出消息，可独立替换与调度。 | 设计，现有 A/B/C 为合成夹具 |
+| [消息树](message-tree-mvp.md) | 保存每次获取的原文，独立投递至 SA1，匹配活跃订阅，安排明确时间的后续获取任务。任务结果回到同一入口。 | 单机 SQLite MVP，支持离线时序回放 |
 | Superagent-1 | 对消息打标，路由新标签提名，由 `tag_review` Worker 审核，生成交接载荷。 | Python、SQLite、JSONL MVP |
 | Superagent-2 | 读取交接、原文和相关断言，判断证据关系，决定追加、开单或丢弃。 | 设计，现有本地回执桩 |
 | 研究与治理 | Worker 查证工单，记录证据、未决问题和断言变更。异步执行标签体检与断言矛盾扫描。 | 设计 |
 
 架构选用自建运行时，以支持逐消息处理、独立 Worker 上下文和一条消息对应多个标签工单。DSH 的 WorkerSlots、持久化和提示词组织可作工程参考。选型原稿保存在本地归档 `archive/2026-11-24-doc-consolidation/DECISION-2026-11-18.md`。
+
+## 共享模型组件
+
+`fes_shared.llm` 承载可跨应用复用的模型路由解析、HTTP/协议传输、对话历史整理、JSON 字段补丁和修订会话状态机。SA1 的 `ModelAdapter` 负责将共享组件接入 Tagger、Router 和 Worker 的请求、工具及阶段配置；Message Tree 直接使用共享 `ModelClient`，并自行执行消息树决策校验和持久化。共享修订器仅推进响应与反馈状态，不调用模型、不验证业务规则，也不写业务数据库。调用方在每轮 `validate` 结果后执行自己的校验，再把反馈提交给会话。
+
+应用外部仍可从 `demo_superagent1.output_repair` 使用 SA1 字段校验兼容入口，从 `demo_superagent1.conversation` 导入对话辅助函数，从 `demo_superagent1.anthropic_messages` 导入 Anthropic Messages 辅助函数，并继续从 `demo_superagent1.model` 导入 `ModelResult`。新共享实现位于 `fes_shared.llm`，无需安装供应商 SDK。
 
 ## 消息与标签
 

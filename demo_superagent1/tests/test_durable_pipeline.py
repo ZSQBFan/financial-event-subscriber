@@ -343,7 +343,11 @@ class DurablePipelineTests(unittest.TestCase):
                 correction = contexts[-1]
                 self.assertEqual(correction['repair_mode'], 'fields')
                 self.assertEqual(correction['draft'], draft)
-                self.assertEqual(correction['previous_decision'], original)
+                # Repairs receive the immediately preceding ModelResult.  The
+                # original decision remains in that result's conversation for
+                # live transports and is not duplicated into the repair user
+                # context.
+                self.assertEqual(correction['_previous_result'].payload, draft)
                 self.assertCountEqual(correction['allowed_paths'], ['/decision', '/action'])
                 self.assertIn('收到 null', correction['validation_feedback']['/decision'])
                 self.assertNotIn('full_tag_index', correction)
@@ -415,7 +419,9 @@ class DurablePipelineTests(unittest.TestCase):
             contexts = []
 
             def reply(prompt, context, **options):
-                contexts.append(context)
+                captured = dict(context)
+                captured['_previous_result'] = options.get('previous_result')
+                contexts.append(captured)
                 payload, error = next(replies)
                 return ModelResult(payload, 'live', 'fixture', prompt, 0, usage={'total_tokens': 10}, error=error)
 

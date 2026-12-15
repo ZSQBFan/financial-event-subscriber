@@ -1,0 +1,206 @@
+[
+  {
+    "description": "Secondary-source probable event carries explicit uncertainty in source evidence.",
+    "events": [
+      {
+        "at": "2026-12-09T07:00:00+08:00",
+        "message_id": "calendar_asml",
+        "type": "inject_external_message"
+      }
+    ],
+    "initial_now": "2026-12-09T07:00:00+08:00",
+    "message_ids": [
+      "calendar_asml"
+    ],
+    "scenario_id": "holdout-calendar-probable",
+    "split": "holdout",
+    "task_result_ids": []
+  },
+  {
+    "description": "A due task returns a message that fulfills its target and creates a later scheduled target.",
+    "events": [
+      {
+        "at": "2027-06-01T08:00:00+08:00",
+        "message_id": "cascade_plan",
+        "type": "inject_external_message"
+      },
+      {
+        "at": "2027-06-05T09:00:00+08:00",
+        "type": "advance_clock"
+      },
+      {
+        "at": "2027-06-05T09:00:00+08:00",
+        "task_result_id": "cascade-report",
+        "type": "inject_tool_result"
+      },
+      {
+        "at": "2027-06-05T09:00:00+08:00",
+        "type": "run_due_tasks"
+      },
+      {
+        "at": "2027-06-15T10:00:00+08:00",
+        "type": "advance_clock"
+      },
+      {
+        "at": "2027-06-15T10:00:00+08:00",
+        "task_result_id": "cascade-call",
+        "type": "inject_tool_result"
+      },
+      {
+        "at": "2027-06-15T10:00:00+08:00",
+        "type": "run_due_tasks"
+      }
+    ],
+    "initial_now": "2027-06-01T08:00:00+08:00",
+    "message_ids": [
+      "cascade_plan"
+    ],
+    "scenario_id": "holdout-successful-retrieval-creates-next-target",
+    "split": "holdout",
+    "task_result_ids": [
+      "cascade-report",
+      "cascade-call"
+    ]
+  },
+  {
+    "description": "An industry event date without company participation is a near-match boundary.",
+    "events": [
+      {
+        "at": "2027-06-01T09:00:00+08:00",
+        "message_id": "near_match",
+        "type": "inject_external_message"
+      }
+    ],
+    "initial_now": "2027-06-01T09:00:00+08:00",
+    "message_ids": [
+      "near_match"
+    ],
+    "scenario_id": "holdout-unrelated-near-match",
+    "split": "holdout",
+    "task_result_ids": []
+  },
+  {
+    "description": "One message schedules two distinct targets with separate dates.",
+    "events": [
+      {
+        "at": "2027-07-01T09:00:00+08:00",
+        "message_id": "multi_target",
+        "type": "inject_external_message"
+      }
+    ],
+    "initial_now": "2027-07-01T09:00:00+08:00",
+    "message_ids": [
+      "multi_target"
+    ],
+    "scenario_id": "holdout-multi-target-message",
+    "split": "holdout",
+    "task_result_ids": []
+  },
+  {
+    "description": "Only complete empty retrievals through the window deadline can produce terminal failure.",
+    "events": [
+      {
+        "at": "2027-08-01T09:00:00+08:00",
+        "message_id": "window_expired",
+        "type": "inject_external_message"
+      },
+      {
+        "at": "2027-09-01T00:00:00+08:00",
+        "type": "advance_clock"
+      },
+      {
+        "at": "2027-09-01T00:00:00+08:00",
+        "task_result_id": "window-empty-open",
+        "type": "inject_tool_result"
+      },
+      {
+        "at": "2027-09-01T00:00:00+08:00",
+        "type": "run_due_tasks"
+      },
+      {
+        "at": "2027-09-03T23:59:59+08:00",
+        "type": "advance_clock"
+      },
+      {
+        "at": "2027-09-03T23:59:59+08:00",
+        "task_result_id": "window-empty-deadline",
+        "type": "inject_tool_result"
+      },
+      {
+        "at": "2027-09-03T23:59:59+08:00",
+        "type": "run_due_tasks"
+      }
+    ],
+    "initial_now": "2027-08-01T09:00:00+08:00",
+    "message_ids": [
+      "window_expired"
+    ],
+    "scenario_id": "holdout-complete-empty-after-window",
+    "split": "holdout",
+    "task_result_ids": [
+      "window-empty-open",
+      "window-empty-deadline"
+    ]
+  },
+  {
+    "description": "Equal P-company report text acquired under distinct IDs remains separate message objects.",
+    "events": [
+      {
+        "at": "2027-04-18T09:00:00+08:00",
+        "message_id": "annual_report_holdout_copy",
+        "type": "inject_external_message"
+      },
+      {
+        "at": "2027-04-18T09:05:00+08:00",
+        "type": "advance_clock"
+      },
+      {
+        "at": "2027-04-18T09:05:00+08:00",
+        "message_id": "same_content_copy",
+        "type": "inject_external_message"
+      }
+    ],
+    "initial_now": "2027-04-18T09:00:00+08:00",
+    "message_ids": [
+      "annual_report_holdout_copy",
+      "same_content_copy"
+    ],
+    "scenario_id": "holdout-identical-content-distinct-acquisition",
+    "split": "holdout",
+    "task_result_ids": []
+  },
+  {
+    "description": "An industry-wide summit does not imply an entity-specific target match.",
+    "events": [
+      {
+        "at": "2027-09-01T09:00:00+08:00",
+        "message_id": "outside_target",
+        "type": "inject_external_message"
+      }
+    ],
+    "initial_now": "2027-09-01T09:00:00+08:00",
+    "message_ids": [
+      "outside_target"
+    ],
+    "scenario_id": "holdout-no-implicit-company-match",
+    "split": "holdout",
+    "task_result_ids": []
+  },
+  {
+    "description": "A title-only real item carries an explicit date range but no body text.",
+    "events": [
+      {
+        "at": "2026-09-19T19:00:00+08:00",
+        "message_id": "news_canton",
+        "type": "inject_external_message"
+      }
+    ],
+    "initial_now": "2026-09-19T19:00:00+08:00",
+    "message_ids": [
+      "news_canton"
+    ],
+    "scenario_id": "holdout-source-canton-dates",
+    "split": "holdout",
+    "task_result_ids": []
+  }
+]

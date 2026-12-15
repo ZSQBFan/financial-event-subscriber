@@ -1,87 +1,10 @@
-"""Anthropic Messages wire format and model metadata."""
-from __future__ import annotations
+"""Compatibility exports for the shared Anthropic Messages transport."""
+from fes_shared.llm.providers.anthropic_messages import (
+    TransportInterrupted,
+    api_base,
+    headers,
+    model_output_limit,
+    read_stream,
+)
 
-from http.client import HTTPException
-import json
-import urllib.error
-import urllib.parse
-import urllib.request
-
-from .tools import TransportInterrupted, is_retryable_transport
-
-
-def api_base(base_url: str) -> str:
-    base = base_url.rstrip('/')
-    return base if urllib.parse.urlsplit(base).path else base + '/v1'
-
-
-def headers(key: str) -> dict[str, str]:
-    return {'x-api-key': key, 'anthropic-version': '2023-06-01'}
-
-
-def model_output_limit(base_url: str, model: str, key: str) -> int:
-    url = f'{api_base(base_url)}/models/{urllib.parse.quote(model, safe="")}'
-    try:
-        request = urllib.request.Request(url, headers=headers(key))
-        with urllib.request.urlopen(request, timeout=10) as response:
-            data = json.load(response)
-    except urllib.error.HTTPError as exc:
-        with exc:
-            raise ValueError(f'model metadata returned HTTP {exc.code}') from None
-    except (HTTPException, OSError, ValueError) as exc:
-        raise ValueError(f'model metadata unavailable ({type(exc).__name__})') from None
-    limit = data.get('max_tokens') if isinstance(data, dict) else None
-    if type(limit) is not int or limit < 1:
-        raise ValueError('model metadata has no positive integer max_tokens')
-    return limit
-
-
-def read_stream(fragments):
-    message = {}
-    blocks = {}
-    tool_inputs = {}
-    usage = {}
-    delta_fields = {'text_delta': 'text', 'thinking_delta': 'thinking', 'signature_delta': 'signature'}
-    try:
-        for fragment in fragments:
-            event = json.loads(fragment)
-            event_type = event.get('type')
-            if event_type == 'message_start':
-                message = event['message']
-                usage.update(message.get('usage') or {})
-            elif event_type == 'content_block_start':
-                blocks[event['index']] = event['content_block']
-            elif event_type == 'content_block_delta':
-                index = event['index']
-                delta = event['delta']
-                delta_type = delta.get('type')
-                if delta_type == 'input_json_delta':
-                    tool_inputs.setdefault(index, []).append(delta['partial_json'])
-                elif delta_type in delta_fields:
-                    field = delta_fields[delta_type]
-                    block = blocks[index]
-                    block[field] = block.get(field, '') + delta[field]
-            elif event_type == 'message_delta':
-                message.update(event['delta'])
-                usage.update(event.get('usage') or {})
-            elif event_type == 'message_stop':
-                if not message.get('stop_reason'):
-                    break
-                if message['stop_reason'] == 'tool_use':
-                    for index, pieces in tool_inputs.items():
-                        blocks[index]['input'] = json.loads(''.join(pieces))
-                message['content'] = [blocks[index] for index in sorted(blocks)]
-                message['usage'] = usage
-                return message, None, usage or None
-            elif event_type == 'error':
-                error = event.get('error') or {}
-                detail = f'Anthropic stream failed: {error}'
-                if error.get('type') in ('api_error', 'overloaded_error', 'rate_limit_error'):
-                    raise TransportInterrupted(detail, message, usage or None)
-                return message, detail, usage or None
-    except (HTTPException, OSError, ValueError) as exc:
-        detail = f'Anthropic stream failed: {exc}'
-        if is_retryable_transport(exc):
-            raise TransportInterrupted(detail, message, usage or None) from exc
-        return message, detail, usage or None
-    raise TransportInterrupted('Anthropic stream ended without a complete message_stop', message, usage or None)
+__all__ = ['TransportInterrupted', 'api_base', 'headers', 'model_output_limit', 'read_stream']

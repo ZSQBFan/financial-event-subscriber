@@ -49,6 +49,31 @@ class TransportRetryTests(unittest.TestCase):
         self.assertEqual(result.params['tool_concurrency'], 2)
         self.assertEqual(result.payload, {'ok': True})
 
+    def test_stage_route_keeps_preflight_and_immediate_url_and_key_paired(self):
+        os.environ.update(LLM_TAGGER_BASE_URL='https://stage.example.test/v1',
+                          LLM_TAGGER_API_KEY='stage-key')
+        model = ModelAdapter('live', api='openai-chat', model='fixture-model',
+                             base_url='https://explicit.example.test/v1')
+        with patch('urllib.request.urlopen', return_value=self.chat_response()) as http:
+            model.prepare_model_settings(stages=('tagger',))
+            prepared = model._prepared_routes['tagger']
+            self.assertEqual(prepared[1:], ('https://stage.example.test/v1', 'stage-key'))
+            model.request('Return JSON', {'fixture': 1}, stage='tagger')
+        self.assertEqual(http.call_args.args[0].full_url,
+                         'https://stage.example.test/v1/chat/completions')
+
+        immediate = ModelAdapter('live', api='openai-chat', model='fixture-model',
+                                 base_url='https://explicit.example.test/v1')
+        with patch('urllib.request.urlopen', return_value=self.chat_response()) as http:
+            immediate.request('Return JSON', {'fixture': 1}, stage='tagger')
+        self.assertEqual(http.call_args.args[0].full_url,
+                         'https://stage.example.test/v1/chat/completions')
+
+    def test_missing_live_model_keeps_legacy_empty_model_setting(self):
+        os.environ.pop('LLM_MODEL', None)
+        model = ModelAdapter('live')
+        self.assertEqual(model.model_settings()['model'], '')
+
     def test_concurrent_stages_keep_protocol_model_effort_and_credentials_per_request(self):
         os.environ.update(LLM_ROUTER_MODEL='flash', LLM_WORKER_REASONING_EFFORT='high',
                           LLM_TAGGER_API_KEY='tagger-key')

@@ -118,8 +118,8 @@ def model_overrides(args):
               for stage in MODEL_STAGES}
     return dict(model=args.model, base_url=args.base_url, api=args.api,
                 reasoning_effort=args.reasoning_effort, tool_concurrency=args.tool_concurrency,
-                stage_overrides=stages, max_output_tokens=getattr(args, 'max_output_tokens', None),
-                chat_output_token_field=getattr(args, 'chat_output_token_field', None))
+                 stage_overrides=stages, max_output_tokens=getattr(args, 'max_output_tokens', None),
+                 chat_output_token_field=getattr(args, 'chat_output_token_field', None))
 
 
 def add_scheduler_arguments(parser):
