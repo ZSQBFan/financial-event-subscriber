@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from message_tree.model import LLMProcessor, ProcessingError, validate_decision
+from message_tree.contracts import validate_decision as validate_v1_decision
 
 
 class QueueAdapter:
@@ -88,6 +89,93 @@ class LocalModelServer:
 
 
 class LLMProcessorTests(unittest.TestCase):
+    def test_discovery_uses_only_source_and_business_time(self):
+        candidate = {
+            "target_description": "获取年度报告",
+            "scheduled_at": "2027-03-15T09:00:00+08:00",
+            "evidence": {"quote": "将于2027年3月15日发布年度报告。"},
+        }
+        adapter = QueueAdapter([{"schema_version": 1, "matches": [], "subscriptions": [candidate]}])
+        processor = LLMProcessor(adapter=adapter)
+        message = {"id": "m-discovery", "title": "公告", "body": "将于2027年3月15日发布年度报告。"}
+        traces = []
+
+        result = processor.discover(message, "2026-12-14T18:00:00+08:00", trace_sink=traces.append)
+
+        self.assertEqual(result, [candidate])
+        self.assertEqual(adapter.calls[0][1], {
+            "message": message,
+            "now": "2026-12-14T18:00:00+08:00",
+        })
+        self.assertNotIn("active_subscriptions", adapter.calls[0][1])
+        self.assertEqual(traces[0]["stage"], "discovery")
+
+    def test_matching_receives_discovery_candidates_and_returns_absorption_context(self):
+        candidate = {
+            "target_description": "AMD 第四季度财报",
+            "scheduled_at": "2027-02-05T09:00:00+08:00",
+            "evidence": {"quote": "财报将于2月5日发布"},
+        }
+        independent = {
+            "target_description": "AMD 第四季度业绩电话会",
+            "scheduled_at": "2027-02-06T09:00:00+08:00",
+            "evidence": {"quote": "2月6日举行电话会"},
+        }
+        active = [{"subscription_id": "S123", "status": "pending",
+                   "target_description": "AMD 第四季度财报", "scheduled_at": "2027-02-01T09:00:00+08:00"}]
+        message = {"id": "m-match", "body": "AMD 财报将于2月5日发布，2月6日举行电话会"}
+        model_decision = {"schema_version": 1, "matches": [{
+            "subscription_id": "S123", "action": "delayed",
+            "scheduled_at": "2027-02-05T09:00:00+08:00",
+            "evidence": {"quote": "财报将于2月5日发布"},
+        }], "absorbed_candidates": [{"candidate_id": "D1", "subscription_id": "S123"}]}
+        decision = {"schema_version": 1, "matches": model_decision["matches"],
+                    "subscriptions": [independent]}
+        adapter = QueueAdapter([model_decision])
+        processor = LLMProcessor(adapter=adapter)
+        traces = []
+
+        result, context = processor.match(message, active, "2026-12-14T18:00:00+08:00",
+                                          [candidate, independent], trace_sink=traces.append)
+
+        self.assertEqual(result, decision)
+        self.assertIsNotNone(context)
+        self.assertEqual(adapter.calls[0][1], {
+            "message": message,
+            "active_subscriptions": active,
+            "now": "2026-12-14T18:00:00+08:00",
+            "candidates": [{**candidate, "candidate_id": "D1"}, {**independent, "candidate_id": "D2"}],
+        })
+        self.assertNotIn("candidate_id", candidate)
+        self.assertNotIn("candidate_id", independent)
+        self.assertEqual(traces[0]["stage"], "matching")
+
+    def test_five_match_actions_accept_schedules_only_for_advanced_and_delayed(self):
+        message = {"body": "The report date was confirmed."}
+        cases = [("fulfilled", False), ("cancelled", False), ("advanced", False),
+                 ("advanced", True), ("delayed", False), ("delayed", True), ("unchanged", False)]
+        active = [{"subscription_id": f"S{i}", "status": "pending"} for i in range(len(cases))]
+        matches = []
+        for index, (action, with_schedule) in enumerate(cases):
+            match = {"subscription_id": f"S{index}", "action": action,
+                     "evidence": {"quote": "report date was confirmed"}}
+            if with_schedule:
+                match["scheduled_at"] = "2027-03-15T09:00:00+08:00"
+            matches.append(match)
+        decision = {"schema_version": 1, "matches": matches, "subscriptions": []}
+
+        now = "2026-12-14T18:00:00+08:00"
+        self.assertEqual(validate_decision(decision, message, active, now), [])
+        self.assertEqual(validate_v1_decision(message, active, decision, now), decision)
+        for action in ("fulfilled", "cancelled", "unchanged", "rescheduled"):
+            with self.subTest(action=action):
+                invalid = {**decision, "matches": [{**matches[3], "action": action}]}
+                issues = validate_decision(invalid, message, active, now)
+                expected = "invalid_action" if action == "rescheduled" else "schedule_not_allowed"
+                self.assertIn(expected, [issue["category"] for issue in issues])
+                with self.assertRaises(ValueError):
+                    validate_v1_decision(message, active, invalid, now)
+
     def test_analyze_returns_valid_decision_with_only_current_inputs(self):
         body = "本公告宣布，将于2027年3月15日发布年度报告。"
         quote = body[body.index("将于"):]
@@ -100,21 +188,22 @@ class LLMProcessorTests(unittest.TestCase):
                 "evidence": {"quote": quote},
             }],
         }
-        adapter = QueueAdapter([payload])
+        adapter = QueueAdapter([payload, {"schema_version": 1, "matches": [], "absorbed_candidates": []}])
         processor = LLMProcessor(adapter=adapter)
         message = {"id": "m-1", "title": "公告", "body": body}
         active = [{"subscription_id": "s-1", "status": "pending", "target_description": "获取报告"}]
 
-        decision = processor.analyze(message, active, "2026-12-14T18:00:00+08:00")
+        traces = []
+        decision = processor.analyze(message, active, "2026-12-14T18:00:00+08:00", trace_sink=traces.append)
 
         self.assertEqual(decision, payload)
-        self.assertEqual(adapter.calls[0][1], {
-            "message": message,
-            "active_subscriptions": active,
-            "now": "2026-12-14T18:00:00+08:00",
-        })
-        self.assertNotIn("gold", repr(adapter.calls[0][1]).lower())
-        self.assertIsNone(adapter.calls[0][2]["stage"])
+        source = {"message": message, "now": "2026-12-14T18:00:00+08:00"}
+        self.assertEqual(adapter.calls[0][1], source)
+        self.assertEqual(adapter.calls[1][1], {**source, "active_subscriptions": active,
+            "candidates": [{**payload["subscriptions"][0], "candidate_id": "D1"}]})
+        self.assertEqual([call[2]["stage"] for call in adapter.calls], ["discovery", "matching"])
+        self.assertEqual([trace["stage"] for trace in traces], ["discovery", "matching"])
+        self.assertIsNone(adapter.calls[1][2].get("previous_result"))
 
     def test_unknown_subscription_is_repaired_and_trace_preserves_first_response(self):
         body = "公司将于2027年3月15日发布年度报告。"
@@ -123,18 +212,18 @@ class LLMProcessorTests(unittest.TestCase):
         invalid = {
             "schema_version": 1,
             "matches": [{"subscription_id": "invented", "action": "fulfilled", "evidence": evidence}],
-            "subscriptions": [],
+            "absorbed_candidates": [],
         }
-        repaired = {"schema_version": 1, "matches": [], "subscriptions": []}
+        repaired = {"schema_version": 1, "matches": [], "absorbed_candidates": []}
         adapter = QueueAdapter([invalid, repaired])
         traces = []
         processor = LLMProcessor(adapter=adapter)
         message = {"id": "m-2", "body": body}
         active = [{"subscription_id": "s-1", "status": "pending"}]
 
-        result = processor.analyze(message, active, "2026-12-14T18:00:00+08:00", trace_sink=traces.append)
+        result, _ = processor.match(message, active, "2026-12-14T18:00:00+08:00", [], trace_sink=traces.append)
 
-        self.assertEqual(result, repaired)
+        self.assertEqual(result, {"schema_version": 1, "matches": [], "subscriptions": []})
         self.assertEqual(len(adapter.calls), 2)
         repair_context = adapter.calls[1][1]
         self.assertEqual(repair_context["validation_errors"][0]["path"], "/matches/0/subscription_id")
@@ -149,21 +238,22 @@ class LLMProcessorTests(unittest.TestCase):
         message = {"title": "公告", "body": "公告将于2027年3月15日发布。"}
         evidence = {"quote": "将于2027年3月15日"}
         first = {"schema_version": 1, "matches": [{"subscription_id": [], "action": [],
-                "evidence": evidence}], "subscriptions": []}
+                "evidence": evidence}], "absorbed_candidates": []}
         second = {"schema_version": 1, "matches": [{"subscription_id": "ghost", "action": "fulfilled",
-                 "evidence": evidence}], "subscriptions": []}
-        fixed = {"schema_version": 1, "matches": [], "subscriptions": []}
+                 "evidence": evidence}], "absorbed_candidates": []}
+        fixed = {"schema_version": 1, "matches": [], "absorbed_candidates": []}
         adapter = QueueAdapter([first, second, fixed])
         processor = LLMProcessor(adapter=adapter)
 
-        result = processor.analyze(message, [{"subscription_id": "s1", "status": "pending"}],
-                                   "2026-12-14T18:00:00+08:00")
+        result, _ = processor.match(message, [{"subscription_id": "s1", "status": "pending"}],
+                                    "2026-12-14T18:00:00+08:00", [])
 
-        self.assertEqual(result, fixed)
+        self.assertEqual(result, {"schema_version": 1, "matches": [], "subscriptions": []})
         self.assertIs(adapter.calls[1][2]["previous_result"], adapter.calls[0][3])
         self.assertIs(adapter.calls[2][2]["previous_result"], adapter.calls[1][3])
-        self.assertIn("# Output schema", adapter.calls[1][0])
-        self.assertIn("# Repair", adapter.calls[1][1]["repair_instructions"])
+        self.assertEqual([call[2]["stage"] for call in adapter.calls], ["matching"] * 3)
+        self.assertIn("absorbed_candidates", adapter.calls[1][0])
+        self.assertTrue(adapter.calls[1][1]["repair_instructions"].strip())
 
     def test_invalid_json_is_repaired_and_raw_response_is_traced(self):
         raw = {"text": "{invalid json"}
@@ -181,13 +271,13 @@ class LLMProcessorTests(unittest.TestCase):
 
     def test_repair_exhaustion_preserves_error_lineage(self):
         invalid = {"schema_version": 1, "matches": [{"subscription_id": "ghost", "action": "fulfilled",
-                   "evidence": {"quote": "消息"}}], "subscriptions": []}
+                   "evidence": {"quote": "消息"}}], "absorbed_candidates": []}
         traces = []
         processor = LLMProcessor(adapter=QueueAdapter([invalid]), repair_attempts=0)
 
         with self.assertRaises(ProcessingError) as raised:
-            processor.analyze({"body": "消息"}, [{"subscription_id": "s1", "status": "pending"}],
-                              "2026-12-14T18:00:00+08:00", trace_sink=traces.append)
+            processor.match({"body": "消息"}, [{"subscription_id": "s1", "status": "pending"}],
+                            "2026-12-14T18:00:00+08:00", [], trace_sink=traces.append)
 
         self.assertEqual(raised.exception.error_type, "DecisionValidationError")
         self.assertEqual(len(raised.exception.lineage), 1)

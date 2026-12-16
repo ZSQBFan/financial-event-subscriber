@@ -19,8 +19,12 @@ class _Analysis:
     snapshot: dict
     future: Future | None = None
     traced: bool = False
-    finished: bool = False
     trace_error: Exception | None = None
+    retries: int = 0
+    stage: str = 'analyze'
+    candidates: list | None = None
+    previous_result: object = None
+    changes: dict | None = None
 
 
 _FINISHED = object()
@@ -75,7 +79,8 @@ class MessageTreeService:
         try:
             snapshot = self.store.analysis_input(message, now)
             run_id = self.store.start_analysis(message_id, snapshot, now)
-            job = _Analysis(run_id, snapshot)
+            split = callable(getattr(self.processor, 'discover', None)) and callable(getattr(self.processor, 'match', None))
+            job = _Analysis(run_id, snapshot, stage='discover' if split else 'analyze')
             if submit is not None:
                 submit(job)
             return job
@@ -89,7 +94,8 @@ class MessageTreeService:
         self.store.record_analysis_error(message_id, error, now)
 
     def _analyze(self, job, slot, trace_sink):
-        parameters = inspect.signature(self.processor.analyze).parameters
+        method = getattr(self.processor, job.stage)
+        parameters = inspect.signature(method).parameters
         kwargs = {}
         if 'trace_sink' in parameters:
             kwargs['trace_sink'] = trace_sink
@@ -99,87 +105,125 @@ class MessageTreeService:
         # A legacy processor has no request boundary, so bound its entire call.
         with slot if slot is not None else nullcontext():
             data = job.snapshot
-            return self.processor.analyze(data['message'], data['active_subscriptions'], data['now'], **kwargs)
+            if job.stage == 'discover':
+                return method(data['message'], data['now'], **kwargs)
+            if job.stage == 'match':
+                return method(data['message'], data['active_subscriptions'], data['now'], job.candidates,
+                              previous_result=job.previous_result, changes=job.changes, **kwargs)
+            return method(data['message'], data['active_subscriptions'], data['now'], **kwargs)
 
     def _trace(self, job, trace):
         self.store.append_analysis_trace(job.run_id, trace)
         job.traced = True
 
-    def _result(self, job, events):
-        if job.future is None:
-            return self._analyze(job, None, lambda trace: self._trace(job, trace))
-        # Flush all workers' diagnostics while waiting for this FIFO head. Each
-        # completion marker follows its traces, including on a processor error.
-        while not job.finished:
-            owner, trace = events.get()
-            if trace is _FINISHED:
-                owner.finished = True
-            else:
-                try:
-                    self._trace(owner, trace)
-                except Exception as error:
-                    owner.trace_error = error
-        # The future's callback holds the job, including its subscription snapshot.
-        future, job.future = job.future, None
-        if job.trace_error is not None:
-            raise job.trace_error
-        return future.result()
-
-    def _complete(self, message_id, job, max_snapshot_retries, submit=None, events=None):
-        while isinstance(job, _Analysis):
-            now = job.snapshot['now']
-            try:
-                decision = self._result(job, events)
-                try:
-                    return self.store.apply_decision(message_id, decision, now, run_id=job.run_id)
-                except SnapshotConflictError as error:
-                    if not max_snapshot_retries:
-                        raise
-                    self.store.finish_analysis(job.run_id, now, error=error, stale=True)
-            except Exception as error:
-                lineage = getattr(error, 'lineage', None)
-                if lineage and not job.traced:
-                    self.store.append_analysis_trace(job.run_id, lineage)
-                self._fail(message_id, job.run_id, now, error)
-                raise
-            max_snapshot_retries -= 1
-            job = self._prepare(message_id, now, submit)
-        return job
-
     def analyze_message(self, message_id, *, now=None, max_snapshot_retries=3):
         _validate_options(max_snapshot_retries=max_snapshot_retries)
         with self._analysis_lock():
-            job = self._prepare(message_id, timestamp(now))
-            return self._complete(message_id, job, max_snapshot_retries)
+            result = self._process([message_id], now, 1, 1, max_snapshot_retries)[0]
+        if isinstance(result, Exception):
+            raise result
+        return result
 
     def process_pending(self, *, now=None, concurrency=4, window=8, max_snapshot_retries=3):
-        """Analyze up to 100 pending messages and commit in acquisition order."""
+        """Analyze up to 100 pending messages and commit each completed result."""
         _validate_options(concurrency, window, max_snapshot_retries)
+        with self._analysis_lock():
+            return self._process(self.store.pending_analysis_ids(), now, concurrency, window,
+                                 max_snapshot_retries, batch=True)
+
+    def _process(self, message_ids, now, concurrency, window, max_snapshot_retries, batch=False):
         slot = BoundedSemaphore(concurrency)
-        results, jobs = [], deque()
+        results, jobs = [], {}
+        pending = deque(message_ids)
         events = SimpleQueue()
 
         def submit(job):
-            job.future = pool.submit(self._analyze, job, slot, lambda trace: events.put((job, deepcopy(trace))))
+            sink = (lambda trace: events.put((job, deepcopy(trace)))) if batch else (lambda trace: self._trace(job, trace))
+            if pool is None:
+                job.future = Future()
+                try:
+                    job.future.set_result(self._analyze(job, slot, sink))
+                except BaseException as error:
+                    job.future.set_exception(error)
+            else:
+                job.future = pool.submit(self._analyze, job, slot, sink)
             job.future.add_done_callback(lambda _: events.put((job, _FINISHED)))
 
-        with self._analysis_lock(), ThreadPoolExecutor(max_workers=window) as pool:
-            pending = deque(self.store.pending_analysis_ids())
+        def error_result(mid, error):
+            return {'message_id': mid, 'error': f'{type(error).__name__}: {error}'} if batch else error
+
+        with ThreadPoolExecutor(max_workers=window) if batch else nullcontext() as pool:
             while pending or jobs:
                 while pending and len(jobs) < window:
                     mid = pending.popleft()
                     try:
                         job = self._prepare(mid, timestamp(now), submit)
                     except Exception as error:
-                        job = error
-                    jobs.append((mid, job))
-                mid, job = jobs.popleft()
+                        results.append(error_result(mid, error))
+                        continue
+                    if isinstance(job, dict):
+                        results.append(job)
+                    else:
+                        jobs[mid] = job
+                if not jobs:
+                    continue
+                job, trace = events.get()
+                if trace is not _FINISHED:
+                    try:
+                        self._trace(job, trace)
+                    except Exception as error:
+                        job.trace_error = error
+                    continue
+                mid = job.snapshot['message']['id']
+                future, job.future = job.future, None
                 try:
-                    if isinstance(job, Exception):
-                        raise job
-                    results.append(self._complete(mid, job, max_snapshot_retries, submit, events))
+                    if job.trace_error is not None:
+                        raise job.trace_error
+                    value = future.result()
+                    if job.stage == 'discover':
+                        job.candidates = value
+                        job.snapshot = self.store.analysis_input(self.store.get_message(mid), job.snapshot['now'])
+                        self.store.set_analysis_input(job.run_id, job.snapshot)
+                        job.stage = 'match'
+                        if job.snapshot['active_subscriptions']:
+                            submit(job)
+                            continue
+                        decision = {'schema_version': 1, 'matches': [], 'subscriptions': job.candidates}
+                    elif job.stage == 'match':
+                        decision, job.previous_result = value
+                    else:
+                        decision = value
+                    try:
+                        result = self.store.apply_decision(mid, decision, job.snapshot['now'], run_id=job.run_id)
+                    except SnapshotConflictError as error:
+                        if job.retries >= max_snapshot_retries:
+                            raise
+                        self.store.finish_analysis(job.run_id, job.snapshot['now'], error=error, stale=True)
+                        try:
+                            retry = self._prepare(mid, job.snapshot['now'])
+                        except Exception as preparation_error:
+                            results.append(error_result(mid, preparation_error))
+                            del jobs[mid]
+                            continue
+                        retry.retries = job.retries + 1
+                        if job.stage == 'match':
+                            from .domain import subscription_changes
+                            retry.stage, retry.candidates = 'match', job.candidates
+                            retry.previous_result = job.previous_result
+                            retry.changes = subscription_changes(job.snapshot['active_subscriptions'],
+                                                                 retry.snapshot['active_subscriptions'])
+                        job = retry
+                        jobs[mid] = retry
+                        submit(retry)
+                        continue
+                    results.append(result)
                 except Exception as error:
-                    results.append({'message_id': mid, 'error': f'{type(error).__name__}: {error}'})
+                    lineage = getattr(error, 'lineage', None)
+                    if lineage and not job.traced:
+                        self.store.append_analysis_trace(job.run_id, lineage)
+                    self._fail(mid, job.run_id, job.snapshot['now'], error)
+                    results.append(error_result(mid, error))
+                del jobs[mid]
         return results
 
     def retry_analysis(self, message_id, *, now=None):

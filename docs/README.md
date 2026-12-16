@@ -2,7 +2,7 @@
 
 - 日常开发从 [项目 README](../README.md) 和 [SA1 运行说明](sa1.md) 开始。
 - 第一版消息树的设计讨论、订阅生命周期和 MVP 参考，见 [归档的设计讨论记录](archive/message-tree/design-discussion.md)。
-- 消息树的当前入口与回放见 [运行说明](message-tree-mvp.md)，结构化判断、仅引文证据、模型配置与修订见 [模型说明](message-tree-model.md)，持久化和 Python 接口见 [契约](message-tree-contracts.md)。
+- 消息树的当前入口、新订阅发现（discovery）→ 已有订阅匹配（matching）两阶段、完成即提交和历史补匹配边界见 [运行说明](message-tree-mvp.md)，五类动作、候选吸收、仅引文证据、模型配置与增量续审见 [模型说明](message-tree-model.md)，持久化和 Python 接口见 [契约](message-tree-contracts.md)。
 - 消息树样例的来源与隔离规则见 [夹具说明](message-tree-fixtures.md)，历史 MVP 验收结果见 [归档的初版验收报告](archive/message-tree/acceptance-2026-12-14.md)。
 - 软件发布和未发布的开发变化见 [变更日志](../CHANGELOG.md)。
 - 确认实际样例包及清单格式，见 [夹具说明](../demo_superagent1/testdata/README.md)。
@@ -53,16 +53,18 @@ python3 -B -m unittest discover -s tests
 | [message_tree_replay.py](../scripts/message_tree_replay.py) | 从消息树 CLI 同等入口运行独立场景回放 |
 | [message_tree_fixtures.py](../scripts/message_tree_fixtures.py) | 构建与校验消息树时序样例包 |
 | [消息树 test_model.py](../message_tree/tests/test_model.py) | 验证模型配置、三协议 HTTP、字段反馈、引文和修订耗尽 |
+| [test_discovery_matching.py](../message_tree/tests/test_discovery_matching.py) | 验证独立 discovery/matching 输入、候选编号及未吸收候选合并 |
 | [test_tree_field_repair.py](../message_tree/tests/test_tree_field_repair.py) | 验证字段增改与精确删除、关联证据/时间字段授权、整稿差异及 regenerate |
 | [test_quote_evidence.py](../message_tree/tests/test_quote_evidence.py) | 验证 quote-only 证据、标题/正文定位、有限等价、旧字段精确删除和历史 JSON 读回 |
 | [消息树 test_shared_intake.py](../message_tree/tests/test_shared_intake.py) | 验证 Message Tree 使用共享修订会话保留草稿并传递字段反馈 |
 | [消息树 test_repair_acceptance.py](../message_tree/tests/test_repair_acceptance.py) | 独立验证三协议完整前缀、连续修订、整稿限制和新消息隔离 |
 | [test_core.py](../message_tree/tests/test_core.py) | 验证原文持久化、决策原子性、获取独立性与订阅状态 |
+| [test_discovery_store.py](../message_tree/tests/test_discovery_store.py) | 验证订阅增量、五类动作、时间任务变更、无变动关系和旧状态兼容 |
 | [test_scheduler.py](../message_tree/tests/test_scheduler.py) | 验证到期执行、窗口、获取错误、部分结果与重启恢复 |
 | [test_delivery.py](../message_tree/tests/test_delivery.py) | 验证持久投递和 SA1 接收幂等 |
 | [test_mt_compatibility.py](../tests/test_mt_compatibility.py) | 验证消息树独立投递、共享收件箱初始化和 SA1 实际消费 |
-| [test_fifo.py](../message_tree/tests/test_fifo.py) | 验证消息树按入库顺序提交和订阅快照冲突处理 |
-| [test_parallel_acceptance.py](../message_tree/tests/test_parallel_acceptance.py) | 通过 CLI 和本地 HTTP 验证在途请求上限、待处理窗口和提交顺序 |
+| [test_fifo.py](../message_tree/tests/test_fifo.py) | 验证消息树完成即提交、发现阶段后读取最新清单及增量续审，沿用历史文件名 |
+| [test_parallel_acceptance.py](../message_tree/tests/test_parallel_acceptance.py) | 通过 CLI 和本地 HTTP 验证在途请求上限、待处理窗口、乱序提交及增量续审 |
 | [消息树 test_cli.py](../message_tree/tests/test_cli.py) | 验证 CLI 入口、分析修订及消息树查询 |
 | [消息树 test_replay.py](../message_tree/tests/test_replay.py) | 验证时序回放、评分输入隔离及报告 |
 | [消息树 test_fixtures.py](../message_tree/tests/test_fixtures.py) | 验证 development/holdout 样例、来源和预期数据 |

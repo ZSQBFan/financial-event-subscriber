@@ -6,10 +6,13 @@
 
 ### 新增
 
-- [消息树批量分析](docs/message-tree-mvp.md#batch-analysis) `process` 每批最多处理 100 条待分析消息，并行调用模型，按入库顺序提交。`--concurrency` 默认限制 4 个在途模型请求，`--window` 默认允许 8 条已领取但尚未按序处理完的消息。提交前若可见订阅发生变化，每条消息默认最多重算 3 次（`--max-snapshot-retries`），与模型输出修订分别计数。耗尽后记录错误并保留 `pending`，后续消息继续处理，可用 `retry MESSAGE_ID` 单独重试。
+- [消息树批量分析](docs/message-tree-mvp.md#batch-analysis) `process` 每批最多处理 100 条待分析消息，跨消息并行、完成即提交。`--concurrency` 默认限制 4 个在途模型请求，`--window` 默认允许 8 条已领取但尚未完成的消息。`--max-snapshot-retries` 默认允许初次匹配阶段后最多 3 次增量续审，与模型输出修订分别计数。耗尽后记录错误并保留 `pending`，其他消息继续处理，可用 `retry MESSAGE_ID` 单独重试。
 
 ### 变更
 
+- 消息树使用新订阅发现（discovery）→ 已有订阅匹配（matching）两阶段。发现阶段独立提取未来候选，匹配阶段根据最新活跃订阅判断匹配并吸收已覆盖候选，剩余候选创建新订阅。匹配阶段有匹配且清单新增或被引用订阅变化时增量续审，复用发现阶段结果和匹配阶段对话。匹配阶段空匹配直接提交。历史补匹配暂缓，晚创建订阅可能漏配此前已提交的消息。
+- 阶段提示词使用 `discovery.md` 和 `matching.md`，新 trace 和 adapter 请求的 `stage` 分别使用小写 `discovery`、`matching`。候选编号 `D1`、`D2` 保持不变，历史记录保留原值。阶段测试入口更名为 `test_discovery_matching.py`。
+- 新匹配动作使用 `fulfilled`、`cancelled`、`advanced`、`delayed`、`unchanged`。提前和延期可带明确新时间，也可暂缺时间。`unchanged` 保留关系和原文证据，保持当前状态及计划。无匹配的消息保留空匹配结果。历史 `rescheduled` 数据继续兼容读取和执行。
 - 消息树投递和 SA1 入队共用 `fes_shared.inbox` 的收件箱写入逻辑。`deliver --sa1-db` 用法不变，消息树和 SA1 仍使用各自的 SQLite 文件。
 
 ### 修复

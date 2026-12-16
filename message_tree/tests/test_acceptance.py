@@ -389,32 +389,34 @@ class IndependentMessageTreeAcceptanceTests(unittest.TestCase):
         self.assertEqual(subscription["status"], "pending")
         self.assertTrue(all(event["new_status"] != "fail" for event in store.get_subscription_events(subscription["subscription_id"])))
 
-    def test_due_task_result_reschedule_or_delay_survives_old_task_completion(self):
-        for action in ("rescheduled", "delayed"):
-            with self.subTest(action=action):
-                path = Path(self.tempdir.name) / f"{action}.sqlite"
+    def test_due_task_delay_with_or_without_date_survives_old_task_completion(self):
+        for schedule in ("2026-12-16T09:00:00+08:00", None):
+            with self.subTest(schedule=schedule):
+                path = Path(self.tempdir.name) / f"delay-{bool(schedule)}.sqlite"
                 store = Store(path)
                 self.addCleanup(store.close)
-                sid = f"sub:{action}-seed:1"
+                sid = "sub:delay-seed:1"
                 match = {
-                    "subscription_id": sid, "action": action,
-                    "evidence": {"quote": "updated"},
+                    "subscription_id": sid, "action": "delayed",
+                    "evidence": {"quote": "delayed"},
                 }
-                if action == "rescheduled":
-                    match["scheduled_at"] = "2026-12-16T09:00:00+08:00"
+                if schedule:
+                    match["scheduled_at"] = schedule
                 processor = QueueProcessor([
                     {**empty_decision(), "subscriptions": [self.new_subscription()]},
                     {**empty_decision(), "matches": [match]},
                 ])
                 service = MessageTreeService(store, processor)
-                service.ingest_message(self.make_message(f"{action}-seed", "report tomorrow"), now=NOW)
+                service.ingest_message(self.make_message("delay-seed", "report tomorrow"), now=NOW)
 
                 class Executor:
                     def fetch(inner, task, attempt_id):
-                        return FetchResult([self.make_message(f"{action}-result", "updated timetable")], True)
+                        text = "report delayed until tomorrow" if schedule else "report delayed, date unknown"
+                        return FetchResult([self.make_message("delay-result", text)], True)
 
                 Scheduler(store, service, Executor()).run_due_tasks("2026-12-15T09:00:00+08:00")
-                self.assertEqual(store.get_subscription(sid)["status"], action)
+                self.assertEqual(store.get_subscription(sid)["status"], "delayed")
+                self.assertEqual(store.get_subscription(sid).get("scheduled_at"), schedule)
                 self.assertTrue(all(event["new_status"] != "fail" for event in store.get_subscription_events(sid)))
 
     def test_task_a_cancellation_prevents_same_batch_task_b_fetch(self):
@@ -584,7 +586,7 @@ store.close()
         initial_content = initial_messages[0]["content"]
         self.assertTrue(initial_content.startswith(prefix))
         initial = json.loads(initial_content.removeprefix(prefix))
-        self.assertEqual(initial, {"message": message, "active_subscriptions": [], "now": NOW})
+        self.assertEqual(initial, {"message": message, "now": NOW})
         self.assertEqual(repair_messages[0], initial_messages[0],
                          "repair must reuse the complete initial user input")
         self.assertEqual(repair_messages[1]["role"], "assistant")
@@ -601,6 +603,7 @@ store.close()
         runs = store.list_analysis_runs("http-repair")
         self.assertEqual(len(runs), 1)
         self.assertEqual(runs[0]["status"], "completed")
+        self.assertEqual([trace["stage"] for trace in runs[0]["traces"]], ["discovery"])
         self.assertEqual(len(runs[0]["traces"][0]["attempts"]), 2)
         self.assertEqual(store.list_pending_analysis(), [])
 
@@ -715,9 +718,11 @@ store.close()
             "    return Executor()\n",
             encoding="utf-8",
         )
+        inputs = []
         responses = [
             {**empty_decision(), "subscriptions": [self.new_subscription()]},
-            {**empty_decision(), "matches": [{
+            empty_decision(),
+            {"schema_version": 1, "absorbed_candidates": [], "matches": [{
                 "subscription_id": "sub:cli-seed:1", "action": "fulfilled",
                 "evidence": {"quote": "report"},
             }]},
@@ -728,7 +733,9 @@ store.close()
                 pass
 
             def do_POST(self):
-                self.rfile.read(int(self.headers["Content-Length"]))
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                content = request["messages"][0]["content"]
+                inputs.append(json.loads(content.removeprefix("Return only JSON. Input data:\n")))
                 decision = responses.pop(0)
                 payload = json.dumps({
                     "stop_reason": "end_turn",
@@ -787,6 +794,10 @@ store.close()
             server.server_close()
             worker.join(timeout=5)
         self.assertEqual(responses, [])
+        self.assertEqual([item["message"]["id"] for item in inputs], ["cli-seed", "cli-result", "cli-result"])
+        self.assertEqual([set(item) for item in inputs[:2]], [{"message", "now"}] * 2)
+        self.assertEqual(inputs[2]["candidates"], [])
+        self.assertEqual([item["subscription_id"] for item in inputs[2]["active_subscriptions"]], ["sub:cli-seed:1"])
 
     def test_llm_replay_gold_canary_never_reaches_request_or_business_database(self):
         root = Path(self.tempdir.name)

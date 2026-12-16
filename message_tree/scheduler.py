@@ -184,7 +184,7 @@ class Scheduler:
                 self.store._event(subscription, old_status, None, None, now)
 
     def _current_schedule(self, task, subscription):
-        if subscription['status'] in ('delayed', 'cancelled', 'fail'):
+        if subscription['status'] in ('cancelled', 'fail'):
             return False
         keys = ('scheduled_at', 'window_start', 'window_end')
         return all(task.get(key) == subscription.get(key) for key in keys)

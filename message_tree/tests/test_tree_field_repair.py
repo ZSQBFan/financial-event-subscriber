@@ -119,16 +119,17 @@ class TreeFieldRepairTests(unittest.TestCase):
         self.assertIn("/subscriptions/0/extra", removals)
 
     def test_invalid_subscription_match_can_be_removed_at_its_exact_array_index(self):
-        invalid = decision()
+        invalid = {"schema_version": 1, "absorbed_candidates": []}
         invalid["matches"] = [{"subscription_id": "unknown", "action": "fulfilled",
                                 "evidence": {"quote": "年度报告"}}]
-        adapter = QueueAdapter([invalid, {"patches": [{"path": "/matches/0", "op": "remove"}]}])
+        adapter = QueueAdapter([decision(), invalid, {"patches": [{"path": "/matches/0", "op": "remove"}]}])
 
         result = LLMProcessor(adapter=adapter).analyze(MESSAGE,
             [{"subscription_id": "known", "status": "pending"}], NOW)
 
-        self.assertEqual(result["matches"], [])
-        self.assertEqual(adapter.calls[1][1]["allowed_remove_paths"], ["/matches/0"])
+        self.assertEqual(result, decision())
+        self.assertEqual([call[2]["stage"] for call in adapter.calls], ["discovery", "matching", "matching"])
+        self.assertEqual(adapter.calls[2][1]["allowed_remove_paths"], ["/matches/0"])
 
 
 if __name__ == "__main__":

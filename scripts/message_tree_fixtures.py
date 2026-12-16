@@ -173,7 +173,7 @@ def _decision_stubs(messages: dict[str, dict], result_rows: list[dict]) -> dict[
     create("same_b", "A公司2026年度业绩电话会", "2027年2月18日", window_start="2027-02-18T00:00:00+08:00", window_end="2027-02-18T23:59:59+08:00")
     add_match("annual_report", "sub:same_a:1", "fulfilled", "已于2027年2月18日09:00发布年度报告")
     create("investor_day", "B公司投资者日", "投资者日定于2027年3月8日", window_start="2027-03-08T00:00:00+08:00", window_end="2027-03-08T23:59:59+08:00")
-    add_match("investor_day_moved", "sub:investor_day:1", "rescheduled", "改至2027年3月12日", window_start="2027-03-12T00:00:00+08:00", window_end="2027-03-12T23:59:59+08:00")
+    add_match("investor_day_moved", "sub:investor_day:1", "delayed", "改至2027年3月12日", window_start="2027-03-12T00:00:00+08:00", window_end="2027-03-12T23:59:59+08:00")
     add_match("investor_day_cancel", "sub:investor_day:1", "cancelled", "取消原定于2027年3月12日举行")
     create("product_plan", "D公司产品发布会", "定于2027年3月15日10:00举行", scheduled_at="2027-03-15T10:00:00+08:00")
     add_match("date_unspecified", "sub:product_plan:1", "delayed", "暂未公布新的日期")
@@ -235,19 +235,15 @@ def _gold_for_scenario(scenario: dict, messages: dict[str, dict], decisions: dic
             add_schedule(subscription_id, candidate)
         for match in decision["matches"]:
             subscription_id = match["subscription_id"]
-            subscriptions[subscription_id]["status"] = {
-                "fulfilled": "fulfilled",
-                "delayed": "delayed",
-                "rescheduled": "rescheduled",
-                "cancelled": "cancelled",
-            }[match["action"]]
+            if match["action"] != "unchanged":
+                subscriptions[subscription_id]["status"] = match["action"]
             kind = "message_fulfills_subscription" if match["action"] == "fulfilled" else "message_updates_subscription"
             edges.append({"kind": kind, "source_id": message_id, "target_id": subscription_id})
-            if match["action"] in {"rescheduled", "cancelled", "delayed"}:
+            if match["action"] in {"advanced", "cancelled", "delayed"}:
                 for task in tasks.values():
                     if task.get("subscription_id") == subscription_id and task["status"] == "queued":
                         task["status"] = "cancelled"
-            if match["action"] == "rescheduled":
+            if match["action"] in {"advanced", "delayed"} and any(key in match for key in ("scheduled_at", "window_start", "window_end")):
                 add_schedule(subscription_id, match)
 
     pending_result_ids: list[str] = []

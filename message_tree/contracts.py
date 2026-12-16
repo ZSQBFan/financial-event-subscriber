@@ -73,13 +73,13 @@ def validate_decision(message: dict, subscriptions: list[dict], decision: dict, 
         if not isinstance(sid, str) or sid not in active or sid in seen:
             raise ValueError('unknown, inactive or repeated subscription')
         seen.add(sid)
-        if not isinstance(action, str) or action not in ('fulfilled', 'delayed', 'rescheduled', 'cancelled'):
+        if not isinstance(action, str) or action not in ('fulfilled', 'advanced', 'delayed', 'unchanged', 'cancelled'):
             raise ValueError('invalid match action')
         validate_evidence(message, match.get('evidence'))
-        if action == 'rescheduled':
+        if action in ('advanced', 'delayed') and set(match) & schedule_keys:
             validate_schedule(match, now)
         elif set(match) & schedule_keys:
-            raise ValueError('only rescheduled matches carry schedule')
+            raise ValueError('only advanced or delayed matches carry schedule')
     for candidate in decision['subscriptions']:
         if not isinstance(candidate, dict) or set(candidate) - ({'target_description', 'evidence'} | schedule_keys):
             raise ValueError('invalid subscription fields')

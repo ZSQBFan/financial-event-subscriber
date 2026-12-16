@@ -134,16 +134,42 @@ class SchedulerTests(unittest.TestCase):
         service = self.service()
         class Processor:
             def analyze(inner, message, active, now):
-                return {**EMPTY, 'matches': [{'subscription_id': 'sub:seed:1', 'action': 'rescheduled',
+                return {**EMPTY, 'matches': [{'subscription_id': 'sub:seed:1', 'action': 'delayed',
                     'scheduled_at': END, 'evidence': {'quote': 'later'}}]}
         service.processor = Processor()
         class Executor:
             def fetch(inner, task, attempt_id):
                 return FetchResult([{'id': 'update', 'body': 'later'}], True)
         Scheduler(self.store, service, Executor()).run_due_tasks(DUE)
-        self.assertEqual(self.store.get_subscription('sub:seed:1')['status'], 'rescheduled')
+        self.assertEqual(self.store.get_subscription('sub:seed:1')['status'], 'delayed')
         self.assertEqual(self.store.list_tasks()[0]['status'], 'cancelled')
         self.assertEqual(self.store.list_tasks()[1]['status'], 'queued')
+
+    def test_timed_delayed_task_executes_at_new_schedule(self):
+        service = self.service()
+        self.store.ingest({'id': 'delay', 'body': 'later'}, now=NOW)
+        self.store.apply_decision('delay', {**EMPTY, 'matches': [{
+            'subscription_id': 'sub:seed:1', 'action': 'delayed',
+            'scheduled_at': END, 'evidence': {'quote': 'later'}}]}, NOW)
+        class Executor:
+            def fetch(inner, task, attempt_id):
+                return FetchResult([], True)
+        result = Scheduler(self.store, service, Executor()).run_due_tasks(END)
+        self.assertEqual(result['executed'], 1)
+        self.assertEqual(self.store.list_tasks()[1]['status'], 'completed')
+        self.assertEqual(self.store.get_subscription('sub:seed:1')['status'], 'fail')
+
+    def test_legacy_rescheduled_subscription_remains_readable_and_executable(self):
+        service = self.service()
+        subscription = self.store.get_subscription('sub:seed:1')
+        subscription['status'] = 'rescheduled'
+        self.store._save_subscription(subscription)
+        self.assertIn(subscription, self.store.list_active_subscriptions())
+        class Executor:
+            def fetch(inner, task, attempt_id):
+                return FetchResult([], True)
+        result = Scheduler(self.store, service, Executor()).run_due_tasks(DUE)
+        self.assertEqual(result['executed'], 1)
 
     def test_invalid_retry_time_is_execution_error_with_durable_partial(self):
         service = self.service()

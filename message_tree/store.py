@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from .contracts import validate_decision
 from .domain import (DecisionConflictError, DuplicateMessageError, IdempotencyConflictError,
-                     SnapshotConflictError, instant, task_id, timestamp)
+                     SnapshotConflictError, instant, subscription_changes, task_id, timestamp)
 
 
 def encode(value):
@@ -128,7 +128,7 @@ class Store:
 
     def list_active_subscriptions(self):
         return [json.loads(row['data']) for row in self.all(
-            "SELECT data FROM subscriptions WHERE status IN ('pending','delayed','rescheduled') ORDER BY rowid")]
+            "SELECT data FROM subscriptions WHERE status IN ('pending','advanced','delayed','rescheduled') ORDER BY rowid")]
 
     def analysis_input(self, message, now):
         excluded = (message['intake_context'] or {}).get('excluded_subscription_ids', [])
@@ -186,25 +186,30 @@ class Store:
                                (run_id, message_id))
                 if not run:
                     raise DecisionConflictError(f'inactive analysis: {run_id}')
-                # Compare the exact, ordered input under the same write lock as the decision.
-                if run['input'] != encode(snapshot):
-                    raise SnapshotConflictError(f'analysis snapshot changed: {run_id}')
+                previous = json.loads(run['input'])
+                if previous['message'] != snapshot['message'] or previous['now'] != snapshot['now']:
+                    raise DecisionConflictError(f'analysis input identity changed: {run_id}')
+                if decision.get('matches'):
+                    changes = subscription_changes(previous['active_subscriptions'], snapshot['active_subscriptions'])
+                    matched_ids = {match['subscription_id'] for match in decision['matches']}
+                    changed_ids = {item['subscription_id'] for item in changes['updated']} | set(changes['removed'])
+                    if changes['added'] or matched_ids & changed_ids:
+                        raise SnapshotConflictError(f'analysis snapshot changed: {run_id}')
             validate_decision(message['payload'], snapshot['active_subscriptions'], decision, now)
             for match in decision['matches']:
                 subscription = self.get_subscription(match['subscription_id'])
                 old_status = subscription['status']
-                subscription['status'] = match['action']
-                if match['action'] in ('rescheduled', 'delayed', 'cancelled'):
+                if match['action'] != 'unchanged':
+                    subscription['status'] = match['action']
+                if match['action'] in ('advanced', 'delayed', 'cancelled'):
                     self.conn.execute("UPDATE tasks SET status='cancelled' WHERE subscription_id=? AND status IN ('queued','running')",
                                       (subscription['subscription_id'],))
-                if match['action'] == 'delayed':
-                    for key in ('scheduled_at', 'window_start', 'window_end'):
-                        subscription.pop(key, None)
-                if match['action'] == 'rescheduled':
+                if match['action'] in ('advanced', 'delayed'):
                     for key in ('scheduled_at', 'window_start', 'window_end'):
                         subscription.pop(key, None)
                     subscription.update({key: match[key] for key in ('scheduled_at', 'window_start', 'window_end') if key in match})
-                    self._create_task(subscription, now)
+                    if any(key in match for key in ('scheduled_at', 'window_start', 'window_end')):
+                        self._create_task(subscription, now)
                 self._save_subscription(subscription)
                 kind = 'message_fulfills_subscription' if match['action'] == 'fulfilled' else 'message_updates_subscription'
                 self.add_edge(kind, message_id, subscription['subscription_id'], now)
@@ -251,6 +256,13 @@ class Store:
     def append_analysis_trace(self, run_id, data):
         with self.transaction():
             self.conn.execute('INSERT INTO analysis_traces(run_id,data) VALUES(?,?)', (run_id, encode(data)))
+
+    def set_analysis_input(self, run_id, snapshot):
+        with self.transaction():
+            cursor = self.conn.execute("UPDATE analysis_runs SET input=? WHERE run_id=? AND status='running'",
+                                       (encode(snapshot), run_id))
+            if cursor.rowcount != 1:
+                raise DecisionConflictError(f'inactive analysis: {run_id}')
 
     def finish_analysis(self, run_id, now, decision=None, error=None, *, stale=False):
         with self.transaction():

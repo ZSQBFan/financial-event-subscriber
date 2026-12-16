@@ -15,7 +15,7 @@ The runner releases a task result only when its scenario emits the corresponding
 
 ## Processor and gold isolation
 
-The processor contract remains `analyze(message, active_subscriptions, now)`. Test replay uses `processor_stubs.jsonl` rows marked `fixture_stub_not_model_result`. Each input or task-returned message has exactly one deterministic decision row. Generated evidence contains only `quote` and optional `field`, and each quote is copied from one continuous source excerpt.
+Deterministic replay uses the compatible `analyze(message, active_subscriptions, now)` processor surface and `processor_stubs.jsonl` rows marked `fixture_stub_not_model_result`. Each input or task-returned message has exactly one deterministic decision row. The live processor uses the discovery → matching stages described in the [model guide](message-tree-model.md). Existing fixture rows and historical verdicts retain their original provenance. Generated evidence contains only `quote` and optional `field`, and each quote is copied from one continuous source excerpt.
 
 The gold assertions live only in `expected.jsonl`. Neither gold, source provenance, scenario event directives, nor unreleased task results belong in the processor request. Split assignment is by full scenario chain. Message IDs and task-result IDs are split-local.
 

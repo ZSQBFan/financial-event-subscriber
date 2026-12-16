@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
 import json
@@ -14,8 +15,8 @@ from fes_shared.llm.repair import RepairSession
 from fes_shared.quotes import find_quote
 
 
-_ACTIVE_STATUSES = {"pending", "delayed", "rescheduled"}
-_MATCH_ACTIONS = {"fulfilled", "delayed", "rescheduled", "cancelled"}
+_ACTIVE_STATUSES = {"pending", "advanced", "delayed", "rescheduled"}
+_MATCH_ACTIONS = {"fulfilled", "advanced", "delayed", "unchanged", "cancelled"}
 _PROMPT_DIR = Path(__file__).with_name("prompts")
 
 
@@ -110,28 +111,77 @@ class LLMProcessor:
         self.repair_attempts = repair_attempts
         self.trace_sink = trace_sink
 
-    def analyze(
-        self,
-        message: dict[str, Any],
-        active_subscriptions: list[dict[str, Any]],
-        now: str,
-        *,
-        trace_sink: Callable[[dict[str, Any]], None] | None = None,
-        attempt_slot=None,
-    ) -> dict[str, Any]:
+    def analyze(self, message, active_subscriptions, now, *, trace_sink=None, attempt_slot=None):
+        candidates = self.discover(message, now, trace_sink=trace_sink, attempt_slot=attempt_slot)
+        active = self._context(message, active_subscriptions, now)["active_subscriptions"]
+        if not active:
+            return {"schema_version": 1, "matches": [], "subscriptions": candidates}
+        decision, _ = self.match(message, active, now, candidates,
+                                 trace_sink=trace_sink, attempt_slot=attempt_slot)
+        return decision
+
+    def discover(self, message, now, *, trace_sink=None, attempt_slot=None):
+        self._context(message, [], now)
+        context = {"message": message, "now": now}
+
+        def validate(draft):
+            issues = validate_decision(draft, message, [], now)
+            if isinstance(draft, dict) and draft.get("matches"):
+                issues.append(_issue("/matches", "discovery_matches", draft["matches"],
+                                     "Discovery must return matches=[]."))
+            return issues
+
+        draft, _ = self._run("discovery", context, validate, trace_sink=trace_sink, attempt_slot=attempt_slot)
+        return draft["subscriptions"]
+
+    def match(self, message, active_subscriptions, now, candidates, *, previous_result=None,
+              changes=None, trace_sink=None, attempt_slot=None):
+        context = self._context(message, active_subscriptions, now)
+        numbered = [{**item, "candidate_id": f"D{index}"}
+                    for index, item in enumerate(candidates, 1)]
+        context["candidates"] = numbered
+        previous_decision = None
+        previous_response = None
+        if previous_result is not None:
+            previous_decision = previous_result["decision"]
+            previous_response = previous_result["response"]
+            context = {"subscription_changes": changes or {"added": [], "updated": [], "removed": []}}
+        active = self._context(message, active_subscriptions, now)["active_subscriptions"]
+
+        def validate(draft):
+            effective = previous_decision if _retains_previous(draft) else draft
+            if _retains_previous(draft) and previous_decision is None:
+                return [_issue("/changed", "missing_previous_decision", False,
+                               "Return a complete matching decision for the first review.")]
+            return _validate_matching(effective, message, active, now, numbered)
+
+        draft, response = self._run("matching", context, validate, previous_result=previous_response,
+                                    rewrite_on_error=previous_response is not None,
+                                    trace_sink=trace_sink, attempt_slot=attempt_slot)
+        decision = deepcopy(previous_decision if _retains_previous(draft) else draft)
+        absorbed = {item["candidate_id"] for item in decision["absorbed_candidates"]}
+        remaining = [{key: value for key, value in item.items() if key != "candidate_id"}
+                     for item in numbered if item["candidate_id"] not in absorbed]
+        merged = {"schema_version": 1, "matches": decision["matches"], "subscriptions": remaining}
+        return merged, {"response": response, "decision": decision}
+
+    def _run(self, stage, context, validate, *, previous_result=None, trace_sink=None, attempt_slot=None,
+             rewrite_on_error=False):
         def send(context, **kwargs):
             if attempt_slot is not None and not isinstance(self.adapter, _MessageTreeAdapter):
-                # An injected adapter may have no notion of per-attempt limits.
                 with attempt_slot:
-                    return self.adapter.request(_prompt("analysis"), context, stage=None, **kwargs)
+                    return self.adapter.request(_prompt(stage), context, stage=stage, **kwargs)
             if attempt_slot is not None:
-                kwargs['attempt_slot'] = attempt_slot
-            return self.adapter.request(_prompt("analysis"), context, stage=None, **kwargs)
+                kwargs["attempt_slot"] = attempt_slot
+            return self.adapter.request(_prompt(stage), context, stage=stage, **kwargs)
 
         sink = trace_sink if trace_sink is not None else self.trace_sink
-        context = self._context(message, active_subscriptions, now)
+        if sink is not None:
+            original_sink = sink
+            sink = lambda trace: original_sink({"stage": stage, **trace})
         session = RepairSession(limit=self.repair_attempts, result_key="schema_version")
-        current = send(context)
+        current = send(context, **({'previous_result': previous_result}
+                                   if previous_result is not None else {}))
         lineage = [self._attempt_record(0, current)]
         step = session.advance(response=current)
         initial_issues = []
@@ -156,7 +206,7 @@ class LLMProcessor:
         while True:
             if step.status == "validate":
                 draft = step.draft
-                issues = (validate_decision(draft, message, context["active_subscriptions"], now)
+                issues = (validate(draft)
                           if draft is not None else [{
                               "path": "/$", "category": "json_syntax",
                               "actual": _describe(_raw_response(current) or current.error),
@@ -171,10 +221,10 @@ class LLMProcessor:
                     lineage[-1]["validation_errors"] = issues
                 allowed_paths, allowed_remove_paths = _allowed_repair_paths(issues)
                 step = session.advance(feedback=issues, allowed_paths=allowed_paths,
-                                       allowed_remove_paths=allowed_remove_paths)
+                                       allowed_remove_paths=allowed_remove_paths, rewrite=rewrite_on_error)
                 if step.status == "complete":
                     self._emit_trace(lineage, sink=sink)
-                    return draft
+                    return draft, current
                 if step.status == "failed":
                     self._emit_trace(lineage, issues, sink=sink)
                     error_type = "DecisionValidationError" if step.failure_kind == "budget" else "ModelRequestError"
@@ -271,6 +321,53 @@ class LLMProcessor:
 Processor = LLMProcessor
 
 
+def _retains_previous(draft):
+    return isinstance(draft, dict) and set(draft) == {'changed'} and draft['changed'] is False
+
+
+def _validate_matching(decision, message, active_subscriptions, now, candidates):
+    if not isinstance(decision, dict):
+        return [_issue('/$', 'wrong_type', decision, 'Return a JSON object.')]
+    issues = []
+    _keys(decision, {'schema_version', 'matches', 'absorbed_candidates'}, '', issues)
+    issues.extend(validate_decision({
+        'schema_version': decision.get('schema_version'),
+        'matches': decision.get('matches'), 'subscriptions': [],
+    }, message, active_subscriptions, now))
+    absorbed = decision.get('absorbed_candidates')
+    if not isinstance(absorbed, list):
+        issues.append(_issue('/absorbed_candidates', 'wrong_type', absorbed,
+                             'Provide an array of candidate/subscription pairs.'))
+        return issues
+    candidate_ids = {item['candidate_id'] for item in candidates}
+    matches = decision.get('matches')
+    matched_ids = {
+        item['subscription_id'] for item in (matches if isinstance(matches, list) else [])
+        if isinstance(item, dict) and isinstance(item.get('subscription_id'), str)
+    }
+    seen = set()
+    for index, item in enumerate(absorbed):
+        path = f'/absorbed_candidates/{index}'
+        if not isinstance(item, dict):
+            issues.append(_issue(path, 'wrong_type', item, 'Provide candidate_id and subscription_id.'))
+            continue
+        _keys(item, {'candidate_id', 'subscription_id'}, path, issues)
+        candidate_id = item.get('candidate_id')
+        subscription_id = item.get('subscription_id')
+        if not isinstance(candidate_id, str) or candidate_id not in candidate_ids:
+            issues.append(_issue(path + '/candidate_id', 'unknown_candidate', candidate_id,
+                                 'Use one candidate_id supplied by discovery.'))
+        elif candidate_id in seen:
+            issues.append(_issue(path + '/candidate_id', 'duplicate_candidate', candidate_id,
+                                 'Absorb each candidate at most once.'))
+        else:
+            seen.add(candidate_id)
+        if not isinstance(subscription_id, str) or subscription_id not in matched_ids:
+            issues.append(_issue(path + '/subscription_id', 'unmatched_subscription', subscription_id,
+                                 'Choose a subscription_id present in this response matches.'))
+    return issues
+
+
 def validate_decision(decision: Any, message: dict[str, Any], active_subscriptions: list[dict[str, Any]], now: str):
     issues: list[dict[str, Any]] = []
     if not isinstance(decision, dict):
@@ -321,19 +418,19 @@ def validate_decision(decision: Any, message: dict[str, Any], active_subscriptio
         action = match.get("action")
         if not isinstance(action, str) or action not in _MATCH_ACTIONS:
             issues.append(_issue(path + "/action", "invalid_action", action,
-                                 "Use fulfilled, delayed, rescheduled, or cancelled."))
+                                 "Use fulfilled, cancelled, advanced, delayed, or unchanged."))
         if "evidence" in match:
             issues.extend(_evidence_issues(match["evidence"], message, path + "/evidence"))
         else:
             issues.append(_issue(path + "/evidence", "missing_field", None,
                                  "Provide a continuous quote from the current message title or body."))
         has_schedule = any(key in match for key in ("scheduled_at", "window_start", "window_end"))
-        if action == "rescheduled" or has_schedule:
-            if action != "rescheduled":
+        if has_schedule:
+            if action not in ("advanced", "delayed"):
                 issues.append(_issue(path + "/scheduled_at", "schedule_not_allowed", None,
-                                     "Only rescheduled matches carry a new schedule."))
+                                     "Only advanced or delayed matches carry a new schedule."))
             else:
-                _schedule_issues(match, path, issues, required=True, now=now)
+                _schedule_issues(match, path, issues, required=False, now=now)
     for index, subscription in enumerate(subscriptions):
         path = f"/subscriptions/{index}"
         if not isinstance(subscription, dict):
@@ -524,6 +621,10 @@ def _allowed_repair_paths(issues):
             index = path.split("/", 3)[2]
             if index.isdigit():
                 remove_paths.add(f"/matches/{index}")
+        if category in {"unknown_candidate", "duplicate_candidate", "unmatched_subscription"} and path.startswith("/absorbed_candidates/"):
+            index = path.split("/", 3)[2]
+            if index.isdigit():
+                remove_paths.add(f"/absorbed_candidates/{index}")
         if category == "evidence_mismatch":
             paths.add(path)
         elif category == "conflicting_schedule":

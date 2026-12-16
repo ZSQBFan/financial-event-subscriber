@@ -20,7 +20,9 @@ Within each analysis invocation, invalid model JSON is corrected in a continuous
 
 ### Batch analysis
 
-`process` selects up to 100 pending messages in ingestion order. Model calls may finish in any order. The coordinator commits decisions in first-in, first-out (FIFO) order and checks each result against the subscriptions visible at commit time. A database-wide analysis lock serializes separate analysis invocations against the same SQLite file. The example shows the default batch settings.
+`process` selects up to 100 pending messages in ingestion order. Each message runs new-subscription discovery (`discovery`) followed by existing-subscription matching (`matching`). Discovery extracts future candidates from the original message. After discovery completes, matching receives the latest active subscriptions and the candidates, determines existing-subscription actions, and absorbs candidates already covered by those subscriptions. Remaining candidates become new subscriptions. With an empty active list, the service commits the discovery candidates directly. A database-wide analysis lock serializes separate analysis invocations against the same SQLite file. The example shows the default batch settings.
+
+Messages run concurrently and each completed decision commits immediately. A later-ingested message can commit while an earlier message is still waiting for a model response. The returned batch results follow completion order.
 
 ```sh
 python -m message_tree.cli --db /tmp/message-tree.sqlite process \
@@ -32,10 +34,12 @@ python -m message_tree.cli --db /tmp/message-tree.sqlite process \
 ```
 
 - `--concurrency` limits simultaneous model HTTP requests, including repairs and retries. Each request releases its slot when it ends.
-- `--window` limits claimed messages awaiting their turn to finish. For example, if message 2 finishes before message 1, it releases its HTTP slot but keeps its window slot. A full window pauses intake. Both limits must be positive integers.
-- `--max-snapshot-retries` sets how many times a message can be reanalyzed if its subscription snapshot changes before commit. The default allows three fresh analyses after the initial one. Model-output repairs count separately. Set this to `0` to fail on the first snapshot conflict.
+- `--window` limits claimed messages that have yet to complete, including discovery, matching and incremental matching. A committed or failed message releases its window slot so intake can continue. A full window pauses intake. Both limits must be positive integers.
+- `--max-snapshot-retries` limits incremental matching continuations after the initial match. When the matching result contains matches, additions to the active list or changes to a referenced subscription trigger continuation with the subscription delta and the preceding matching conversation. Discovery candidates remain available across continuations. The default allows three continuations. Model-output repairs count separately. Set this to `0` to fail on the first relevant snapshot conflict.
 
-If a message exhausts its snapshot retries, `process` records `SnapshotConflictError`, leaves the message `pending`, continues with later messages and exits nonzero. Use `show MESSAGE_ID` to inspect the error and `retry MESSAGE_ID` with your model settings to retry it. FIFO applies only within the selected batch. A later retry leaves previously committed decisions intact.
+A matching result with an empty `matches` array commits directly. Changes confined to unreferenced existing subscriptions allow the validated decision to commit. If a message exhausts its incremental retries, `process` records `SnapshotConflictError`, leaves the message `pending`, continues with other messages and exits nonzero. Use `show MESSAGE_ID` to inspect the error and `retry MESSAGE_ID` with your model settings to retry it. A later retry leaves previously committed decisions intact.
+
+Historical backmatching is deferred. If a message commits before a relevant subscription is created by another message, that earlier message can remain unmatched. This also applies when its active list or matching result was empty. The current implementation retains that boundary for throughput.
 
 `process --message-id MESSAGE_ID` selects a single message and honors `--max-snapshot-retries`. Batch concurrency and window settings do not affect single-message processing or `run-due`.
 
@@ -114,5 +118,6 @@ Run the CLI, deterministic replay, lifecycle acceptance, and full project suites
 
 ```sh
 python3 -B -m unittest message_tree.tests.test_cli message_tree.tests.test_replay message_tree.tests.test_acceptance -v
+python3 -B -m unittest message_tree.tests.test_fifo message_tree.tests.test_parallel_acceptance -v
 python3 -B -m unittest discover -s message_tree/tests -v
 ```

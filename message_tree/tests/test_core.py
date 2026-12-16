@@ -78,10 +78,11 @@ class CoreTests(unittest.TestCase):
                      'evidence': {'quote': 'plan'}}
         service = MessageTreeService(self.store, Processor(lambda *args: {**EMPTY, 'subscriptions': [candidate]}))
         service.ingest_message({'id': 'seed', 'body': 'plan'}, now=NOW)
-        for mid, schedule in [('change', '2026-12-14T11:00:00+00:00'), ('back', LATER)]:
+        for mid, action, schedule in [('change', 'delayed', '2026-12-14T11:00:00+00:00'),
+                                      ('back', 'advanced', LATER)]:
             self.store.ingest({'id': mid, 'body': 'plan'}, now=NOW)
             self.store.apply_decision(mid, {**EMPTY, 'matches': [{'subscription_id': 'sub:seed:1',
-                'action': 'rescheduled', 'scheduled_at': schedule, 'evidence': candidate['evidence']}]}, NOW)
+                'action': action, 'scheduled_at': schedule, 'evidence': candidate['evidence']}]}, NOW)
         tasks = self.store.list_subscription_tasks('sub:seed:1')
         self.assertEqual(len(tasks), 3)
         self.assertEqual([task['status'] for task in tasks], ['cancelled', 'cancelled', 'queued'])

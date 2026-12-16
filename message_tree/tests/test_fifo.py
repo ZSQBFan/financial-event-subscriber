@@ -23,26 +23,27 @@ class FifoTests(unittest.TestCase):
         for mid in ('a', 'b'):
             self.db.ingest({'id': mid, 'body': 'filing'}, now=NOW)
 
-    def test_overlap_and_refresh_an_empty_match_before_commit(self):
-        both = threading.Barrier(2, timeout=3)
+    def test_completed_message_commits_before_slow_first_message(self):
+        committed = threading.Event()
+        apply = self.db.apply_decision
 
-        def analyze(message, active, now, *, trace_sink):
-            trace_sink({'seen': len(active)})
-            if not active:
-                both.wait()
+        def observe(mid, *args, **kwargs):
+            result = apply(mid, *args, **kwargs)
+            if mid == 'b':
+                committed.set()
+            return result
+
+        self.db.apply_decision = observe
+
+        def analyze(message, active, now):
             if message['id'] == 'a':
-                return {**EMPTY, 'subscriptions': [{'target_description': 'filing',
-                        'scheduled_at': '2026-12-17T08:00:00+00:00', 'evidence': {'quote': 'filing'}}]}
-            return {**EMPTY, 'matches': [{'subscription_id': sub['subscription_id'], 'action': 'fulfilled',
-                                          'evidence': {'quote': 'filing'}} for sub in active]}
+                self.assertTrue(committed.wait(2))
+            return EMPTY
 
         service = MessageTreeService(self.db, SimpleNamespace(analyze=analyze))
         results = service.process_pending(now=NOW)
-        self.assertEqual([r['message_id'] for r in results], ['a', 'b'])
-        self.assertEqual(self.db.get_subscription('sub:a:1')['status'], 'fulfilled')
-        runs = self.db.list_analysis_runs('b')
-        self.assertEqual([r['status'] for r in runs], ['stale', 'completed'])
-        self.assertEqual([r['traces'] for r in runs], [[{'seen': 0}], [{'seen': 1}]])
+        self.assertEqual([r['message_id'] for r in results], ['b', 'a'])
+        self.assertEqual([r.get('status') for r in results], ['completed'] * 2)
         self.assertEqual(service.process_pending(), [])
 
     def test_process_options_and_empty_batch(self):
@@ -53,6 +54,42 @@ class FifoTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out.getvalue()), {'processed': 0, 'results': []})
 
+    def test_discovery_precedes_match_with_latest_subscriptions(self):
+        created = threading.Event()
+        apply = self.db.apply_decision
+        calls = []
+
+        def observe(mid, *args, **kwargs):
+            result = apply(mid, *args, **kwargs)
+            if mid == 'a':
+                created.set()
+            return result
+
+        self.db.apply_decision = observe
+
+        class Processor:
+            def discover(inner, message, now):
+                calls.append(('discovery', message['id']))
+                if message['id'] == 'b':
+                    self.assertTrue(created.wait(2))
+                    return []
+                return [{'target_description': 'filing', 'scheduled_at': '2026-12-17T08:00:00+00:00',
+                         'evidence': {'quote': 'filing'}}]
+
+            def match(inner, message, active, now, candidates, **kwargs):
+                calls.append(('matching', message['id']))
+                self.assertEqual(message['id'], 'b')
+                self.assertEqual([sub['subscription_id'] for sub in active], ['sub:a:1'])
+                self.assertEqual(candidates, [])
+                return {**EMPTY, 'matches': [{'subscription_id': 'sub:a:1', 'action': 'fulfilled',
+                                             'evidence': {'quote': 'filing'}}]}, None
+
+        results = MessageTreeService(self.db, Processor()).process_pending(now=NOW)
+        self.assertEqual([r.get('status') for r in results], ['completed'] * 2, results)
+        self.assertEqual(calls.count(('discovery', 'a')), 1)
+        self.assertEqual(calls.count(('discovery', 'b')), 1)
+        self.assertEqual(self.db.get_subscription('sub:a:1')['status'], 'fulfilled')
+
     def test_limits_rejected_before_claim(self):
         service = MessageTreeService(self.db, SimpleNamespace(analyze=lambda *_: EMPTY))
         for options in [{'concurrency': True}, {'concurrency': 0}, {'concurrency': 1.5},
@@ -62,6 +99,46 @@ class FifoTests(unittest.TestCase):
         self.assertEqual(self.db.list_analysis_runs('a'), [])
         with self.assertRaises(ValueError):
             service.analyze_message('a', max_snapshot_retries=-1)
+
+    def test_conflict_continues_match_without_repeating_discovery(self):
+        from message_tree.domain import SnapshotConflictError
+        candidate = {'target_description': 'filing', 'scheduled_at': '2026-12-17T08:00:00+00:00',
+                     'evidence': {'quote': 'filing'}}
+        self.db.ingest({'id': 'seed', 'body': 'filing'}, now=NOW)
+        self.db.apply_decision('seed', {**EMPTY, 'subscriptions': [candidate]}, NOW)
+        apply = self.db.apply_decision
+        calls, contexts = [], []
+        prior = object()
+
+        def conflict_once(mid, *args, **kwargs):
+            if not contexts:
+                self.db.ingest({'id': 'extra', 'body': 'filing'}, now=NOW)
+                apply('extra', {**EMPTY, 'subscriptions': [candidate]}, NOW)
+                contexts.append(True)
+                raise SnapshotConflictError('new subscription')
+            return apply(mid, *args, **kwargs)
+
+        self.db.apply_decision = conflict_once
+
+        class Processor:
+            def discover(inner, message, now):
+                calls.append('discovery')
+                return []
+
+            def match(inner, message, active, now, candidates, *, previous_result=None, changes=None):
+                calls.append('matching')
+                if calls.count('matching') == 2:
+                    self.assertIs(previous_result, prior)
+                    self.assertEqual([s['subscription_id'] for s in changes['added']], ['sub:extra:1'])
+                    self.assertEqual(changes['updated'], [])
+                    self.assertEqual(changes['removed'], [])
+                return {**EMPTY, 'matches': [{'subscription_id': 'sub:seed:1', 'action': 'fulfilled',
+                                             'evidence': {'quote': 'filing'}}]}, prior
+
+        result = MessageTreeService(self.db, Processor()).analyze_message('a', now=NOW)
+        self.assertEqual(result['status'], 'completed')
+        self.assertEqual(calls, ['discovery', 'matching', 'matching'])
+        self.assertEqual([r['status'] for r in self.db.list_analysis_runs('a')], ['stale', 'completed'])
 
     def test_later_trace_durable_even_while_head_pending(self):
         durable = threading.Event()
@@ -144,3 +221,38 @@ class FifoTests(unittest.TestCase):
         self.assertEqual(error['error_text'], 'submission failed')
         self.assertEqual(service.retry_analysis('a', now=NOW)['status'], 'completed')
         self.assertEqual(self.db.list_analysis_errors('a')[0]['resolved_at'], NOW)
+
+    def test_failed_retry_submission_closes_new_run_only(self):
+        from message_tree.domain import SnapshotConflictError
+        apply = self.db.apply_decision
+        submit = ThreadPoolExecutor.submit
+        first = True
+
+        def conflict_once(mid, *args, **kwargs):
+            nonlocal first
+            if mid == 'a' and first:
+                first = False
+                raise SnapshotConflictError('retry required')
+            return apply(mid, *args, **kwargs)
+
+        def fail_retry(pool, fn, *args):
+            if args[0].retries:
+                raise RuntimeError('retry submission failed')
+            return submit(pool, fn, *args)
+
+        self.db.apply_decision = conflict_once
+        service = MessageTreeService(self.db, SimpleNamespace(analyze=lambda *_: EMPTY))
+        with patch.object(ThreadPoolExecutor, 'submit', fail_retry):
+            results = service.process_pending(now=NOW)
+        failed = next(row for row in results if row['message_id'] == 'a')
+        self.assertEqual(failed['error'], 'RuntimeError: retry submission failed')
+        self.assertEqual([r['status'] for r in self.db.list_analysis_runs('a')], ['stale', 'failed'])
+        self.assertEqual(len(self.db.list_analysis_errors('a')), 1)
+
+    def test_single_analysis_preserves_sqlite_thread_for_legacy_processor(self):
+        def analyze(message, active, now):
+            self.assertIsNotNone(self.db.get_message(message['id']))
+            return EMPTY
+
+        result = MessageTreeService(self.db, SimpleNamespace(analyze=analyze)).analyze_message('a', now=NOW)
+        self.assertEqual(result['status'], 'completed')

@@ -10,6 +10,19 @@ ROOT = Path(__file__).resolve().parents[1] / "testdata"
 
 
 class FixturePackageTests(unittest.TestCase):
+    def test_generated_moved_date_uses_delayed_and_replaces_task(self):
+        from scripts.message_tree_fixtures import build_package
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = build_package(temporary) / "development"
+            stubs = [json.loads(line) for line in (directory / "processor_stubs.jsonl").read_text().splitlines()]
+            moved = next(row for row in stubs if row["message_id"] == "investor_day_moved")
+            self.assertEqual(moved["decision"]["matches"][0]["action"], "delayed")
+            expected = [json.loads(line) for line in (directory / "expected.jsonl").read_text().splitlines()]
+            gold = next(row for row in expected if row["scenario_id"] == "dev-reschedule-explicit-date")
+            self.assertEqual(gold["subscription_status"], [{"subscription_id": "sub:investor_day:1", "status": "delayed"}])
+            self.assertEqual([task["status"] for task in gold["tasks"]], ["cancelled", "queued"])
+
     def test_generated_decisions_use_quote_only_evidence_and_keep_calendar_start(self):
         from scripts.message_tree_fixtures import build_package
 
@@ -57,14 +70,14 @@ class FixturePackageTests(unittest.TestCase):
             second = Path(temporary) / "second"
             build_package(first)
             build_package(second)
-            first_files = sorted(path.relative_to(first) for path in first.rglob("*") if path.is_file())
-            second_files = sorted(path.relative_to(second) for path in second.rglob("*") if path.is_file())
+            first_files = sorted(path.relative_to(first) for path in first.rglob("*") if path.is_file() and path.name != ".DS_Store")
+            second_files = sorted(path.relative_to(second) for path in second.rglob("*") if path.is_file() and path.name != ".DS_Store")
             self.assertEqual(first_files, second_files)
             self.assertEqual(
                 {name: (first / name).read_bytes() for name in first_files},
                 {name: (second / name).read_bytes() for name in second_files},
             )
-            checked_in_files = sorted(path.relative_to(ROOT) for path in ROOT.rglob("*") if path.is_file())
+            checked_in_files = sorted(path.relative_to(ROOT) for path in ROOT.rglob("*") if path.is_file() and path.name != ".DS_Store")
             self.assertEqual(first_files, checked_in_files)
             self.assertEqual(
                 {name: (first / name).read_bytes() for name in first_files},

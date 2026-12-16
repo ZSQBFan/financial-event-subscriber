@@ -51,7 +51,7 @@ def build_parser() -> argparse.ArgumentParser:
     process.add_argument("--now", help="explicit ISO-8601 processing time")
     process.add_argument("--concurrency", type=int, default=4, help="maximum in-flight batch model requests (default 4)")
     process.add_argument("--window", type=int, default=8, help="maximum pending batch analyses (default 8)")
-    process.add_argument("--max-snapshot-retries", type=int, default=3, help="recomputations per stale input (default 3)")
+    process.add_argument("--max-snapshot-retries", type=int, default=3, help="matching continuations per conflicting input (default 3)")
     _add_model_arguments(process)
 
     retry = commands.add_parser("retry", help="retry analysis for one message")

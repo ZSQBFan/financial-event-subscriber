@@ -2,7 +2,17 @@
 from datetime import datetime, timezone
 from typing import Any
 
-ACTIVE_STATUSES = ('pending', 'delayed', 'rescheduled')
+ACTIVE_STATUSES = ('pending', 'advanced', 'delayed', 'rescheduled')
+
+
+def subscription_changes(before: list[dict], after: list[dict]) -> dict:
+    previous = {item['subscription_id']: item for item in before}
+    current = {item['subscription_id']: item for item in after}
+    return {
+        'added': [item for sid, item in current.items() if sid not in previous],
+        'updated': [item for sid, item in current.items() if sid in previous and item != previous[sid]],
+        'removed': [sid for sid in previous if sid not in current],
+    }
 
 
 class DuplicateMessageError(ValueError):
