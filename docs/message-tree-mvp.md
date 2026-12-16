@@ -18,12 +18,30 @@ Configure a live model through `--model`, `--base-url`, `--api`, `--reasoning-ef
 
 Within each analysis invocation, invalid model JSON is corrected in a continuous conversation, preserving the original input and preceding assistant/tool turns. Parsed field errors use authorized value/removal patches or a complete draft whose differences pass the same path checks. Syntax errors or a non-object root request a complete valid object. Every candidate passes the full decision validator before persistence. A new message or explicit retry of an unfinished analysis starts a fresh conversation and retains prior traces for audit. Configuration and trace details are in [the model processor guide](message-tree-model.md).
 
+### Batch analysis
+
+`process` selects up to 100 pending messages in ingestion order. Model calls may finish in any order. The coordinator commits decisions in first-in, first-out (FIFO) order and checks each result against the subscriptions visible at commit time. A database-wide analysis lock serializes separate analysis invocations against the same SQLite file. The example shows the default batch settings.
+
 ```sh
 python -m message_tree.cli --db /tmp/message-tree.sqlite process \
+  --concurrency 4 --window 8 --max-snapshot-retries 3 \
   --api anthropic-messages \
   --base-url "$LLM_BASE_URL" \
   --model "$LLM_MODEL" \
   --max-output-tokens 2048
+```
+
+- `--concurrency` limits simultaneous model HTTP requests, including repairs and retries. Each request releases its slot when it ends.
+- `--window` limits claimed messages awaiting their turn to finish. For example, if message 2 finishes before message 1, it releases its HTTP slot but keeps its window slot. A full window pauses intake. Both limits must be positive integers.
+- `--max-snapshot-retries` sets how many times a message can be reanalyzed if its subscription snapshot changes before commit. The default allows three fresh analyses after the initial one. Model-output repairs count separately. Set this to `0` to fail on the first snapshot conflict.
+
+If a message exhausts its snapshot retries, `process` records `SnapshotConflictError`, leaves the message `pending`, continues with later messages and exits nonzero. Use `show MESSAGE_ID` to inspect the error and `retry MESSAGE_ID` with your model settings to retry it. FIFO applies only within the selected batch. A later retry leaves previously committed decisions intact.
+
+`process --message-id MESSAGE_ID` selects a single message and honors `--max-snapshot-retries`. Batch concurrency and window settings do not affect single-message processing or `run-due`.
+
+### Inspect messages and run tasks
+
+```sh
 python -m message_tree.cli --db /tmp/message-tree.sqlite show MESSAGE_ID
 python -m message_tree.cli --db /tmp/message-tree.sqlite tree MESSAGE_ID
 python -m message_tree.cli --db /tmp/message-tree.sqlite tree MESSAGE_ID --text
@@ -31,7 +49,9 @@ python -m message_tree.cli --db /tmp/message-tree.sqlite tree MESSAGE_ID --text
 
 `show` includes persisted analysis errors and run traces. `tree` follows connected message, subscription, and task edges recursively, including queued tasks that have no returned messages yet. Its JSON output includes a spanning set of `paths`; pass `--text` for readable relationship paths. The tree also includes task attempts, delivery state, and subscription status history.
 
-`due --now ISO_TIMESTAMP` lists queued tasks due at that instant. `run-due` executes them through an importable executor factory that returns an object implementing `fetch(task, attempt_id) -> FetchResult`. Model options apply to analysis of returned messages. `deliver` retries outbox events through SA1 and requires a distinct, durable SA1 database file. The delivery adapter rejects `:memory:` and the Message Tree database path for SA1.
+`due --now ISO_TIMESTAMP` lists queued tasks due at that instant. `run-due` executes them through an importable executor factory that returns an object implementing `fetch(task, attempt_id) -> FetchResult`. Model options apply to analysis of returned messages.
+
+`deliver` sends outbox events to the SA1 inbox through the shared `fes_shared.inbox` writer. Use a distinct, durable SA1 database file. The delivery adapter rejects `:memory:` and the Message Tree database path for SA1.
 
 ```sh
 python -m message_tree.cli --db /tmp/message-tree.sqlite due --now 2027-04-20T09:00:00+08:00

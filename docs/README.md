@@ -11,12 +11,13 @@
 
 ## 当前脚本与测试
 
-在仓库根目录分别运行以下命令，可执行共享基础组件、SA1 和 Message Tree 的全部单元测试：
+在仓库根目录运行以下命令，分别验证共享基础组件、SA1、消息树和跨模块兼容性。
 
 ```bash
 python3 -B -m unittest discover -s fes_shared/tests -t .
 python3 -B -m unittest discover -s demo_superagent1/tests -t .
 python3 -B -m unittest discover -s message_tree/tests -t .
+python3 -B -m unittest discover -s tests
 ```
 
 | 路径 | 用途 |
@@ -59,6 +60,9 @@ python3 -B -m unittest discover -s message_tree/tests -t .
 | [test_core.py](../message_tree/tests/test_core.py) | 验证原文持久化、决策原子性、获取独立性与订阅状态 |
 | [test_scheduler.py](../message_tree/tests/test_scheduler.py) | 验证到期执行、窗口、获取错误、部分结果与重启恢复 |
 | [test_delivery.py](../message_tree/tests/test_delivery.py) | 验证持久投递和 SA1 接收幂等 |
+| [test_mt_compatibility.py](../tests/test_mt_compatibility.py) | 验证消息树独立投递、共享收件箱初始化和 SA1 实际消费 |
+| [test_fifo.py](../message_tree/tests/test_fifo.py) | 验证消息树按入库顺序提交和订阅快照冲突处理 |
+| [test_parallel_acceptance.py](../message_tree/tests/test_parallel_acceptance.py) | 通过 CLI 和本地 HTTP 验证在途请求上限、待处理窗口和提交顺序 |
 | [消息树 test_cli.py](../message_tree/tests/test_cli.py) | 验证 CLI 入口、分析修订及消息树查询 |
 | [消息树 test_replay.py](../message_tree/tests/test_replay.py) | 验证时序回放、评分输入隔离及报告 |
 | [消息树 test_fixtures.py](../message_tree/tests/test_fixtures.py) | 验证 development/holdout 样例、来源和预期数据 |

@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
-from demo_superagent1.db import Database
 from message_tree.delivery import SA1DeliveryAdapter, deliver_outbox
 from message_tree.service import MessageTreeService
 from message_tree.store import Store
@@ -47,11 +48,9 @@ class DeliveryTests(unittest.TestCase):
         first_receipt = adapter.deliver(message)
         second_receipt = adapter.deliver(message)
 
-        db = Database(sa1_path)
-        try:
-            rows = db.all("SELECT message_id,payload_json,status FROM pipeline_inbox")
-        finally:
-            db.close()
+        with closing(sqlite3.connect(sa1_path)) as db:
+            db.row_factory = sqlite3.Row
+            rows = db.execute("SELECT message_id,payload_json,status FROM pipeline_inbox").fetchall()
 
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["message_id"], "capture-001")
@@ -105,11 +104,9 @@ class DeliveryTests(unittest.TestCase):
         finally:
             recovered_store.close()
 
-        sa1_db = Database(sa1_path)
-        try:
-            inbox = sa1_db.all("SELECT message_id,payload_json FROM pipeline_inbox")
-        finally:
-            sa1_db.close()
+        with closing(sqlite3.connect(sa1_path)) as sa1_db:
+            sa1_db.row_factory = sqlite3.Row
+            inbox = sa1_db.execute("SELECT message_id,payload_json FROM pipeline_inbox").fetchall()
 
         self.assertEqual(stats["claimed"], 1)
         self.assertEqual(stats["delivered"], 1)

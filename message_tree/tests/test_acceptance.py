@@ -13,7 +13,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from demo_superagent1.db import Database
 from message_tree.contracts import FetchResult
 from message_tree.delivery import SA1DeliveryAdapter, deliver_outbox
 from message_tree.model import LLMProcessor
@@ -356,9 +355,10 @@ class IndependentMessageTreeAcceptanceTests(unittest.TestCase):
         self.assertEqual(recovered["delivered"], 1)
         self.assertEqual(recovered["failed"], 0)
         self.assertEqual(reopened.claim_outbox(10, "third-worker", "2026-12-14T18:04:00+08:00"), [])
-        receiver = Database(sa1_path)
+        receiver = sqlite3.connect(sa1_path)
         self.addCleanup(receiver.close)
-        rows = receiver.all("SELECT message_id,payload_json FROM pipeline_inbox")
+        receiver.row_factory = sqlite3.Row
+        rows = receiver.execute("SELECT message_id,payload_json FROM pipeline_inbox").fetchall()
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["message_id"], message["id"])
         self.assertEqual(json.loads(rows[0]["payload_json"])["body"], message["body"])

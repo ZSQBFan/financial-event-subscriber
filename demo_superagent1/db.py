@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from fes_shared.inbox import INBOX_SCHEMA, content_hash
+
 TAG_COLUMNS = """(
   name TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('entity','theme','asset','object')),
   aliases_json TEXT NOT NULL DEFAULT '[]', one_liner TEXT NOT NULL DEFAULT '',
@@ -138,12 +140,7 @@ CREATE TABLE IF NOT EXISTS handoff_receipts (
   event_id TEXT PRIMARY KEY, message_id TEXT NOT NULL, revision INTEGER NOT NULL,
   received_at TEXT NOT NULL, result TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS pipeline_inbox (
-  sequence INTEGER PRIMARY KEY, message_id TEXT NOT NULL UNIQUE,
-  payload_json TEXT NOT NULL, payload_hash TEXT NOT NULL,
-  status TEXT NOT NULL CHECK(status IN ('queued','running','completed','failed')),
-  attempts INTEGER NOT NULL DEFAULT 0, error TEXT, updated_at TEXT NOT NULL
-);
+{INBOX_SCHEMA}
 CREATE TABLE IF NOT EXISTS handoff_refresh_queue (
   message_id TEXT PRIMARY KEY REFERENCES messages(id)
 );
@@ -152,7 +149,6 @@ CREATE TABLE IF NOT EXISTS handoff_delivery (
   status TEXT NOT NULL CHECK(status IN ('queued','running','delivered','failed','revoked')),
   attempts INTEGER NOT NULL DEFAULT 0, error TEXT, updated_at TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_pipeline_inbox_status ON pipeline_inbox(status, sequence);
 CREATE INDEX IF NOT EXISTS idx_delivery_status ON handoff_delivery(status, updated_at, event_id);
 CREATE TRIGGER IF NOT EXISTS review_requests_handoff_refresh AFTER UPDATE OF status ON tickets
 WHEN NEW.status='completed' AND OLD.status!='completed'
@@ -182,10 +178,6 @@ def now() -> str:
 def stable_id(prefix: str, *parts: object) -> str:
     value = "|".join(json.dumps(p, sort_keys=True, ensure_ascii=False) for p in parts)
     return f"{prefix}_{hashlib.sha256(value.encode()).hexdigest()[:16]}"
-
-
-def content_hash(message: dict[str, Any]) -> str:
-    return hashlib.sha256(json.dumps(message, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
 class Database:

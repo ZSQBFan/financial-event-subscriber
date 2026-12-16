@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import io
 import json
+import threading
 import unittest
+import urllib.error
 from unittest.mock import patch
 
 from fes_shared.llm.client import ModelClient, ModelResult
@@ -29,6 +31,38 @@ class ModelClientTests(unittest.TestCase):
         self.assertEqual(response, payload)
         self.assertIsNone(error)
         self.assertIsNone(usage)
+
+    def test_http_error_body_holds_attempt_slot_until_closed_before_retry(self):
+        slot = threading.Lock()
+        events = []
+
+        class ErrorBody(io.BytesIO):
+            def read(self, size=-1):
+                events.append(('read', slot.locked()))
+                return super().read(size)
+
+            def close(self):
+                events.append(('close', slot.locked()))
+                super().close()
+
+        def format_error(exc, detail):
+            events.append(('format', slot.locked()))
+            return f'HTTP {exc.code}: {detail}'
+
+        route = {'api': 'openai-chat', 'model': 'fixture', 'api_key': 'secret',
+                 'base_url': 'https://fixture.test/v1', 'retry_attempts': 2}
+        client = ModelClient(route, attempt_slot=slot, error_formatter=format_error)
+        body = ErrorBody(b'{"usage":{"total_tokens":3}}')
+        error = urllib.error.HTTPError(route['base_url'], 429, 'Busy', {}, body)
+        success = self.response({'choices': [{'message': {'content': '{"ok":true}'}}]})
+        with patch('urllib.request.urlopen', side_effect=[error, success]):
+            result = client.request('Return JSON', {})
+
+        self.assertEqual(events, [('read', True), ('close', True), ('format', False)])
+        self.assertFalse(slot.locked())
+        self.assertEqual(result.payload, {'ok': True})
+        self.assertEqual(result.usage, {'total_tokens': 3})
+        self.assertEqual([r['retryable'] for r in result.requests], [True, False])
 
     def test_responses_stream_waits_for_completed_event(self):
         stream = b'\n'.join([

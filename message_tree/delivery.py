@@ -4,8 +4,7 @@ from pathlib import Path
 from typing import Any
 import uuid
 
-from demo_superagent1.db import Database
-from demo_superagent1.flow.scheduler import enqueue
+from fes_shared.inbox import enqueue_path
 
 
 class SA1DeliveryAdapter:
@@ -27,11 +26,7 @@ class SA1DeliveryAdapter:
             raise ValueError(f"outbox event id does not match message id: {event_id}")
         message.setdefault("id", message_id)
 
-        db = Database(self.database_path)
-        try:
-            receipt = enqueue(db, message)
-        finally:
-            db.close()
+        receipt = enqueue_path(self.database_path, message)
         return {"event_id": event_id or f"message:{message_id}", **receipt}
 
     def __call__(self, payload: dict[str, Any]) -> dict[str, Any]:

@@ -6,7 +6,6 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from demo_superagent1.model import ModelAdapter
 from message_tree.model import LLMProcessor, ProcessingError, validate_decision
 
 
@@ -309,20 +308,6 @@ class LLMProcessorTests(unittest.TestCase):
             self.assertEqual(len(ModelHTTPFixture.requests), 2)
             self.assertEqual(len(traces[0]["attempts"][0]["request_trace"]), 2)
             self.assertTrue(traces[0]["attempts"][0]["request_trace"][0]["retryable"])
-
-    def test_legacy_model_adapter_can_be_injected(self):
-        decision = {"schema_version": 1, "matches": [], "subscriptions": []}
-        with LocalModelServer() as server, patch.dict(os.environ, {"LLM_API_KEY": "fixture-key"}):
-            ModelHTTPFixture.response_text = json.dumps(decision)
-            adapter = ModelAdapter("live", model="legacy-fixture", api="openai-chat",
-                                   base_url=server.base_url, max_output_tokens=64)
-            processor = LLMProcessor(adapter=adapter)
-
-            result = processor.analyze({"body": "旧适配器注入"}, [], "2026-12-14T18:00:00+08:00")
-
-        self.assertIs(processor.adapter, adapter)
-        self.assertEqual(result, decision)
-        self.assertEqual(ModelHTTPFixture.requests[0]["body"]["model"], "legacy-fixture")
 
     def test_real_http_model_repairs_quote_with_previous_result(self):
         body = "年度报告将发布"

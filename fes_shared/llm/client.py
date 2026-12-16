@@ -256,12 +256,17 @@ class ModelClient:
         last = (None, None, None)
         for attempt in range(1, attempts + 1):
             started = time.monotonic()
+            http_details = None
             try:
                 with attempt_slot if attempt_slot is not None else nullcontext():
                     token = self._request_timeout.set(timeout)
                     try:
                         send = transport or self.request_once
                         last = send(url, key, body, headers=headers)
+                    except urllib.error.HTTPError as exc:
+                        # HTTPError owns a live response until its body is read and closed.
+                        http_details = self._http_error_details(exc)
+                        raise
                     finally:
                         self._request_timeout.reset(token)
                 retryable = False
@@ -271,8 +276,8 @@ class ModelClient:
                 data = getattr(exc, 'data', None)
                 usage = getattr(exc, 'usage', None)
                 detail = None
-                if isinstance(exc, urllib.error.HTTPError):
-                    detail, data, usage = self._http_error_details(exc)
+                if http_details is not None:
+                    detail, data, usage = http_details
                 error = self.error_formatter(exc, detail)
                 if key:
                     error = error.replace(key, '[REDACTED]')

@@ -21,7 +21,7 @@ class Scheduler:
         if self.store.path == ':memory:':
             yield True
             return
-        path = Path(f'{self.store.path}.scheduler.lock')
+        path = Path(f'{Path(self.store.path).resolve()}.scheduler.lock')
         with path.open('a') as handle:
             try:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -143,26 +143,27 @@ class Scheduler:
         self._finish(task, attempt, result, now)
 
     def _finish(self, task, attempt, result, now):
-        subscription = self.store.get_subscription(task['subscription_id'])
-        errors = result.error or (attempt['analysis_errors'] and 'returned message analysis failed') or self._pending_results(task)
-        incomplete = not result.complete
-        window_end = task.get('window_end')
-        fetched_at = attempt.get('fetched_at', attempt['started_at'])
-        pending_window = window_end is not None and instant(fetched_at) < instant(window_end)
-        retry_at = None
-        if (errors or incomplete) and task['attempt_count'] < self.max_attempts:
-            retry_at = result.retry_at or (instant(now) + timedelta(seconds=self.retry_seconds)).isoformat()
-            if instant(retry_at) <= instant(now):
-                retry_at = (instant(now) + timedelta(seconds=self.retry_seconds)).isoformat()
-            if window_end and instant(retry_at) > instant(window_end) and pending_window:
-                retry_at = window_end
-        elif pending_window and subscription['status'] in ACTIVE_STATUSES:
-            retry_at = window_end
-        task_status = 'queued' if retry_at else ('failed' if errors or incomplete else 'completed')
-        attempt.update(ended_at=now, complete=result.complete, error=result.error, error_type=result.error_type)
-        with self.store.transaction():
+        # Let an in-flight analysis commit its fulfillment before deciding failure.
+        # Never wait on the analysis lock while holding a SQLite write transaction.
+        with self.service._analysis_lock(), self.store.transaction():
             current_task = self.store.get_task(task['task_id'])
             subscription = self.store.get_subscription(task['subscription_id'])
+            errors = result.error or (attempt['analysis_errors'] and 'returned message analysis failed') or self._pending_results(task)
+            incomplete = not result.complete
+            window_end = task.get('window_end')
+            fetched_at = attempt.get('fetched_at', attempt['started_at'])
+            pending_window = window_end is not None and instant(fetched_at) < instant(window_end)
+            retry_at = None
+            if (errors or incomplete) and task['attempt_count'] < self.max_attempts:
+                retry_at = result.retry_at or (instant(now) + timedelta(seconds=self.retry_seconds)).isoformat()
+                if instant(retry_at) <= instant(now):
+                    retry_at = (instant(now) + timedelta(seconds=self.retry_seconds)).isoformat()
+                if window_end and instant(retry_at) > instant(window_end) and pending_window:
+                    retry_at = window_end
+            elif pending_window and subscription['status'] in ACTIVE_STATUSES:
+                retry_at = window_end
+            task_status = 'queued' if retry_at else ('failed' if errors or incomplete else 'completed')
+            attempt.update(ended_at=now, complete=result.complete, error=result.error, error_type=result.error_type)
             valid_schedule = self._current_schedule(current_task, subscription)
             if current_task['status'] == 'cancelled' or not valid_schedule:
                 task_status, retry_at = 'cancelled', None

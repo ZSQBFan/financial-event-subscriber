@@ -49,6 +49,9 @@ def build_parser() -> argparse.ArgumentParser:
     _add_db_argument(process)
     process.add_argument("--message-id", help="analyze only this message")
     process.add_argument("--now", help="explicit ISO-8601 processing time")
+    process.add_argument("--concurrency", type=int, default=4, help="maximum in-flight batch model requests (default 4)")
+    process.add_argument("--window", type=int, default=8, help="maximum pending batch analyses (default 8)")
+    process.add_argument("--max-snapshot-retries", type=int, default=3, help="recomputations per stale input (default 3)")
     _add_model_arguments(process)
 
     retry = commands.add_parser("retry", help="retry analysis for one message")
@@ -158,20 +161,21 @@ def _run(args) -> int:
                 result = service.retry_analysis(args.message_id, now=args.now)
                 print(_json(result))
                 return 0
-            messages = ([store.get_message(args.message_id)] if args.message_id
-                        else store.list_pending_analysis())
-            if args.message_id and messages[0] is None:
-                raise KeyError(args.message_id)
-            results = []
-            failed = False
-            for message in messages:
+            if args.concurrency < 1 or args.window < 1 or args.max_snapshot_retries < 0:
+                raise ValueError("positive concurrency and window, nonnegative max-snapshot-retries required")
+            if args.message_id:
+                if store.get_message(args.message_id) is None:
+                    raise KeyError(args.message_id)
                 try:
-                    results.append(service.analyze_message(message["message_id"], now=args.now))
+                    results = [service.analyze_message(args.message_id, now=args.now,
+                                                        max_snapshot_retries=args.max_snapshot_retries)]
                 except Exception as exc:
-                    failed = True
-                    results.append({"message_id": message["message_id"], "error": f"{type(exc).__name__}: {exc}"})
+                    results = [{"message_id": args.message_id, "error": f"{type(exc).__name__}: {exc}"}]
+            else:
+                results = service.process_pending(now=args.now, concurrency=args.concurrency, window=args.window,
+                                                  max_snapshot_retries=args.max_snapshot_retries)
             print(_json({"processed": len(results), "results": results}))
-            return 1 if failed else 0
+            return 1 if any('error' in row for row in results) else 0
         finally:
             store.close()
 

@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from .contracts import validate_decision
 from .domain import (DecisionConflictError, DuplicateMessageError, IdempotencyConflictError,
-                     instant, task_id, timestamp)
+                     SnapshotConflictError, instant, task_id, timestamp)
 
 
 def encode(value):
@@ -130,6 +130,11 @@ class Store:
         return [json.loads(row['data']) for row in self.all(
             "SELECT data FROM subscriptions WHERE status IN ('pending','delayed','rescheduled') ORDER BY rowid")]
 
+    def analysis_input(self, message, now):
+        excluded = (message['intake_context'] or {}).get('excluded_subscription_ids', [])
+        active = [sub for sub in self.list_active_subscriptions() if sub['subscription_id'] not in excluded]
+        return {'message': message['payload'], 'active_subscriptions': active, 'now': now}
+
     def _save_subscription(self, subscription):
         self.conn.execute('INSERT INTO subscriptions VALUES(?,?,?) ON CONFLICT(subscription_id) DO UPDATE SET status=excluded.status,data=excluded.data',
                           (subscription['subscription_id'], subscription['status'], encode(subscription)))
@@ -175,7 +180,16 @@ class Store:
                 if encode(message['decision']) != encode(decision):
                     raise DecisionConflictError(f'conflicting decision: {message_id}')
                 return {'message_id': message_id, 'decision': decision, 'status': 'already_applied'}
-            validate_decision(message['payload'], self.list_active_subscriptions(), decision, now)
+            snapshot = self.analysis_input(message, now)
+            if run_id is not None:
+                run = self.one("SELECT input FROM analysis_runs WHERE run_id=? AND message_id=? AND status='running'",
+                               (run_id, message_id))
+                if not run:
+                    raise DecisionConflictError(f'inactive analysis: {run_id}')
+                # Compare the exact, ordered input under the same write lock as the decision.
+                if run['input'] != encode(snapshot):
+                    raise SnapshotConflictError(f'analysis snapshot changed: {run_id}')
+            validate_decision(message['payload'], snapshot['active_subscriptions'], decision, now)
             for match in decision['matches']:
                 subscription = self.get_subscription(match['subscription_id'])
                 old_status = subscription['status']
@@ -208,9 +222,12 @@ class Store:
                 self.conn.execute("UPDATE analysis_runs SET status='completed',decision=?,ended_at=? WHERE run_id=?", (encode(decision), now, run_id))
         return {'message_id': message_id, 'decision': decision, 'status': 'completed'}
 
-    def list_pending_analysis(self, limit=100):
-        return [self.get_message(row['message_id']) for row in self.all(
+    def pending_analysis_ids(self, limit=100):
+        return [row['message_id'] for row in self.all(
             "SELECT message_id FROM messages WHERE analysis_status='pending' ORDER BY rowid LIMIT ?", (limit,))]
+
+    def list_pending_analysis(self, limit=100):
+        return [self.get_message(mid) for mid in self.pending_analysis_ids(limit)]
 
     def record_analysis_error(self, message_id, error, now):
         with self.transaction():
@@ -235,10 +252,11 @@ class Store:
         with self.transaction():
             self.conn.execute('INSERT INTO analysis_traces(run_id,data) VALUES(?,?)', (run_id, encode(data)))
 
-    def finish_analysis(self, run_id, now, decision=None, error=None):
+    def finish_analysis(self, run_id, now, decision=None, error=None, *, stale=False):
         with self.transaction():
-            self.conn.execute('UPDATE analysis_runs SET status=?,decision=?,error=?,ended_at=? WHERE run_id=?',
-                              ('failed' if error else 'completed', encode(decision) if decision is not None else None,
+            status = 'stale' if stale else ('failed' if error else 'completed')
+            self.conn.execute("UPDATE analysis_runs SET status=?,decision=?,error=?,ended_at=? WHERE run_id=? AND status='running'",
+                              (status, encode(decision) if decision is not None else None,
                                str(error) if error else None, now, run_id))
 
     def list_analysis_runs(self, message_id):

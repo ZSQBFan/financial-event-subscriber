@@ -1,6 +1,9 @@
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 
 from message_tree.contracts import FetchResult
@@ -61,6 +64,48 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(self.store.get_subscription('sub:seed:1')['status'], 'fail')
         self.assertEqual(len(self.store.list_task_attempts(self.store.list_tasks()[0]['task_id'])), 2)
 
+    def test_empty_deadline_fetch_waits_for_inflight_fulfillment(self):
+        service = self.service()
+        self.store.ingest({'id': 'early', 'body': 'published'}, now=NOW)
+        analyzing, release = Event(), Event()
+
+        class Processor:
+            def analyze(inner, message, active, now):
+                analyzing.set()
+                self.assertTrue(release.wait(5))
+                return {**EMPTY, 'matches': [{'subscription_id': sub['subscription_id'],
+                        'action': 'fulfilled', 'evidence': {'quote': 'published'}} for sub in active]}
+
+        def process():
+            with closing(Store(self.store.path)) as other:
+                return MessageTreeService(other, Processor()).process_pending(now=NOW)
+
+        class Executor:
+            def fetch(inner, task, attempt_id):
+                self.assertFalse(release.is_set())
+                return FetchResult([], True)
+
+        lock = service._analysis_lock
+
+        def before_lock():
+            self.assertFalse(self.store.conn.in_transaction)
+            release.set()
+            return lock()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            batch = pool.submit(process)
+            try:
+                self.assertTrue(analyzing.wait(5))
+                with patch.object(service, '_analysis_lock', before_lock):
+                    stats = Scheduler(self.store, service, Executor()).run_due_tasks(DUE)
+            finally:
+                release.set()
+            self.assertEqual(batch.result()[0]['status'], 'completed')
+        self.assertEqual(stats['executed'], 1)
+        self.assertEqual(self.store.get_subscription('sub:seed:1')['status'], 'fulfilled')
+        self.assertEqual(self.store.list_tasks()[0]['status'], 'completed')
+        self.assertEqual(len(self.store.list_analysis_runs('early')), 1)
+
     def test_early_fulfilled_task_still_executes(self):
         service = self.service()
         self.store.ingest({'id': 'early', 'body': 'published'}, now=NOW)
@@ -75,6 +120,15 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(calls[0]['excluded_subscription_ids'], ['sub:seed:1'])
         self.assertIsNotNone(self.store.get_message('later'))
         self.assertEqual(self.store.get_subscription('sub:seed:1')['status'], 'fulfilled')
+
+    def test_database_symlink_cannot_start_a_second_scheduler(self):
+        service = self.service()
+        alias = Path(self.store.path).with_name('alias.sqlite')
+        alias.symlink_to(self.store.path)
+        with closing(Store(alias)) as other, Scheduler(self.store, service, None)._lock() as acquired:
+            self.assertTrue(acquired)
+            second = Scheduler(other, MessageTreeService(other, service.processor), None)
+            self.assertTrue(second.run_due_tasks(NOW)['locked'])
 
     def test_returned_reschedule_is_not_failed_by_old_task(self):
         service = self.service()

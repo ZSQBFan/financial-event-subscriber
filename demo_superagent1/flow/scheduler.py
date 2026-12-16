@@ -10,9 +10,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from threading import BoundedSemaphore, Event
 
+from fes_shared.inbox import enqueue as enqueue_inbox
+
 from ..config import (DELIVERY_ATTEMPTS, POLL_INTERVAL, review_concurrency, review_retries,
                       tagger_concurrency, window_multiplier)
-from ..db import Database, content_hash, now
+from ..db import Database, now
 from ..model import model_attempt_slot
 from ..objects import load_object_index
 from .handoff import handoff_is_eligible, refresh_worker_handoff
@@ -25,26 +27,7 @@ from .tickets import ticket_review_state
 
 
 def enqueue(db: Database, message: dict) -> dict:
-    if not isinstance(message, dict) or not isinstance(message.get('id'), str) or not message['id'].strip():
-        raise ValueError('inbox message requires a nonempty string id')
-    for key in ('origin', 'etype', 'title', 'body'):
-        if key in message and not isinstance(message[key], str):
-            raise ValueError(f'inbox message {key} must be a string')
-    message = {'revision': 1, **message}
-    mid = message['id']
-    fingerprint = content_hash(message)
-    payload = json.dumps(message, ensure_ascii=False, sort_keys=True)
-    with db.transaction(immediate=True) as conn:
-        saved = db.one('SELECT payload_hash,status FROM pipeline_inbox WHERE message_id=?', (mid,))
-        existing = db.one('SELECT content_hash FROM messages WHERE id=?', (mid,))
-        if ((saved and saved['payload_hash'] != fingerprint) or
-                (existing and existing['content_hash'] != fingerprint)):
-            raise ValueError(f'immutable message conflict: {mid}')
-        if saved:
-            return {'message_id': mid, 'inserted': False, 'status': saved['status']}
-        conn.execute('INSERT INTO pipeline_inbox(message_id,payload_json,payload_hash,status,updated_at) VALUES(?,?,?,?,?)',
-                     (mid, payload, fingerprint, 'queued', now()))
-    return {'message_id': mid, 'inserted': True, 'status': 'queued'}
+    return enqueue_inbox(db.conn, message)
 
 
 @contextmanager

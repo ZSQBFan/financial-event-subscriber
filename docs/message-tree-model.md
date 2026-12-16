@@ -40,8 +40,11 @@ Processor.analyze(
     now: str,
     *,
     trace_sink: Callable[[dict[str, Any]], None] | None = None,
+    attempt_slot=None,
 ) -> dict[str, Any]
 ```
+
+During [batch analysis](message-tree-mvp.md#batch-analysis), `LLMProcessor.analyze` accepts an optional `attempt_slot` semaphore. The built-in client holds a slot for each HTTP attempt. An injected adapter holds one for each `request` call. Custom processors and adapters shared across batch workers must be thread-safe.
 
 ## Decision validation
 

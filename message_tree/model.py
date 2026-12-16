@@ -45,14 +45,14 @@ class _MessageTreeAdapter:
             self.route = resolved.as_dict(include_empty=True)
             self.route["route_error"] = str(exc)
 
-    def request(self, system, context, tools=None, *, stage=None, previous_result=None, **kwargs):
+    def request(self, system, context, tools=None, *, stage=None, previous_result=None, attempt_slot=None, **kwargs):
         if self.route.get("route_error"):
             from fes_shared.llm.client import ModelResult
             return ModelResult(None, self.mode, self.route.get("model") or "", "", 0,
                                error=self.route["route_error"])
         return ModelClient(route=self.route, mode=self.mode).request(
             system, context, tools, stage=stage, previous_result=previous_result,
-            prompt_prefix="Return only JSON. Input data:")
+            attempt_slot=attempt_slot, prompt_prefix="Return only JSON. Input data:")
 
 
 @dataclass
@@ -78,7 +78,7 @@ class DecisionValidationError(ValueError):
 
 
 class LLMProcessor:
-    """Analyze one raw message using the configured SA1 model transport."""
+    """Analyze one raw message using the shared model transport."""
 
     def __init__(
         self,
@@ -117,11 +117,21 @@ class LLMProcessor:
         now: str,
         *,
         trace_sink: Callable[[dict[str, Any]], None] | None = None,
+        attempt_slot=None,
     ) -> dict[str, Any]:
+        def send(context, **kwargs):
+            if attempt_slot is not None and not isinstance(self.adapter, _MessageTreeAdapter):
+                # An injected adapter may have no notion of per-attempt limits.
+                with attempt_slot:
+                    return self.adapter.request(_prompt("analysis"), context, stage=None, **kwargs)
+            if attempt_slot is not None:
+                kwargs['attempt_slot'] = attempt_slot
+            return self.adapter.request(_prompt("analysis"), context, stage=None, **kwargs)
+
         sink = trace_sink if trace_sink is not None else self.trace_sink
         context = self._context(message, active_subscriptions, now)
         session = RepairSession(limit=self.repair_attempts, result_key="schema_version")
-        current = self.adapter.request(_prompt("analysis"), context, stage=None)
+        current = send(context)
         lineage = [self._attempt_record(0, current)]
         step = session.advance(response=current)
         initial_issues = []
@@ -181,8 +191,7 @@ class LLMProcessor:
                 "repair_attempt": request.attempt,
                 "repair_limit": self.repair_attempts,
             }
-            current = self.adapter.request(_prompt("analysis"), repair_context, stage=None,
-                                           previous_result=request.previous_result)
+            current = send(repair_context, previous_result=request.previous_result)
             lineage.append(self._attempt_record(request.attempt, current, request.feedback))
             lineage[-1]["mode"] = "field_patch" if request.mode == "fields" else request.mode
             step = session.advance(response=current)

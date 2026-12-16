@@ -17,6 +17,10 @@ class DecisionConflictError(ValueError):
     pass
 
 
+class SnapshotConflictError(ValueError):
+    pass
+
+
 def timestamp(value: str | None = None) -> str:
     if value is None:
         return datetime.now(timezone.utc).isoformat()

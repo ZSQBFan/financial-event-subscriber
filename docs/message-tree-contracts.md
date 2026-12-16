@@ -60,7 +60,11 @@ Subscription status values are `pending`, `fulfilled`, `delayed`, `rescheduled`,
 
 Relationship `kind` values are `message_creates_subscription`, `message_fulfills_subscription`, `message_updates_subscription`, `task_returns_message`, `subscription_obtains_message`, and `task_error`. Edges are many-to-many and immutable/idempotent under the same decision application. Subscription status events retain `subscription_id`, `old_status`, `new_status`, `message_id`, `evidence`, `occurred_at`, and optional schedule fields.
 
-Analysis errors are stored against `message_id` in `analysis_errors` with `attempt`, `error_type`, `error_text`, `occurred_at`, and `resolved_at`. Each analysis also creates an `analysis_runs` row before the model call, retaining the input snapshot, attempt number, started/ended timestamps, status, decision and error. Optional processor `trace_sink` events are persisted in `analysis_traces` and exposed by `list_analysis_runs(message_id)`. A per-message process lock serializes cross-process retries. Interrupted runs become `interrupted` on the next retry. Successful run completion commits atomically with its decision. The message remains durable, its analysis remains retryable, and its SA1 outbox remains independently deliverable. A processor exception is raised to the caller after the error record is committed. Retrying analysis never re-ingests or duplicates the message.
+Analysis errors are stored against `message_id` in `analysis_errors` with `attempt`, `error_type`, `error_text`, `occurred_at`, and `resolved_at`. Each analysis also creates an `analysis_runs` row before the model call, retaining the input snapshot, attempt number, started/ended timestamps, status, decision and error. Optional processor `trace_sink` events are persisted in `analysis_traces` and exposed by `list_analysis_runs(message_id)`.
+
+A database-wide file lock serializes analysis invocations on the same database. Within a [batch](message-tree-mvp.md#batch-analysis), model requests may overlap. At each message's turn to commit, the write transaction verifies that the run is still active and its input snapshot still matches, including the ordered list of active subscriptions visible to that message. If the snapshot changed and retries remain, the coordinator marks the run `stale` and starts a new analysis outside the transaction using the original `now`. Exhaustion marks the final run `failed`, records `SnapshotConflictError` and leaves the message `pending`.
+
+Interrupted runs become `interrupted` on the next retry. Successful run completion commits atomically with its decision. The message remains durable, its analysis remains retryable, and its SA1 outbox remains independently deliverable. Single-message calls raise processor exceptions after recording them. Batch processing records individual failures and continues in order. Retrying analysis never re-ingests or duplicates the message.
 
 ## Store and service surface
 
@@ -100,19 +104,29 @@ MessageTreeService.ingest_message(
     *, delivery_key: str | None = None,
     now: str | None = None,
 ) -> dict[str, Any]
-MessageTreeService.analyze_message(message_id: str, *, now: str | None = None) -> dict[str, Any]
+MessageTreeService.analyze_message(
+    message_id: str, *, now: str | None = None, max_snapshot_retries: int = 3,
+) -> dict[str, Any]
+MessageTreeService.process_pending(
+    *, now: str | None = None, concurrency: int = 4, window: int = 8,
+    max_snapshot_retries: int = 3,
+) -> list[dict[str, Any]]
 MessageTreeService.retry_analysis(message_id: str, *, now: str | None = None) -> dict[str, Any]
 ```
 
 `ingest_message` first commits the immutable Message, SA1 outbox record, and pending-analysis row in one short SQLite transaction. Only after commit may it invoke SA1 enqueue and processor analysis. SA1 delivery errors leave outbox work retryable. Analysis errors leave the raw message and outbox intact and are independently retryable. An optional `delivery_key` makes retry of the same runtime result idempotent; absent that key each acquisition is a new Message. `analyze_message` snapshots active subscriptions and releases all transactions before calling the processor, then applies the validated decision atomically.
 
-`ingest_message` returns the persisted Message row with `message_id`, `payload`, `raw_payload`, `intake_context`, `ingested_at`, `delivery_key`, `analysis_status`, and `decision`. A delivery-key replay returns the same row without invoking analysis again. An explicit `retry_analysis` retries a pending analysis. Analysis methods return `{message_id, decision, status}`, where status is `completed` or `already_applied`.
+`ingest_message` returns the persisted Message row with `message_id`, `payload`, `raw_payload`, `intake_context`, `ingested_at`, `delivery_key`, `analysis_status`, and `decision`. A delivery-key replay returns the same row without invoking analysis again. An explicit `retry_analysis` retries a pending analysis. Single-message analysis methods return `{message_id, decision, status}`, where status is `completed` or `already_applied`.
+
+`process_pending` selects up to 100 pending IDs at the start of the batch. It returns a list in ingestion order, with a single-message result for each success and `{message_id, error}` for each failure. FIFO applies only to the selected batch. A later retry of a failed message does not reprocess subsequent messages that already committed.
 
 Each new message and explicitly retried unfinished analysis starts an independent processor conversation. A retry creates a new `analysis_runs` row using the then-current active subscriptions and `now`, retaining earlier run traces and errors. Continuous correction history is scoped to the single processor invocation. An already applied decision is returned directly.
 
 ## Outbox and SA1 integration
 
-SA1-compatible input is `message['payload']`; the receiver's existing `demo_superagent1.flow.scheduler.enqueue(db, message)` accepts a message dictionary with nonempty string `id` and preserves its payload through its inbox. The message tree stores a durable outbox item with stable `event_id = "message:<message_id>"`, payload equal to the normalized message, status, attempt count, `owner_id`, `lease_until`, `next_attempt_at`, `last_error`, timestamps, and optional receipt. Delivery is at-least-once. A receiver should use the event ID as its idempotency key when supported. `claim_outbox` atomically selects due pending/retry rows and running rows whose lease expired, increments attempts, and renews the claim lease. The default lease is 60 seconds. Acknowledgment and failure require the current owner ID, so stale workers cannot overwrite a recovered claim. Outbox claim/ack/fail transitions are transactional. Delivery failure cannot roll back message persistence or subscription analysis.
+Message Tree sends `message['payload']` to `fes_shared.inbox.enqueue_path(path, message)`. On a new database this creates only `pipeline_inbox` and its index. SA1 initializes its other tables when it opens the file. Its existing `demo_superagent1.flow.scheduler.enqueue(db, message)` uses the same writer. Both require a nonempty string `id`, reuse an existing inbox row on identical redelivery and reject conflicting content under the same ID.
+
+The message tree stores a durable outbox item with stable `event_id = "message:<message_id>"`, payload equal to the normalized message, status, attempt count, `owner_id`, `lease_until`, `next_attempt_at`, `last_error`, timestamps, and optional receipt. Delivery is at-least-once. A receiver should use the event ID as its idempotency key when supported. `claim_outbox` atomically selects due pending/retry rows and running rows whose lease expired, increments attempts, and renews the claim lease. The default lease is 60 seconds. Acknowledgment and failure require the current owner ID, so stale workers cannot overwrite a recovered claim. Outbox claim/ack/fail transitions are transactional. Delivery failure cannot roll back message persistence or subscription analysis.
 
 ## Task and executor contracts
 
@@ -138,6 +152,8 @@ class FetchResult:
 Every returned message is immediately sent through `ingest_message` with `delivery_key=f"{task_id}:{attempt_id}:{index}"`, including partial results accompanying a fetch error. A fetch error preserves the first error and links any subsequent attempt with `previous_attempt_id`; it does not imply business failure. Only a complete retrieval that reaches the end of the relevant window with no target message can set subscription status to `fail`. Delayed with no explicit new time creates no scheduled task. Window tasks make a finite, explicit retry plan within the window and never busy-poll. Before execution, re-read subscription status and attach already-fulfilled target IDs to the task's match-exclusion list, while preserving and executing the original task.
 
 `Scheduler(store, service, executor, *, max_attempts=3, retry_seconds=60)` exposes `run_due_tasks(now=None)` and alias `run_due`. The result contains `executed`, `recovered`, and `locked`. Fetch results are durably saved before ingesting their messages. On restart, a saved result is ingested with the original delivery keys. Pending analysis from earlier task results is retried before another fetch and prevents a business failure while unresolved. Both task claim and completion re-read current task and schedule. Complete empty window retrieval at its opening schedules one final retrieval at `window_end`. Execution errors retry with a positive delay up to the configured attempt bound, with a final window-end check when applicable.
+
+Before deciding whether to mark a subscription `fail`, the scheduler waits for any analysis batch already running on the same database to finish. Other `pending` messages outside that batch may still await analysis when the scheduler makes its decision.
 
 An attempt retains `fetched_at`. Deadline decisions use that actual retrieval timestamp, including during restart recovery, so recovering an early empty retrieval after the window closes still triggers the final deadline retrieval. Recovery scans unfinished attempts even when an earlier returned message already cancelled the task, preserving all remaining returned messages. `executed` counts claimed attempts and excludes due tasks invalidated earlier in the same batch.
 
