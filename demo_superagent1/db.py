@@ -149,6 +149,13 @@ CREATE TABLE IF NOT EXISTS handoff_receipts (
   received_at TEXT NOT NULL, result TEXT NOT NULL
 );
 {INBOX_SCHEMA}
+CREATE TABLE IF NOT EXISTS tagger_handoffs (
+  sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+  message_id TEXT NOT NULL UNIQUE REFERENCES messages(id),
+  status TEXT NOT NULL CHECK(status IN ('pending','running','completed','failed')),
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tagger_handoffs_status ON tagger_handoffs(status, sequence);
 CREATE TABLE IF NOT EXISTS handoff_refresh_queue (
   message_id TEXT PRIMARY KEY REFERENCES messages(id)
 );

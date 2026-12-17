@@ -6,6 +6,8 @@
 
 第二套 [Worker 多层目录测试包](review_trees/README.md) 用预置目录和固定模型响应，在初审与提交之间改变目录或工单状态。它独立于默认消息库和 FIFO20 回放。
 
+[Tagger Ready 离线中文金融消息集](tagger_ready/README.md) 覆盖空库、多层多树、多父目录、查询轨迹、并发目录变化与重打／沿用判据。
+
 ## 追加样例
 
 1. 在消息文件末尾追加一个完整的 JSON 对象，填写唯一的 `message_id`、`source`、`title`、`body`、`published_at`、`url` 和 `tickers`。

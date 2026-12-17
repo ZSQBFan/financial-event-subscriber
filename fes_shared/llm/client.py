@@ -1,6 +1,7 @@
 """Protocol-neutral result and HTTP client for JSON LLM providers."""
 from __future__ import annotations
 
+import base64
 import errno
 import json
 import re
@@ -15,6 +16,43 @@ from http.client import HTTPException
 from itertools import count
 from typing import Any
 from urllib.parse import urlsplit
+from uuid import uuid4
+
+from .audit import AuditWriteError, redact, redact_wire
+
+
+_wire_capture = ContextVar('shared_llm_wire_capture', default=None)
+
+
+class _CapturedResponse:
+    def __init__(self, response, capture):
+        self.response, self.capture = response, capture
+
+    def __getattr__(self, name):
+        return getattr(self.response, name)
+
+    def __enter__(self):
+        self.response.__enter__()
+        return self
+
+    def __exit__(self, *args):
+        return self.response.__exit__(*args)
+
+    def read(self, *args):
+        try:
+            data = self.response.read(*args)
+        except HTTPException as exc:
+            partial = getattr(exc, 'partial', None)
+            if isinstance(partial, bytes):
+                self.capture['chunks'].append(partial)
+            raise
+        self.capture['chunks'].append(data)
+        return data
+
+    def __iter__(self):
+        for line in self.response:
+            self.capture['chunks'].append(line)
+            yield line
 
 
 
@@ -50,8 +88,9 @@ class ModelClient:
     _request_timeout = ContextVar('shared_llm_request_timeout', default=None)
 
     def __init__(self, route=None, *, mode='live', prompt_prefix='', timeout=None,
-                 retry_attempts=1, tool_executor=None, transport=None, attempt_slot=None,
-                 tool_concurrency=1, parallel_tool_names=(), parse_error=None, error_formatter=None):
+                  retry_attempts=1, tool_executor=None, transport=None, attempt_slot=None,
+                  tool_concurrency=1, parallel_tool_names=(), parse_error=None, error_formatter=None,
+                  observer=None, association=None):
         self.route = route or {}
         self.mode = mode
         self.prompt_prefix = prompt_prefix
@@ -64,6 +103,8 @@ class ModelClient:
         self.parallel_tool_names = frozenset(parallel_tool_names)
         self.parse_error = parse_error
         self.error_formatter = error_formatter or request_error
+        self.observer = observer
+        self.association = association or {}
 
     def _setting(self, name, fallback=None):
         if isinstance(self.route, dict):
@@ -97,8 +138,26 @@ class ModelClient:
         raw = None
         recorded_raw = None
         params = {'api': api, 'base_url': base_url, 'reasoning_effort': route.get('reasoning_effort')}
+        request_id = uuid4().hex if self.observer is not None else None
+
+        def emit(kind, **event):
+            if request_id is None:
+                return
+            try:
+                self.observer(redact({'kind': kind, 'request_id': request_id, **event}, api_key))
+            except Exception:
+                raise AuditWriteError(request_id, kind) from None
+
+        if request_id:
+            params['audit_request_id'] = request_id
+            emit('request_started', stage=stage, model=model, api=api,
+                 association=self.association,
+                 previous_request_id=(previous_result.params or {}).get('audit_request_id')
+                 if previous_result else None)
 
         def make_result(payload=None, error=None, response=None):
+            emit('request_finished', error=error, usage=self._combined_usage(requests),
+                 attempt_count=len(requests))
             turns = visible_messages(api, messages) if conversation is not None else []
             saved_conversation = None
             final_prompt = prompt
@@ -130,7 +189,8 @@ class ModelClient:
                     url, api_key, body, headers, requests, turn,
                     transport=transport or self.transport,
                     attempt_slot=self.attempt_slot if attempt_slot is None else attempt_slot,
-                    model=model, timeout=route.get('timeout'), retry_attempts=route.get('retry_attempts'))
+                    model=model, timeout=route.get('timeout'), retry_attempts=route.get('retry_attempts'),
+                    audit_emit=emit if request_id else None, audit_request_id=request_id)
                 raw = response
                 if error:
                     return make_result(error=error, response=response)
@@ -181,6 +241,8 @@ class ModelClient:
                 if fenced:
                     params['output_normalization'] = 'markdown_json_fence'
                 return make_result(payload=payload, response=response)
+        except AuditWriteError:
+            raise
         except Exception as exc:
             message = str(exc).replace(api_key, '[REDACTED]') if api_key else str(exc)
             return make_result(error=f'live request failed: {message}', response=raw)
@@ -249,7 +311,8 @@ class ModelClient:
         return url, body, auth_headers
 
     def _request_retried(self, url, key, body, headers, requests, turn, *, transport=None,
-                         attempt_slot=None, model=None, timeout=None, retry_attempts=None):
+                          attempt_slot=None, model=None, timeout=None, retry_attempts=None,
+                          audit_emit=None, audit_request_id=None):
         attempts = retry_attempts if type(retry_attempts) is int else self.retry_attempts
         attempts = attempts if type(attempts) is int else 1
         attempts = max(1, attempts)
@@ -257,6 +320,17 @@ class ModelClient:
         for attempt in range(1, attempts + 1):
             started = time.monotonic()
             http_details = None
+            capture = {'chunks': [], 'http_status': None}
+            if audit_emit:
+                endpoint = urlsplit(url)
+                hostname = endpoint.hostname or ''
+                if ':' in hostname and not hostname.startswith('['):
+                    hostname = f'[{hostname}]'
+                if endpoint.port is not None:
+                    hostname += f':{endpoint.port}'
+                audit_emit('attempt_started', turn=turn, attempt=attempt, model=model,
+                           endpoint=f'{endpoint.scheme}://{hostname}{endpoint.path}', body=body)
+            wire_token = _wire_capture.set(capture) if audit_emit else None
             try:
                 with attempt_slot if attempt_slot is not None else nullcontext():
                     token = self._request_timeout.set(timeout)
@@ -270,7 +344,11 @@ class ModelClient:
                     finally:
                         self._request_timeout.reset(token)
                 retryable = False
+            except AuditWriteError:
+                raise
             except Exception as exc:
+                if isinstance(exc, urllib.error.HTTPError):
+                    capture['http_status'] = exc.code
                 retryable = (is_retryable_transport(exc) or isinstance(exc, TransportInterrupted)
                              or hasattr(exc, 'data') and hasattr(exc, 'usage'))
                 data = getattr(exc, 'data', None)
@@ -282,11 +360,21 @@ class ModelClient:
                 if key:
                     error = error.replace(key, '[REDACTED]')
                 last = (data, error, usage)
+            finally:
+                if wire_token is not None:
+                    _wire_capture.reset(wire_token)
             data, error, usage = last
-            requests.append({'turn': turn, 'attempt': attempt, 'model': model, 'usage': usage, 'error': error,
-                             'reported_model': data.get('model') if isinstance(data, dict) else None,
-                             'elapsed_ms': int((time.monotonic() - started) * 1000),
-                             'retryable': retryable, 'exhausted': retryable and attempt == attempts})
+            entry = {'turn': turn, 'attempt': attempt, 'model': model, 'usage': usage, 'error': error,
+                              'reported_model': data.get('model') if isinstance(data, dict) else None,
+                              'elapsed_ms': int((time.monotonic() - started) * 1000),
+                              'retryable': retryable, 'exhausted': retryable and attempt == attempts}
+            if audit_emit:
+                entry['audit_request_id'] = audit_request_id
+                wire = redact_wire(b''.join(capture['chunks']), key)
+                audit_emit('attempt_finished', **{k: v for k, v in entry.items() if k != 'audit_request_id'},
+                           response=data, http_status=capture['http_status'],
+                           wire_body_base64=base64.b64encode(wire).decode() if wire else None)
+            requests.append(entry)
             if not retryable or attempt == attempts:
                 return data, error, usage
         return last
@@ -294,8 +382,12 @@ class ModelClient:
     @staticmethod
     def _http_error_details(exc):
         try:
-            body = exc.read(64 * 1024)
-        except (OSError, HTTPException, ValueError):
+            body = exc.read() if _wire_capture.get() is not None else exc.read(64 * 1024)
+            if (capture := _wire_capture.get()) is not None:
+                capture['chunks'].append(body)
+        except (OSError, HTTPException, ValueError) as error:
+            if (capture := _wire_capture.get()) is not None and isinstance(getattr(error, 'partial', None), bytes):
+                capture['chunks'].append(error.partial)
             return str(exc.reason), {}, None
         finally:
             try:
@@ -411,7 +503,11 @@ class ModelClient:
         request = urllib.request.Request(url, data=json.dumps(body).encode(), headers={
             'Content-Type': 'application/json', 'User-Agent': self.user_agent, **auth_headers,
         })
-        return urllib.request.urlopen(request, timeout=self._request_timeout.get())
+        response = urllib.request.urlopen(request, timeout=self._request_timeout.get())
+        if (capture := _wire_capture.get()) is not None:
+            capture['http_status'] = getattr(response, 'status', None)
+            return _CapturedResponse(response, capture)
+        return response
 
     @staticmethod
     def sse_data(response):

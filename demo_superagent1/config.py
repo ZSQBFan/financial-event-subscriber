@@ -25,6 +25,7 @@ DEEPSEEK_BASE_URL = 'https://api.deepseek.com'
 TAGGER_CONCURRENCY = 4
 REVIEW_CONCURRENCY = 4
 WINDOW_MULTIPLIER = 2
+ROUTER_WINDOW = 4
 TOOL_CONCURRENCY = 8
 MAX_RE_REVIEWS = 2
 DELIVERY_ATTEMPTS = 4
@@ -50,6 +51,10 @@ def review_concurrency(value=None):
 
 def window_multiplier(value=None):
     return positive_int(configured_value(value, 'LLM_WINDOW_MULTIPLIER', WINDOW_MULTIPLIER))
+
+
+def router_window(value=None):
+    return positive_int(configured_value(value, 'LLM_ROUTER_WINDOW', ROUTER_WINDOW))
 
 
 def review_retries(value=None):
@@ -129,6 +134,8 @@ def add_scheduler_arguments(parser):
                         help=f'override LLM_REVIEW_CONCURRENCY (default: {REVIEW_CONCURRENCY})')
     parser.add_argument('--window-multiplier', type=positive_int,
                         help=f'override LLM_WINDOW_MULTIPLIER (default: {WINDOW_MULTIPLIER})')
+    parser.add_argument('--router-window', type=positive_int,
+                        help=f'override LLM_ROUTER_WINDOW (default: {ROUTER_WINDOW})')
     parser.add_argument('--review-order', choices=('ready', 'fifo'),
                         help='Worker commit order (default: ready; batch-ordered replay: fifo)')
     parser.add_argument('--delivery-attempts', type=positive_int, default=DELIVERY_ATTEMPTS)

@@ -13,7 +13,7 @@ import sqlite3
 from demo_superagent1.config import (DEFAULT_MANIFEST, DEFAULT_MESSAGES, MODEL_STAGES,
                                      add_model_arguments, add_scheduler_arguments, model_api_key,
                                      model_overrides, positive_int, review_concurrency, review_retries,
-                                     stage_model_env, tagger_concurrency, window_multiplier)
+                                     router_window, stage_model_env, tagger_concurrency, window_multiplier)
 from demo_superagent1.db import Database
 from demo_superagent1.durable_pipeline import enqueue, run_pipeline, sqlite_delivery
 from demo_superagent1.model import ModelAdapter
@@ -162,6 +162,7 @@ def replay(args, rows, normalized, summary):
     reviewers = positive_int(review_concurrency(args.reviewers))
     max_re_reviews = review_retries(args.max_re_reviews)
     multiplier = window_multiplier(args.window_multiplier)
+    routing_window = router_window(args.router_window)
     review_order = getattr(args, 'review_order', None) or 'fifo'
     catalogue = args.catalogue.read_bytes() if args.catalogue is not None else None
     output = args.output
@@ -171,6 +172,7 @@ def replay(args, rows, normalized, summary):
                    reasoning_effort=model.reasoning_effort if stage_models else None,
                    api=model.api if stage_models else None, stage_models=stage_models,
                    taggers=taggers, reviewers=reviewers, window_multiplier=multiplier, review_order=review_order,
+                   router_window=routing_window,
                    tool_concurrency=model.tool_concurrency,
                    max_re_reviews=max_re_reviews, delivery_attempts=args.delivery_attempts,
                    poll_interval=args.poll_interval, batches=[], status='running')
@@ -189,8 +191,9 @@ def replay(args, rows, normalized, summary):
             offset += size
             stats = run_pipeline(db, model, partial(sqlite_delivery, output / 'sink.sqlite'),
                                  taggers=taggers, reviewers=reviewers, batch_ordered=True,
-                                 delivery_limit=args.delivery_attempts, poll_interval=args.poll_interval,
-                                  max_re_reviews=max_re_reviews, multiplier=multiplier, review_order=review_order)
+                                  delivery_limit=args.delivery_attempts, poll_interval=args.poll_interval,
+                                  max_re_reviews=max_re_reviews, multiplier=multiplier, review_order=review_order,
+                                  router_window=routing_window)
             failed |= any(stats[key] for key in ('intake_failed', 'review_failed', 'delivery_failed'))
             with closing(sqlite3.connect(output / f'batch-{number:03d}.sqlite')) as snapshot:
                 db.conn.backup(snapshot)

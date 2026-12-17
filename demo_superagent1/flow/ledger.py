@@ -8,6 +8,7 @@ from typing import Any
 from ..db import Database, now, stable_id
 from ..model import ModelResult
 from ..prompts import PROMPT_VERSION
+from fes_shared.llm.audit import AuditWriteError, ModelAudit
 
 
 def _json(v: Any) -> str:
@@ -27,7 +28,25 @@ def record_model(db: Database, role: str, result: ModelResult, *, repair: dict |
         response['requests'] = result.requests
     db.conn.execute('INSERT INTO model_runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?)', (rid, role, result.mode, result.model, _json(result.params or {}), PROMPT_VERSION, result.prompt, _json(response), _json(result.usage) if result.usage else None, result.elapsed_ms, result.error, now()))
     db.conn.commit()
+    record_model_disposition(result, 'model_run_linked', model_run_id=rid, role=role)
     return rid
+
+
+def record_model_disposition(result: ModelResult, kind: str, **metadata) -> None:
+    """Append a result disposition; transport evidence remains immutable."""
+    params = result.params or {}
+    request_id, path = params.get('audit_request_id'), params.get('audit_ledger_path')
+    if request_id and path:
+        try:
+            ModelAudit(path)({'kind': kind, 'request_id': request_id, **metadata})
+        except Exception:
+            raise AuditWriteError(request_id, kind) from None
+
+
+def record_tagger_disposition(prepared, kind: str, **metadata) -> None:
+    for result, *_ in prepared.attempts:
+        record_model_disposition(result, kind, **metadata)
+
 
 def audit(db: Database, mid: str, op: str, inputs: Any, outputs: Any) -> None:
     db.conn.execute('INSERT INTO query_audit VALUES(?,?,?,?,?,?)', (stable_id('query',mid,op,now()),mid,op,_json(inputs),_json(outputs),now()))

@@ -11,6 +11,7 @@ from typing import Any, Callable
 
 from fes_shared.llm.client import ModelClient, ModelResult, TransportInterrupted as ModelClientTransportInterrupted
 from fes_shared.llm.routing import prepare_route, resolve_route
+from fes_shared.llm.audit import ModelAudit, audit_path
 
 from . import anthropic_messages, tools as web_tools
 from .config import (ANTHROPIC_MESSAGES, APIS, CHAT_OUTPUT_TOKEN_FIELDS, DEFAULT_API, DEFAULT_FAKE_MODEL,
@@ -54,6 +55,8 @@ class ModelAdapter:
         self._max_output_tokens = configured_value(max_output_tokens, 'LLM_MAX_OUTPUT_TOKENS', None)
         self._chat_output_token_field = configured_value(chat_output_token_field, 'LLM_CHAT_OUTPUT_TOKEN_FIELD', None)
         self._prepared_routes = {}
+        self._audit = None
+        self._audit_path = None
         self._stage_overrides = {}
         for stage in MODEL_STAGES:
             options = (stage_overrides or {}).get(stage, {})
@@ -61,6 +64,13 @@ class ModelAdapter:
                 field: options.get(field) for field in STAGE_MODEL_FIELDS
                 if options.get(field) is not None
             }
+
+    def bind_audit(self, database_path):
+        """Attach this run's durable attempt sink before executor threads start."""
+        path = audit_path(database_path)
+        if path != self._audit_path:
+            self._audit = ModelAudit(path) if path else None
+            self._audit_path = path
 
     def model_settings(self, stage: str | None = None) -> dict[str, Any]:
         route = self._route_settings(stage)
@@ -155,10 +165,14 @@ class ModelAdapter:
                              attempt_slot=model_attempt_slot.get(), tool_concurrency=self.tool_concurrency,
                              parallel_tool_names=('web_search', 'web_fetch'),
                              parse_error=lambda text, exc: json_error(text, exc),
-                             error_formatter=self._request_error)
+                             error_formatter=self._request_error, observer=self._audit,
+                             association={name + '_id': context[name]['id'] for name in ('message', 'ticket')
+                                          if isinstance(context.get(name), dict) and 'id' in context[name]})
         result = client.request(system, context, tools, history_lookup=history_lookup, local_tool=local_tool,
                                 stage=stage, previous_result=previous_result, route=route)
         result.params = result.params or {}
+        if self._audit_path:
+            result.params['audit_ledger_path'] = self._audit_path
         result.params.update({'api': api, 'base_url': base, 'reasoning_effort': settings['reasoning_effort'],
                               'prompt_sha256': hashlib.sha256(
                                   (result.conversation or {}).get('system', system).encode()).hexdigest(),

@@ -16,16 +16,18 @@ from ..objects import load_object_index
 from fes_shared.llm.repair import RepairSession
 from .handoff import _mark_handoff_blocked, refresh_handoff
 from .ledger import (_json, _payload_fingerprint, archive_session, audit, record_model,
-                     set_stage, stage_row)
+                     record_tagger_disposition, set_stage, stage_row)
 from .model_wait import TaggerCall, run_inline
 from .routing import RouteError, _model_call, _route_proposal
 from .tickets import _proposal_key, _routed_evidence
+from .tagger_scope import build_scope, can_reuse
 
 
 @dataclass
 class TaggerWork:
     index_version: str
     attempts: list
+    scope: Any = None
 
 
 def _tagger_attempts(model, message, index):
@@ -102,7 +104,23 @@ def _validate_tagger_attempts(model, message, index, original, budget):
 
 def prepare_tagger(model, message, index):
     version = _payload_fingerprint(index)
-    return TaggerWork(version, list(_tagger_attempts(model, message, index)))
+    attempts = list(_tagger_attempts(model, message, index))
+    return TaggerWork(version, attempts, build_scope(model, index, attempts))
+
+
+def prepared_is_current(prepared, index, stats=None):
+    version = _payload_fingerprint(index)
+    if prepared.index_version == version:
+        return True
+    reusable = can_reuse(prepared.scope, index)
+    record_tagger_disposition(prepared, 'snapshot_reused' if reusable else 'snapshot_discarded',
+                              old_fingerprint=prepared.index_version, new_fingerprint=version)
+    if stats is not None:
+        stats['tagger_snapshot_conflicts'] += 1
+        stats['tagger_snapshot_reuses' if reusable else 'tagger_retags'] += 1
+    if reusable:
+        prepared.index_version = version
+    return reusable
 
 
 def needs_tagger(db, message):
@@ -119,6 +137,8 @@ def needs_tagger(db, message):
 
 def ingest_batch(db, messages, model, *, concurrency=None):
     """Yield results in input order. Each invocation is one intake phase."""
+    if hasattr(model, 'bind_audit'):
+        model.bind_audit(db.path)
     concurrency = tagger_concurrency(concurrency)
     if concurrency < 1:
         raise ValueError('tagger concurrency must be positive')
@@ -151,7 +171,9 @@ def ingest_message(db: Database, message: dict[str, Any], model: ModelAdapter, *
     return run_inline(intake_steps(db, message, model, prepared=prepared))
 
 
-def intake_steps(db, message, model, *, prepared=None):
+def intake_steps(db, message, model, *, prepared=None, tagger_only=False):
+    if hasattr(model, 'bind_audit'):
+        model.bind_audit(db.path)
     message = dict(message); message.setdefault('revision', 1); mid = message['id']
     input_fp = content_hash(message)
     existing = db.one('SELECT * FROM messages WHERE id=?', (mid,))
@@ -179,7 +201,7 @@ def intake_steps(db, message, model, *, prepared=None):
     else:
         set_stage(db, mid, 'tagger', 'running', input_fingerprint=input_fp)
         version = _payload_fingerprint(index)
-        while prepared is None or prepared.index_version != version:
+        while prepared is None or not prepared_is_current(prepared, index):
             if prepared is not None:
                 audit(db, mid, 'tagger_snapshot_conflict', {'old': prepared.index_version},
                       {'current': version, 'action': 'retag'})
@@ -201,13 +223,31 @@ def intake_steps(db, message, model, *, prepared=None):
             set_stage(db, mid, 'tagger', 'failed', input_fingerprint=input_fp, result=gated or {}, error='; '.join(errors))
             archive_session(db, mid)
             return {'message_id':mid,'status':'needs_review','errors':errors}
-        set_stage(db, mid, 'tagger', 'completed', input_fingerprint=input_fp, result=gated)
-    set_stage(db, mid, 'manifest', 'completed', input_fingerprint=input_fp,
-              result={'manifest_ref':stable_id('manifest',mid), 'proposal_count':len(gated['proposals'])})
-    with db.transaction() as conn:
+    with db.transaction(immediate=True) as conn:
+        set_stage(db, mid, 'tagger', 'completed', input_fingerprint=input_fp, result=gated, commit=False)
+        set_stage(db, mid, 'manifest', 'completed', input_fingerprint=input_fp,
+                  result={'manifest_ref': stable_id('manifest', mid),
+                          'proposal_count': len(gated['proposals'])}, commit=False)
         for item in gated['tags']:
             conn.execute('INSERT OR IGNORE INTO message_tags(message_id,tag_name,source,why,quote) VALUES(?,?,?,?,?)',
                          (mid,item['name'],'superagent-1',item.get('why',''),item['quote']))
+        if (stage_row(db, mid, 'route') or {}).get('status') != 'completed':
+            set_stage(db, mid, 'route', 'pending', input_fingerprint=input_fp, commit=False)
+            if gated['proposals'] and tagger_only:
+                conn.execute('''INSERT INTO tagger_handoffs(message_id,status,created_at) VALUES(?,'pending',?)
+                                ON CONFLICT(message_id) DO UPDATE SET status='pending' ''', (mid, now()))
+    if tagger_only and gated['proposals']:
+        return {'message_id': mid, 'status': 'routing_pending'}
+    return (yield from route_steps(db, message, model, gated=gated))
+
+
+def route_steps(db, message, model, *, gated=None):
+    if hasattr(model, 'bind_audit'):
+        model.bind_audit(db.path)
+    mid = message['id']
+    input_fp = content_hash(message)
+    if gated is None:
+        gated = json.loads(stage_row(db, mid, 'tagger')['result_json'])
     set_stage(db, mid, 'route', 'running', input_fingerprint=input_fp)
     # Evidence commits per proposal, so retries can resume after the last successful link.
     routed = {_proposal_key(row) for row in _routed_evidence(db, mid) if row['ticket_id'] is not None}
@@ -224,12 +264,16 @@ def intake_steps(db, message, model, *, prepared=None):
             with db.transaction():
                 set_stage(db, mid, 'route', 'failed', input_fingerprint=input_fp,
                           result=details, error=error, commit=False)
+                db.conn.execute("UPDATE tagger_handoffs SET status='failed' WHERE message_id=?", (mid,))
                 _mark_handoff_blocked(db, mid, 'needs_review' if semantic else 'failed')
             archive_session(db, mid)
             return {'message_id': mid, 'status': 'route_failed' if semantic else 'model_failed',
                     'stage': 'route', 'error': error, **details}
         routed.add(key)
-    set_stage(db, mid, 'route', 'completed', input_fingerprint=input_fp, result={'proposal_count':len(gated['proposals'])})
+    with db.transaction(immediate=True) as conn:
+        set_stage(db, mid, 'route', 'completed', input_fingerprint=input_fp,
+                  result={'proposal_count': len(gated['proposals'])}, commit=False)
+        conn.execute("UPDATE tagger_handoffs SET status='completed' WHERE message_id=?", (mid,))
     handoff = finish_intake(db, mid, gated, input_fp)
     status = db.one('SELECT status FROM messages WHERE id=?',(mid,))['status']
     return {'message_id':mid,'status':status,'tags':[r['tag_name'] for r in db.all('SELECT tag_name FROM message_tags WHERE message_id=?',(mid,))],

@@ -421,6 +421,8 @@ class ReviewCoordinator:
     def __init__(self, db: Database, model: ModelAdapter, max_re_reviews: int = 2):
         self.db = db
         self.model = model
+        if hasattr(model, 'bind_audit'):
+            model.bind_audit(db.path)
         self.max_re_reviews = max_re_reviews
 
     def candidates(self, retry_failed: bool = False):

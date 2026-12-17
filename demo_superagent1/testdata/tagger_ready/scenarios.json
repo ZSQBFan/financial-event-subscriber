@@ -1,0 +1,154 @@
+[
+  {
+    "id": "unchanged",
+    "message": "ready-chip",
+    "tools": [{"name": "object_lookup", "queries": ["GB200系统"]}],
+    "tag": "GB200系统", "quote": "GB200系统",
+    "change": null,
+    "expected": {"tagger_calls": 1, "tags": ["GB200系统"], "ancestor": "算力硬件"}
+  },
+  {
+    "id": "unrelated_deep_change",
+    "message": "ready-chip",
+    "tools": [{"name": "object_lookup", "queries": ["GB200系统"]}],
+    "tag": "GB200系统", "quote": "GB200系统",
+    "change": {"kind": "metadata", "name": "机架电源", "scope": "机架内交流及直流供电设备"},
+    "expected": {"tagger_calls": 1, "tags": ["GB200系统"], "ancestor": "算力硬件"}
+  },
+  {
+    "id": "displayed_root_metadata",
+    "message": "ready-chip",
+    "tools": [{"name": "object_lookup", "queries": ["GB200系统"]}],
+    "tag": "GB200系统", "quote": "GB200系统",
+    "change": {"kind": "metadata", "name": "电力设备", "scope": "电力转换和配电设备及部件"},
+    "expected": {"tagger_calls": 2, "tags": ["GB200系统"], "ancestor": "算力硬件"}
+  },
+  {
+    "id": "root_tag_hidden_descendant",
+    "message": "ready-root", "tools": [],
+    "tag": "算力硬件", "quote": "算力硬件",
+    "change": {"kind": "metadata", "name": "GB200加速卡", "scope": "GB200平台专用加速计算卡及板级组件"},
+    "expected": {"tagger_calls": 2, "tags": ["算力硬件"], "ancestor": "算力硬件"}
+  },
+  {
+    "id": "lookup_hidden_same_tree",
+    "message": "ready-chip",
+    "tools": [{"name": "object_lookup", "queries": ["GB200系统"]}],
+    "tag": "GB200系统", "quote": "GB200系统",
+    "change": {"kind": "metadata", "name": "GB200加速卡", "scope": "GB200平台专用加速计算卡及板级组件"},
+    "expected": {"tagger_calls": 2, "tags": ["GB200系统"], "ancestor": "算力硬件"}
+  },
+  {
+    "id": "children_hidden_same_tree",
+    "message": "ready-chip",
+    "tools": [{"name": "object_children", "parent_names": ["英伟达平台"]}],
+    "tag": "GB200系统", "quote": "GB200系统",
+    "change": {"kind": "metadata", "name": "GB200加速卡", "scope": "GB200平台专用加速计算卡及板级组件"},
+    "expected": {"tagger_calls": 2, "tags": ["GB200系统"], "ancestor": "算力硬件"}
+  },
+  {
+    "id": "lookup_miss_changes_without_proposal",
+    "message": "ready-chip",
+    "tools": [{"name": "object_lookup", "queries": ["GB200系统", "浸没式电源"]}],
+    "tag": "GB200系统", "quote": "GB200系统",
+    "change": {"kind": "aliases", "name": "机架电源", "aliases": ["机柜电源", "浸没式电源"]},
+    "expected": {"tagger_calls": 2, "tags": ["GB200系统"], "ancestor": "算力硬件"}
+  },
+  {
+    "id": "lookup_other_tree_hidden_descendant",
+    "message": "ready-chip",
+    "tools": [{"name": "object_lookup", "queries": ["GB200系统", "数据中心电源"]}],
+    "tag": "GB200系统", "quote": "GB200系统",
+    "change": {"kind": "metadata", "name": "机架电源", "scope": "机架内交流及直流供电设备"},
+    "expected": {"tagger_calls": 2, "tags": ["GB200系统"], "ancestor": "算力硬件"}
+  },
+  {
+    "id": "lookup_miss_to_cross_tree_alias",
+    "message": "ready-new",
+    "tools": [{"name": "object_lookup", "queries": ["浸没式电源"]}],
+    "proposal": "浸没式电源", "quote": "浸没式电源",
+    "change": {"kind": "aliases", "name": "机架电源", "aliases": ["机柜电源", "浸没式电源"]},
+    "after_tag": "机架电源",
+    "expected": {"tagger_calls": 2, "tags": ["机架电源"], "ancestor": "电力设备"}
+  },
+  {
+    "id": "proposal_cross_tree_exact_name",
+    "message": "ready-new", "tools": [],
+    "proposal": "浸没式电源", "quote": "浸没式电源",
+    "suggested_parents": ["液冷设备"],
+    "change": {"kind": "add", "node": {"name": "浸没式电源", "scope": "浸没散热环境中的数据中心供电设备", "parents": ["数据中心电源"]}},
+    "after_tag": "浸没式电源",
+    "expected": {"tagger_calls": 2, "tags": ["浸没式电源"], "ancestor": "电力设备"}
+  },
+  {
+    "id": "proposal_cross_tree_alias_without_lookup",
+    "message": "ready-new", "tools": [],
+    "proposal": "浸没式电源", "quote": "浸没式电源",
+    "suggested_parents": ["液冷设备"],
+    "change": {"kind": "aliases", "name": "机架电源", "aliases": ["机柜电源", "浸没式电源"]},
+    "after_tag": "机架电源",
+    "expected": {"tagger_calls": 2, "tags": ["机架电源"], "ancestor": "电力设备"}
+  },
+  {
+    "id": "parent_move",
+    "message": "ready-cold",
+    "tools": [{"name": "object_lookup", "queries": ["GB200冷板"]}],
+    "tag": "GB200冷板", "quote": "GB200冷板",
+    "change": {"kind": "parents", "name": "GB200冷板", "parents": ["服务器冷板"]},
+    "expected": {"tagger_calls": 2, "tags": ["GB200冷板"], "ancestor": "液冷设备", "excluded_ancestor": "算力硬件"}
+  },
+  {
+    "id": "multiple_parent_other_root_change",
+    "message": "ready-cold",
+    "tools": [{"name": "object_lookup", "queries": ["GB200冷板"]}],
+    "tag": "GB200冷板", "quote": "GB200冷板",
+    "change": {"kind": "metadata", "name": "冷却液", "scope": "液冷系统使用的绝缘和非绝缘冷却介质"},
+    "expected": {"tagger_calls": 2, "tags": ["GB200冷板"], "ancestor": "液冷设备", "also_ancestor": "算力硬件"}
+  },
+  {
+    "id": "full_taxonomy_fallback",
+    "message": "ready-chip", "taxonomy": "hierarchical-full", "tools": [],
+    "tag": "GB200系统", "quote": "GB200系统",
+    "change": {"kind": "metadata", "name": "机架电源", "scope": "机架内交流及直流供电设备"},
+    "expected": {"tagger_calls": 2, "tags": ["GB200系统"], "ancestor": "算力硬件"}
+  },
+  {
+    "id": "missing_trace_fallback",
+    "message": "ready-root", "tools": [], "trace": "missing",
+    "tag": "算力硬件", "quote": "算力硬件",
+    "change": {"kind": "metadata", "name": "机架电源", "scope": "机架内交流及直流供电设备"},
+    "expected": {"tagger_calls": 2, "tags": ["算力硬件"], "ancestor": "算力硬件"}
+  },
+  {
+    "id": "malformed_trace_fallback",
+    "message": "ready-root", "tools": [], "trace": "malformed",
+    "tag": "算力硬件", "quote": "算力硬件",
+    "change": {"kind": "metadata", "name": "机架电源", "scope": "机架内交流及直流供电设备"},
+    "expected": {"tagger_calls": 2, "tags": ["算力硬件"], "ancestor": "算力硬件"}
+  },
+  {
+    "id": "empty_catalogue_proposal",
+    "message": "ready-empty", "catalogue": "empty",
+    "tools": [{"name": "object_lookup", "queries": ["石英布"]}],
+    "proposal": "石英布", "quote": "石英布",
+    "change": null,
+    "expected": {"tagger_calls": 1, "tags": [], "proposal": "石英布"}
+  },
+  {
+    "id": "empty_catalogue_new_root",
+    "message": "ready-empty", "catalogue": "empty",
+    "tools": [{"name": "object_lookup", "queries": ["石英布"]}],
+    "proposal": "石英布", "quote": "石英布",
+    "change": {"kind": "add", "node": {"name": "新材料", "scope": "高性能材料及其制品"}},
+    "expected": {"tagger_calls": 2, "tags": [], "proposal": "石英布"}
+  },
+  {
+    "id": "lookup_miss_unchanged_unrelated_tree",
+    "message": "ready-new",
+    "tools": [{"name": "object_lookup", "queries": ["浸没式电源"]}],
+    "proposal": "浸没式电源", "quote": "浸没式电源",
+    "suggested_parents": ["液冷设备"],
+    "change": {"kind": "metadata", "name": "机架电源", "scope": "机架内交流及直流供电设备"},
+    "expected": {"tagger_calls": 1, "tags": [], "proposal": "浸没式电源"}
+  }
+]
