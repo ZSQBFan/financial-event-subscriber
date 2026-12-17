@@ -129,6 +129,8 @@ def add_scheduler_arguments(parser):
                         help=f'override LLM_REVIEW_CONCURRENCY (default: {REVIEW_CONCURRENCY})')
     parser.add_argument('--window-multiplier', type=positive_int,
                         help=f'override LLM_WINDOW_MULTIPLIER (default: {WINDOW_MULTIPLIER})')
+    parser.add_argument('--review-order', choices=('ready', 'fifo'),
+                        help='Worker commit order (default: ready; batch-ordered replay: fifo)')
     parser.add_argument('--delivery-attempts', type=positive_int, default=DELIVERY_ATTEMPTS)
     parser.add_argument('--poll-interval', type=positive_float, default=POLL_INTERVAL, metavar='SECONDS')
     add_review_retry_argument(parser)

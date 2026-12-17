@@ -1,10 +1,9 @@
-"""Prepare, validate and commit review work in claim order."""
+"""Prepare, validate and commit guarded Worker reviews."""
 from __future__ import annotations
 
 import json
-from collections import deque
 from concurrent.futures import Executor, ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from time import monotonic
 from uuid import uuid4
@@ -17,13 +16,14 @@ from ..model import ModelAdapter, ModelResult
 from ..output_repair import (MISSING, apply_repair_response, describe_value, format_error as _format_error,
                              pointer)
 from ..tag_history import tag_history
-from .group_research import eligible_group_review
 from .handoff import refresh_worker_handoff
 from .ledger import (_json, _payload_fingerprint, _stored_worker_result, archive_session,
                      record_model, set_stage)
 from .model_wait import run_inline
-from .review_changes import REVIEW_TOOLS, catalog_lookup, review_changes, review_ticket, unrelated_catalog_additions, web_research
-from .review_replacement import RejectionResolutionError, resolve_rejection
+from .review_changes import (REVIEW_TOOLS, catalog_lookup, creates_object, inspection_targets, review_changes,
+                             review_ticket, unrelated_catalog_additions, web_research)
+from .review_replacement import RejectionResolutionError, resolve_rejection, validate_resolution
+from .review_scope import CATALOG_TOOLS, ScopedReviewIndex, catalog_unchanged, relevant_catalog_ids
 from .tickets import list_pending_tickets, load_index, ticket_detail, ticket_review_state
 from .worker import (MissingMaterials, WorkerFormatError, WorkerKindConflict, WorkerRewriteRequired,
                      _binary_assessments, _check_worker_output_fields, _merge_materials, _missing_materials,
@@ -45,7 +45,15 @@ def _uses_new_name_without_merge(decision, proposed_name, new_names):
             and decision.get('tag_name') in new_names)
 
 
-def _review_tickets(db, model, tickets, *, prepared, write_guard, incremental=False, new_canonical_names=()):
+def _resolution_decision(decision, resolution):
+    if not resolution or resolution.get('action') not in ('new', 'existing'):
+        return decision
+    return {**{key: value for key, value in resolution.items() if key not in ('action', 'reason')},
+            'decision': 'approve', 'kind': 'object', 'aliases': [], 'research_body': resolution['reason']}
+
+
+def _review_tickets(db, model, tickets, *, prepared, write_guard, incremental=False, new_canonical_names=(),
+                    owner_guard=None, rejection_resolution=None):
     output = []
     touched_messages = set()
     for ticket in tickets:
@@ -64,21 +72,41 @@ def _review_tickets(db, model, tickets, *, prepared, write_guard, incremental=Fa
             if _uses_new_name_without_merge(decision, ticket['proposed_name'], new_canonical_names):
                 raise WorkerRewriteRequired('审核期间出现同名标签，请明确核对范围后选择合并、改名或否决。')
 
+            guard_candidate = decision
+
             def checked_write():
                 try:
-                    write_guard(decision)
+                    write_guard(guard_candidate)
                 except StaleReview as conflict:
                     conflict.candidate = replace(original, payload=decision, error=None, tool_calls=review_research)
                     conflict.candidate_id = rid
+                    conflict.rejection_resolution = resolution
                     raise
 
-            resolution = None
+            resolution = (rejection_resolution if isinstance(decision, dict) and decision.get('decision') == 'reject'
+                          else None)
             if (model_result is not None and model_result.mode == 'live' and ticket['kind'] == 'object'
                     and isinstance(decision, dict) and decision.get('decision') == 'reject'):
                 validate_worker_decision(db, ticket, _binary_assessments(decision), live=True,
                                          evidence=detail['evidence'])
-                resolution = yield from resolve_rejection(db, model, ticket, detail['evidence'], index, decision, rid,
-                                               guard=checked_write, resume=resume)
+                if resolution is None:
+                    resolution = yield from resolve_rejection(db, model, ticket, detail['evidence'], index, decision, rid,
+                                                    guard=checked_write, resume=resume, owner_guard=owner_guard)
+                if resolution.get('action') in ('existing', 'new'):
+                    guard_candidate = _resolution_decision(decision, resolution)
+                elif 'used_root_ids' in resolution:
+                    guard_candidate = {**decision, 'used_root_ids': [
+                        *decision.get('used_root_ids', []), *resolution['used_root_ids']]}
+                stored = db.one('SELECT response_json FROM model_runs WHERE id=?', (rid,))
+                if stored:
+                    if owner_guard:
+                        owner_guard()
+                    document = json.loads(stored['response_json'])
+                    document.setdefault('repair', {})['rejection_resolution'] = resolution
+                    in_transaction = db.conn.in_transaction
+                    db.conn.execute('UPDATE model_runs SET response_json=? WHERE id=?', (_json(document), rid))
+                    if not in_transaction:
+                        db.conn.commit()
             return apply_worker_decision(db, tid, decision, model_result=model_result, write_guard=checked_write,
                                          rejection_resolution=resolution)
 
@@ -117,6 +145,8 @@ def _review_tickets(db, model, tickets, *, prepared, write_guard, incremental=Fa
                         previous_research.extend(result.tool_calls or [])
                     supplemented = yield partial(model.supplement_review, dict(ticket), detail['evidence'], index,
                                                  result.payload, previous_research, exc.fields)
+                    if owner_guard:
+                        owner_guard()
                     supplement_id = record_model(db, role + ':citation-supplement', supplemented, repair={
                         'original_model_run_id': original_id, 'base_model_run_id': base_id,
                         'missing_fields': exc.fields})
@@ -173,6 +203,8 @@ def _review_tickets(db, model, tickets, *, prepared, write_guard, incremental=Fa
                     repaired = yield partial(model.repair_review, dict(ticket), detail['evidence'], index,
                                               original, request.feedback, draft=request.draft,
                                               rewrite=repair_mode == 'rewrite', previous_result=request.previous_result)
+                    if owner_guard:
+                        owner_guard()
                     repair_id = record_model(db, role + ':format-repair', repaired, repair=repair_audit)
                 rid, current = repair_id, repaired
                 write_guard()
@@ -223,6 +255,7 @@ def _review_tickets(db, model, tickets, *, prepared, write_guard, incremental=Fa
 class StaleReview(RuntimeError):
     candidate: ModelResult | None = None
     candidate_id: str | None = None
+    rejection_resolution: dict | None = None
 
 
 class InvalidContinuation(RuntimeError):
@@ -252,6 +285,8 @@ class Snapshot:
     related_evidence: list[dict]
     version: str
     checkpoint_version: str
+    core_checkpoint_version: str = ''
+    inspection_targets: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -265,6 +300,7 @@ class Review:
     audit: dict | None = None
     incremental: bool = False
     continuation_repairs: tuple[tuple[ModelResult, dict], ...] = ()
+    rejection_resolution: dict | None = None
 
 
 def _snapshot(db: Database, tid: str):
@@ -296,7 +332,13 @@ def _snapshot(db: Database, tid: str):
     checkpoint = _payload_fingerprint({**base, 'related_evidence': [
         {key: value for key, value in row.items() if key != 'status'} for row in related]})
     version = _payload_fingerprint({**base, 'ticket': detail, 'related_evidence': related})
-    return Snapshot(detail, index, tags, related, version, checkpoint)
+    core = _payload_fingerprint({'ticket': stable_ticket, 'related_evidence': [
+        {key: value for key, value in row.items() if key != 'status'} for row in related]})
+    if detail['kind'] == 'object':
+        index = ScopedReviewIndex(db, detail, index, tags)
+        index.inspection_targets = inspection_targets(db, tid, index.catalog)
+    return Snapshot(detail, index, tags, related, version, checkpoint, core,
+                    index.inspection_targets if isinstance(index, ScopedReviewIndex) else {})
 
 
 def _observations_match(db, tid, history, related_tickets):
@@ -424,13 +466,25 @@ class ReviewCoordinator:
             saved = _stored_worker_result(reader, f'worker:{tid}')
             if saved:
                 rid, result, metadata = saved
-                if (metadata.get('checkpoint_version') == snapshot.checkpoint_version
+                reads = metadata.get('catalog_reads')
+                scoped_resume = (isinstance(index, ScopedReviewIndex) and reads is not None
+                                 and metadata.get('core_checkpoint_version') == snapshot.core_checkpoint_version
+                                 and index.restore(reads))
+                if ((scoped_resume or (reads is None and metadata.get('checkpoint_version') == snapshot.checkpoint_version))
                         and (not result.error or _format_error(result.error))):
                     observed_history = metadata.get('history_queries', [])
                     observed_tickets = metadata.get('related_ticket_queries', [])
                     if _observations_match(reader, tid, observed_history, observed_tickets):
-                        return Review(snapshot, observed_history, result, observed_tickets, checkpoint_id=rid,
-                                      audit=metadata.get('continuation'), incremental=metadata.get('incremental', False))
+                        restored = Review(snapshot, observed_history, result, observed_tickets, checkpoint_id=rid,
+                                          audit=metadata.get('continuation'),
+                                          incremental=metadata.get('incremental', False),
+                                          rejection_resolution=metadata.get('rejection_resolution'))
+                        observed_targets = metadata.get('inspection_targets', {})
+                        if creates_object(snapshot, _resolution_decision(result.payload, restored.rejection_resolution)) and any(
+                                observed_targets.get(key) != value for key, value in snapshot.inspection_targets.items()):
+                            previous = replace(restored, snapshot=replace(snapshot, inspection_targets=observed_targets))
+                        else:
+                            return restored
         if ticket.get('group_id') or ticket['status'] == 'running' or previous is not None or fallback is not None:
             ticket = {key: value for key, value in detail.items() if key != 'evidence'}
             ticket['status'] = claim.ticket['status']
@@ -446,10 +500,12 @@ class ReviewCoordinator:
 
         def full_review(research, audit, continuation=None):
             result = self.model.full_re_review(ticket, detail['evidence'], index, feedback, lookup, research,
-                                               audit['new_canonical_names'])
+                                               audit.get('visible_new_canonical_names', audit['new_canonical_names']))
             return Review(snapshot, history, result, related_tickets, continuation=continuation, audit=audit)
 
         if fallback is not None:
+            if isinstance(index, ScopedReviewIndex) and isinstance(fallback.snapshot.index, ScopedReviewIndex):
+                index.inherit(fallback.snapshot.index)
             research = web_research(fallback.result.tool_calls)
             return full_review(research, fallback.audit)
         if previous is None or previous.result.mode != 'live':
@@ -457,16 +513,46 @@ class ReviewCoordinator:
             return Review(snapshot, history, result, related_tickets)
 
         research = web_research(previous.result.tool_calls)
+        effective_previous = replace(previous, result=replace(previous.result, payload=_resolution_decision(
+            previous.result.payload, previous.rejection_resolution)))
+        if isinstance(index, ScopedReviewIndex) and isinstance(previous.snapshot.index, ScopedReviewIndex):
+            index.inherit(previous.snapshot.index)
         prior_names = (previous.audit or {}).get('new_canonical_names', ())
         new_names = set(prior_names) | (snapshot.tags.keys() - previous.snapshot.tags.keys())
+        relevant = (relevant_catalog_ids(previous.snapshot, snapshot, effective_previous.result.payload)
+                    if isinstance(index, ScopedReviewIndex) else None)
+        visible_new_names = new_names
+        if relevant is not None:
+            visible_names = {row['name'] for row in index.catalog if row['id'] in relevant}
+            _, candidate_names = index.candidate_nodes(effective_previous.result.payload, detail['proposed_name'])
+            visible_names.update(index.canonical_conflicts(candidate_names))
+            visible_new_names = new_names & visible_names
         audit = {'previous_model_run_id': previous.checkpoint_id, 'previous_snapshot_version': previous.snapshot.version,
-                 'new_canonical_names': sorted(new_names & snapshot.tags.keys())}
+                 'new_canonical_names': sorted(new_names & snapshot.tags.keys()),
+                 'visible_new_canonical_names': sorted(visible_new_names & snapshot.tags.keys())}
         if (previous.result.error or not isinstance(previous.result.payload, dict)
                 or previous.result.payload.get('decision') not in ('approve', 'approve_with_changes', 'reject')):
             audit['fallback_reason'] = 'no usable prior decision'
             return full_review(research, audit)
 
-        changes, related_ids = review_changes(reader, previous.snapshot, snapshot)
+        changes, related_ids = review_changes(reader, previous.snapshot, snapshot, relevant_ids=relevant)
+        targets = [value for key, value in snapshot.inspection_targets.items()
+                   if previous.snapshot.inspection_targets.get(key) != value]
+        if targets and creates_object(previous.snapshot, effective_previous.result.payload):
+            changes['inspection_targets'] = targets
+            related_ids.update(row['ticket_id'] for row in targets)
+            index.read_nodes(row['object']['id'] for row in targets)
+        audit['inspection_review_count'] = (previous.audit or {}).get('inspection_review_count', 0) + bool(
+            changes.get('inspection_targets'))
+        audit['inspection_target_names'] = sorted(set((previous.audit or {}).get('inspection_target_names', [])) |
+            {row['object']['name'] for row in changes.get('inspection_targets', [])})
+        if isinstance(index, ScopedReviewIndex):
+            query_changes = [{'tool': query['name'], 'arguments': query['arguments'],
+                              'before': query['result'], 'after': index._lookup(query['name'], query['arguments'])}
+                             for query in previous.snapshot.index.queries
+                             if query['result'] != index._lookup(query['name'], query['arguments'])]
+            if query_changes:
+                changes['catalog_queries'] = query_changes
         history_changes = []
         for names, before in previous.history:
             after = lookup(names)
@@ -486,6 +572,8 @@ class ReviewCoordinator:
         related_ids.discard(tid)
 
         def local_tool(name, args):
+            if isinstance(index, ScopedReviewIndex) and name in {row['function']['name'] for row in CATALOG_TOOLS}:
+                return index.invoke(name, args)
             if name == 'review_catalog':
                 return catalog_lookup(index, args)
             other = args.get('ticket_id')
@@ -502,26 +590,55 @@ class ReviewCoordinator:
         if rounds:
             summary['prior_rounds'] = [{key: row[key] for key in ('id', 'round', 'proposed_name', 'kind')}
                                        for row in rounds]
-        context = {'previous_decision': previous.result.payload, 'previous_research': research, 'changes': changes,
+        context = {'previous_decision': effective_previous.result.payload, 'previous_research': research, 'changes': changes,
                    'related_ticket_ids': sorted(related_ids), 'validation_feedback': feedback,
-                   'new_canonical_names': audit['new_canonical_names']}
-        reply = self.model.reconsider_review(summary, detail['evidence'], context, lookup, local_tool, REVIEW_TOOLS)
+                    'new_canonical_names': audit['visible_new_canonical_names']}
+        if previous.rejection_resolution is not None:
+            context['original_rejection'] = previous.result.payload
+        local_tools = ([*CATALOG_TOOLS, *[row for row in REVIEW_TOOLS if row['function']['name'] != 'review_catalog']]
+                       if isinstance(index, ScopedReviewIndex) else REVIEW_TOOLS)
+        reply = self.model.reconsider_review(summary, detail['evidence'], context, lookup, local_tool, local_tools)
         audit.update(changes=changes, related_ticket_ids=sorted(related_ids))
         sources = web_research([*research, *(reply.tool_calls or [])])
         repair_context = {**context, 'previous_research': sources}
         draft, repairs, failure = self._repair_continuation(reader, snapshot, summary, repair_context, reply)
         audit['repair_count'] = len(repairs)
+        resolution = None
         try:
             if failure:
                 raise InvalidContinuation(failure)
-            candidate = _continuation_decision(draft, previous, snapshot, audit['new_canonical_names'])
+            candidate = _continuation_decision(draft, effective_previous, snapshot, audit['new_canonical_names'])
+            if previous.rejection_resolution is not None:
+                if draft['action'] == 'keep':
+                    resolution = previous.rejection_resolution
+                else:
+                    merge = candidate.get('change') == 'merge_to_existing'
+                    name = candidate.get('merge_to_existing') if merge else candidate.get('tag_name', detail['proposed_name'])
+                    action = ('none' if candidate.get('decision') == 'reject' else
+                              'existing' if merge or isinstance(name, str) and name in snapshot.tags else 'new')
+                    fields = {'message_assessments', 'used_root_ids'}
+                    if action == 'new':
+                        fields.update(('one_liner', 'scope_hint', 'placement', 'external_citations'))
+                    resolution = {key: value for key, value in candidate.items() if key in fields}
+                    resolution.update(action=action, reason=candidate.get('research_body'))
+                    if action != 'none':
+                        resolution['tag_name'] = name
+                catalog = getattr(index, 'catalog', index)
+                reserved = {' '.join(value.split()).casefold() for value in [detail['proposed_name'],
+                    *(value for tag in snapshot.tags.values() for value in (tag['name'], *tag['aliases']))]}
+                errors = validate_resolution(resolution, 'research' if resolution['action'] == 'new' else 'lookup',
+                                             {row['message_id']: row['message'] for row in detail['evidence']},
+                                             catalog, reserved)
+                if errors:
+                    raise InvalidContinuation('replacement continuation: ' + '；'.join(errors.values()))
+                candidate = previous.result.payload
         except InvalidContinuation as exc:
             audit['fallback_reason'] = str(exc)
             return replace(full_review(sources, audit, reply), continuation_repairs=repairs)
         audit.update(action=draft['action'], reason=draft['reason'])
         candidate_result = ModelResult(candidate, reply.mode, reply.model, reply.prompt, 0, tool_calls=sources)
         return Review(snapshot, history, candidate_result, related_tickets, continuation=reply, audit=audit,
-                      incremental=True, continuation_repairs=repairs)
+                       incremental=True, continuation_repairs=repairs, rejection_resolution=resolution)
 
     def _repair_continuation(self, reader, snapshot, summary, context, original):
         session = RepairSession(limit=REPAIR_LIMIT, result_key='action', sticky_rewrite=False,
@@ -568,6 +685,7 @@ class ReviewCoordinator:
         db, tid = self.db, claim.ticket_id
         conflicts = 0
         reused_addition = False
+        reused_change = False
 
         def prepare_again(*, previous=None, fallback=None):
             path = db.path
@@ -581,29 +699,70 @@ class ReviewCoordinator:
                 raise SupersededReview(tid)
 
         def guard(decision=None):
-            nonlocal reused_addition
+            nonlocal reused_addition, reused_change
             check_owner()
             current = _snapshot(db, tid)
+            candidate = (_resolution_decision(review.result.payload, review.rejection_resolution)
+                         if decision is None else decision)
+            if isinstance(review.snapshot.index, ScopedReviewIndex):
+                review.snapshot.index.observe_candidate(candidate, review.snapshot.detail['proposed_name'])
+
+            def persist_reads():
+                if not isinstance(review.snapshot.index, ScopedReviewIndex):
+                    return
+                stored = db.one('SELECT response_json FROM model_runs WHERE id=?', (rid,))
+                if stored:
+                    document = json.loads(stored['response_json'])
+                    document.setdefault('repair', {})['catalog_reads'] = review.snapshot.index.metadata()
+                    in_transaction = db.conn.in_transaction
+                    db.conn.execute('UPDATE model_runs SET response_json=? WHERE id=?', (_json(document), rid))
+                    if not in_transaction:
+                        db.conn.commit()
             if not _observations_match(db, tid, review.history, review.related_tickets):
                 raise StaleReview(tid)
-            if current.version == review.snapshot.version:
-                return
-            candidate = review.result.payload if decision is None else decision
-            if not unrelated_catalog_additions(review.snapshot, current, candidate):
+            if creates_object(review.snapshot, candidate) and any(
+                    review.snapshot.inspection_targets.get(key) != value
+                    for key, value in current.inspection_targets.items()):
                 raise StaleReview(tid)
+            if current.version == review.snapshot.version:
+                persist_reads()
+                return
+            unchanged = (catalog_unchanged(review.snapshot, current, candidate)
+                         if isinstance(review.snapshot.index, ScopedReviewIndex)
+                         else unrelated_catalog_additions(review.snapshot, current, candidate))
+            if not unchanged:
+                raise StaleReview(tid)
+            persist_reads()
             if decision is not None:
-                reused_addition = True
+                reused_change = True
+                old_tags, new_tags = review.snapshot.tags, current.tags
+                old_rows = {row['id']: row for row in review.snapshot.index.catalog} if isinstance(
+                    review.snapshot.index, ScopedReviewIndex) else None
+                new_rows = {row['id']: row for row in current.index.catalog} if old_rows is not None else None
+                reused_addition = (all(new_tags.get(name) == value for name, value in old_tags.items())
+                                   and (old_rows is None or (
+                                       old_rows.keys() < new_rows.keys() and all(
+                                           all(new_rows[identity].get(key) == value for key, value in row.items()
+                                               if key != 'has_children') for identity, row in old_rows.items()))))
 
         def finish(row):
+            audit = review.audit or {}
             return {**row, 'conflicts': conflicts, 're_reviews': min(conflicts, self.max_re_reviews),
+                    'inspection_review_count': audit.get('inspection_review_count', 0),
+                    'inspection_reuse_count': int(bool(row.get('decision_id')) and row.get('action') in ('merge', 'attach')
+                        and row.get('tag_name') in audit.get('inspection_target_names', [])),
                     'completion_ms': (monotonic() - claim.started) * 1000,
+                    'catalog_change_reused': reused_change and 'decision_id' in row,
                     'catalog_addition_reused': reused_addition and 'decision_id' in row}
 
         while True:
             reused_addition = False
+            reused_change = False
             try:
                 check_owner()
                 snapshot = review.snapshot
+                if isinstance(snapshot.index, ScopedReviewIndex):
+                    snapshot.index.observe_candidate(review.result.payload, snapshot.detail['proposed_name'])
                 audit = review.audit
                 if review.continuation is not None:
                     continuation_id = record_model(db, f'worker:{tid}:incremental-review', review.continuation,
@@ -614,6 +773,10 @@ class ReviewCoordinator:
                     audit = {**audit, 'model_run_id': continuation_id, 'repair_model_run_ids': repair_ids}
                 rid = review.checkpoint_id or record_model(db, f'worker:{tid}', review.result, repair={
                     'snapshot_version': snapshot.version, 'checkpoint_version': snapshot.checkpoint_version,
+                    'core_checkpoint_version': snapshot.core_checkpoint_version,
+                    'catalog_reads': snapshot.index.metadata() if isinstance(snapshot.index, ScopedReviewIndex) else None,
+                    'inspection_targets': snapshot.inspection_targets,
+                    'rejection_resolution': review.rejection_resolution,
                     'history_queries': review.history, 'related_ticket_queries': review.related_tickets,
                     'continuation': audit, 'incremental': review.incremental})
                 guard()
@@ -621,7 +784,8 @@ class ReviewCoordinator:
                 try:
                     results = yield from _review_tickets(
                         db, self.model, [claim.ticket], prepared=prepared, write_guard=guard,
-                        incremental=review.incremental, new_canonical_names=(audit or {}).get('new_canonical_names', ()))
+                         incremental=review.incremental, new_canonical_names=(audit or {}).get('new_canonical_names', ()),
+                         owner_guard=check_owner, rejection_resolution=review.rejection_resolution)
                     output, = results
                 except InvalidContinuation as exc:
                     guard()
@@ -652,7 +816,8 @@ class ReviewCoordinator:
                 if conflicts > self.max_re_reviews:
                     return finish({'ticket_id': tid, 'status': 'failed', 'failure_kind': 'snapshot_conflict'})
                 previous = replace(review, result=conflict.candidate or review.result,
-                                   checkpoint_id=conflict.candidate_id or rid)
+                                    checkpoint_id=conflict.candidate_id or rid,
+                                    rejection_resolution=conflict.rejection_resolution or review.rejection_resolution)
                 review = yield prepare_again(previous=previous)
             else:
                 with db.transaction(immediate=True) as conn:
@@ -661,10 +826,22 @@ class ReviewCoordinator:
 
 
 def review_batch(db: Database, model: ModelAdapter, retry_failed: bool = False, *,
-                 concurrency: int | None = None, max_re_reviews: int | None = None) -> list[dict]:
+                 concurrency: int | None = None, max_re_reviews: int | None = None,
+                 review_order: str = 'ready') -> list[dict]:
+    from concurrent.futures import FIRST_COMPLETED, wait
+    from threading import BoundedSemaphore
+    from ..config import window_multiplier
+    from ..model import model_attempt_slot
+    from ..objects import load_object_index
+    from .group_research import inspection_links, review_identities
+    from .review_dispatch import ReviewQueue, select_review
+    from .review_trees import DirectoryTrees, ticket_roots_many
+
     concurrency = review_concurrency(concurrency)
     if concurrency < 1:
         raise ValueError('review concurrency must be positive')
+    if review_order not in ('ready', 'fifo'):
+        raise ValueError('review order must be ready or fifo')
     max_re_reviews = review_retries(max_re_reviews)
     coordinator = ReviewCoordinator(db, model, max_re_reviews=max_re_reviews)
     tickets = coordinator.candidates(retry_failed)
@@ -673,22 +850,38 @@ def review_batch(db: Database, model: ModelAdapter, retry_failed: bool = False, 
                 for ticket in tickets if (claim := coordinator.claim(ticket)) is not None]
     if db.path != ':memory:':
         db.conn.execute('PRAGMA journal_mode=WAL').fetchone()
-    output = []
-    with ThreadPoolExecutor(max_workers=concurrency) as executor:
-        pending = deque()
-
-        def enqueue():
-            active = [claim.ticket for claim, _ in pending]
-            while (ticket := next((ticket for ticket in tickets if eligible_group_review(ticket, active)), None)):
-                tickets.remove(ticket)
-                if (claim := coordinator.claim(ticket)) is not None:
-                    pending.append((claim, coordinator.submit(executor, claim)))
+    order = {ticket['id']: number for number, ticket in enumerate(tickets)}
+    output, bypasses = [], {}
+    window = concurrency * window_multiplier()
+    queue = ReviewQueue(coordinator, fifo=review_order == 'fifo')
+    with ThreadPoolExecutor(max_workers=window, initializer=model_attempt_slot.set,
+                            initargs=(BoundedSemaphore(concurrency),)) as executor:
+        while tickets or queue:
+            progressed, finished = queue.advance(executor)
+            output.extend(finished)
+            if len(queue) < window and tickets:
+                active = [job.claim.ticket for job in queue.jobs]
+                identities = review_identities(db, [*tickets, *active])
+                links = (inspection_links(db, [ticket['id'] for ticket in [*tickets, *active]])
+                         if review_order != 'fifo' else {})
+                trees = DirectoryTrees(load_object_index(db)) if review_order != 'fifo' else None
+                roots = ticket_roots_many(db, [*tickets, *active], trees) if trees is not None else {}
+                while tickets and len(queue) < window:
+                    ticket = select_review(db, tickets, active, trees=trees, roots=roots,
+                                           identities=identities, bypasses=bypasses, fifo=review_order == 'fifo',
+                                           links=links)
+                    if ticket is None:
+                        break
+                    tickets.remove(ticket)
+                    if (claim := coordinator.claim(ticket)) is not None:
+                        queue.add(claim, coordinator.submit(executor, claim))
+                        active.append(claim.ticket)
+                        progressed = True
+            if not progressed:
+                waiting = queue.waiting()
+                if waiting:
+                    wait(waiting, return_when=FIRST_COMPLETED)
+                else:
                     break
-
-        for _ in range(concurrency):
-            enqueue()
-        while pending:
-            claim, future = pending.popleft()
-            output.append(coordinator.commit(claim, future.result()))
-            enqueue()
-    return output
+    # Preserve the public batch result order even when commits are ready-first.
+    return sorted(output, key=lambda result: order[result['ticket_id']])

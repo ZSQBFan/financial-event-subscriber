@@ -122,7 +122,8 @@ def _ensure_group(conn, target):
     return group_id
 
 
-def _persist_route(db: Database, mid: str, item: dict, action: str, ticket_id: str | None, days=None) -> None:
+def _persist_route(db: Database, mid: str, item: dict, action: str, ticket_id: str | None, days=None,
+                   *, inspected_ticket_ids=()) -> None:
     pid = stable_id('proposal', mid, item['name'], item['kind'], item['quote'], item.get('scope_hint'))
     with db.transaction(immediate=True) as conn:
         if db.one('SELECT 1 FROM ticket_evidence WHERE message_id=? AND proposal_id=?', (mid, pid)):
@@ -151,6 +152,10 @@ def _persist_route(db: Database, mid: str, item: dict, action: str, ticket_id: s
                       item.get('source', 'model'), 'pending', _json(item), current))
         conn.execute('INSERT INTO ticket_evidence VALUES(?,?,?,?,?,?)',
                      (tid, mid, pid, item['quote'], item.get('why', ''), current))
+        for inspected_id in dict.fromkeys(inspected_ticket_ids):
+            if inspected_id != tid:
+                conn.execute('''INSERT OR IGNORE INTO ticket_inspections(ticket_id,inspected_ticket_id)
+                                SELECT ?,id FROM tickets WHERE id=?''', (tid, inspected_id))
         conn.execute('UPDATE tickets SET last_activity_at=? WHERE id=?', (current, tid))
 
 
@@ -252,7 +257,9 @@ def _route_proposal(db: Database, mid: str, message: dict, item: dict, model: Mo
             continue
 
         try:
-            _persist_route(db, mid, item, action, None if action == 'new' else tid, days)
+            _persist_route(db, mid, item, action, None if action == 'new' else tid, days,
+                           inspected_ticket_ids=[candidate for candidate, levels in inspected.items()
+                                                 if 'detail' in levels])
         except InvalidAttach as exc:
             refreshed, refreshed_actions = _ticket_candidates(db, mid, item, days, objects=objects)
             refreshed_inspection = {candidate: inspection.get(candidate, []) for candidate in refreshed}

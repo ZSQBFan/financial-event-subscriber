@@ -33,6 +33,15 @@ python3 -B -m unittest discover -s tests
 | [test_object_pipeline.py](../demo_superagent1/tests/test_object_pipeline.py) | 验证目录工具、原文查询、证据校验、审核及目录重组 |
 | [test_object_store.py](../demo_superagent1/tests/test_object_store.py) | 验证对象关系、存储和查询 |
 | [test_durable_pipeline.py](../demo_superagent1/tests/test_durable_pipeline.py) | 验证纯对象调度、并发到达、故障恢复及交接幂等 |
+| [test_review_tree_changes.py](../demo_superagent1/tests/test_review_tree_changes.py) | [预置多层目录](../demo_superagent1/testdata/review_trees/README.md)的离线回归与分树验收，核对定义、别名、同名、多父、兄弟与迁移冲突 |
+| [test_review_tree_workflows.py](../demo_superagent1/tests/test_review_tree_workflows.py) | 离线验证在审工单成组、驳回后跨树复用和交付 |
+| [test_review_scope.py](../demo_superagent1/tests/test_review_scope.py) | 验证 Worker 默认视图、跨树查询命中和查空、快照依赖与恢复 |
+| [test_worker_dispatch.py](../demo_superagent1/tests/test_worker_dispatch.py) | 验证动态根、缺父级投票、详情关联双向读取、防饥饿和软避让，以及同消息、同组互斥 |
+| [test_worker_ready_pipeline.py](../demo_superagent1/tests/test_worker_ready_pipeline.py) | 验证慢工单让出提交机会、FIFO 回退和批量审核返回顺序 |
+| [test_suggested_parents.py](../demo_superagent1/tests/test_suggested_parents.py) | 验证 Tagger 仅建议本轮可见父级、允许导航分组和顶层候选 |
+| [test_router_links.py](../demo_superagent1/tests/test_router_links.py) | 验证 Router 详情关联的 schema、随建单持久化、幂等及摘要读取边界 |
+| [test_inspection_review.py](../demo_superagent1/tests/test_inspection_review.py) | 验证详情关联工单的最终可用对象进入初审或增量复核，以及独立保留和显式复用 |
+| [test_inspection_pipeline.py](../demo_superagent1/tests/test_inspection_pipeline.py) | 经真实流水线和模拟 HTTP 验证详情关联仍可并发、双向结果复核、显式复用或独立保留，以及重开库与入队幂等 |
 | [test_tools.py](../demo_superagent1/tests/test_tools.py) | 用模拟响应验证联网工具的参数、派发和失败处理 |
 | [test_transport_retry.py](../demo_superagent1/tests/test_transport_retry.py) | 用模拟响应验证模型与工具调用的重试、并发和用量记录 |
 | [test_fixtures.py](../demo_superagent1/tests/test_fixtures.py) | 验证统一样例包的清单、来源、引文和关键标签边界 |
@@ -46,6 +55,7 @@ python3 -B -m unittest discover -s tests
 | [test_shared_route.py](../demo_superagent1/tests/test_shared_route.py) | 验证 Router 与共享环节模型路由的兼容接入 |
 | [test_shared_review.py](../demo_superagent1/tests/test_shared_review.py) | 验证 Worker 审核和替代研究使用共享修订会话及恢复状态 |
 | [test_worker_replacement.py](../demo_superagent1/tests/test_worker_replacement.py) | 验证对象提案驳回后的替代标签研究流程 |
+| [test_worker_evidence_reuse.py](../demo_superagent1/tests/test_worker_evidence_reuse.py) | 验证复用已有对象时沿用 Tagger 已提交引文及省略额外 citations |
 | [test_repair_transport.py](../demo_superagent1/tests/test_repair_transport.py) | 验证三协议原生续聊、可见回复和工具配对、旧检查点恢复、并发隔离与新任务独立上下文 |
 | [test_tag_route_repair.py](../demo_superagent1/tests/test_tag_route_repair.py) | 验证 Tagger 整稿兼容和 Router 字段补丁及上一轮结果传递 |
 | [test_worker_conversation.py](../demo_superagent1/tests/test_worker_conversation.py) | 验证 Worker 对话快照落盘恢复与替代阶段修订续聊 |

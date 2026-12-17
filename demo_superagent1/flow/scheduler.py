@@ -21,8 +21,10 @@ from .handoff import handoff_is_eligible, refresh_worker_handoff
 from .intake import finish_intake, intake_steps, needs_tagger, prepare_tagger
 from .model_wait import PendingModelWork, TaggerCall
 from .ledger import stage_row
-from .group_research import eligible_group_review
+from .group_research import inspection_links, review_identities
 from .review import ReviewCoordinator
+from .review_dispatch import ReviewQueue, select_review
+from .review_trees import DirectoryTrees, ticket_roots_many
 from .tickets import ticket_review_state
 
 
@@ -86,7 +88,7 @@ def _recover(db, retry_failed):
 
 class Pipeline:
     def __init__(self, db, model, deliver, taggers, reviewers, delivery_limit, retry_failed, *,
-                 multiplier, batch_ordered=False, max_re_reviews=None):
+                 multiplier, batch_ordered=False, max_re_reviews=None, review_order=None):
         self.db = db
         self.model = model
         self.deliver = deliver
@@ -106,13 +108,19 @@ class Pipeline:
                 conn.execute("INSERT INTO pipeline_review_retry SELECT id FROM tickets WHERE status='failed'")
         self.intake_jobs = deque()
         self.active_intake = None
-        self.review_jobs = deque()
-        self.active_review = None
+        self.review_order = review_order or ('fifo' if batch_ordered else 'ready')
+        if self.review_order not in ('ready', 'fifo'):
+            raise ValueError('review order must be ready or fifo')
+        self.review_queue = ReviewQueue(self.review, fifo=self.review_order == 'fifo')
+        self.review_bypasses = {}
         self.delivery = None
         self.stats = dict(intake_completed=0, intake_failed=0, reviews=0, review_failed=0, review_conflicts=0,
-                          re_reviews=0, catalog_addition_reuses=0, delivery_attempts=0, delivered=0, duplicate_receipts=0, delivery_failed=0,
+                          re_reviews=0, catalog_addition_reuses=0, catalog_change_reuses=0,
+                          inspection_dispatch_deferrals=0, inspection_review_count=0, inspection_reuse_count=0,
+                          delivery_attempts=0, delivered=0, duplicate_receipts=0, delivery_failed=0,
                           peak_intake_jobs=0, peak_review_jobs=0,
-                           intake_window=self.intake_window, review_window=self.review_window)
+                          intake_window=self.intake_window, review_window=self.review_window,
+                          review_order=self.review_order)
 
     def _schedule_intake(self, executor):
         db = self.db
@@ -169,19 +177,19 @@ class Pipeline:
 
     def _schedule_reviews(self, executor):
         db = self.db
-        free = self.review_window - len(self.review_jobs)
+        free = self.review_window - len(self.review_queue)
         if free <= 0:
             return False
         # Only recover running tickets from earlier processes. Active local
-        # claims are the bounded set in review_jobs.
-        local = [claim.ticket_id for claim, _ in self.review_jobs]
+        # claims are the bounded set in review_queue.
+        local = [job.claim.ticket_id for job in self.review_queue.jobs]
         marks = ','.join('?' for _ in local)
         exclusion = f'AND id NOT IN ({marks})' if local else ''
         queued = db.all(f"SELECT * FROM tickets WHERE status IN ('queued','running') {exclusion} ORDER BY created_at,id",
                         local)
         retries = db.all('SELECT t.* FROM pipeline_review_retry r JOIN tickets t ON t.id=r.ticket_id ORDER BY t.created_at,t.id')
         # Routing may assign a group to a ticket after its review was claimed.
-        active = [dict(row) for row in db.all(f'SELECT group_id FROM tickets WHERE id IN ({marks})', local)]
+        active = [dict(row) for row in db.all(f'SELECT * FROM tickets WHERE id IN ({marks})', local)]
         # A ticket is durable as soon as its proposal is routed, but reviews
         # must see the full set of proposals routed for that message.
         routing_tickets = set()
@@ -190,41 +198,45 @@ class Pipeline:
             routing_tickets = {row['ticket_id'] for row in db.all(
                 'SELECT ticket_id FROM ticket_evidence WHERE message_id=?', (mid,))}
         scheduled = 0
-        for row, retry in [*((row, False) for row in queued), *((row, True) for row in retries)]:
-            ticket = dict(row)
-            if ticket['id'] in routing_tickets or not eligible_group_review(ticket, active):
-                continue
-            if retry:
+        retry_ids = {row['id'] for row in retries}
+        candidates = [dict(row) for row in (*queued, *retries) if row['id'] not in routing_tickets]
+        if not candidates:
+            return False
+        trees = DirectoryTrees(load_object_index(db)) if self.review_order != 'fifo' else None
+        roots = ticket_roots_many(db, [*candidates, *active], trees) if trees is not None else {}
+        identities = review_identities(db, [*candidates, *active])
+        links = inspection_links(db, [ticket['id'] for ticket in [*candidates, *active]]) if trees is not None else {}
+        while candidates and scheduled < free:
+            ticket = select_review(db, candidates, active, trees=trees, roots=roots,
+                                   bypasses=self.review_bypasses, fifo=self.review_order == 'fifo', identities=identities,
+                                   links=links, stats=self.stats)
+            if ticket is None:
+                break
+            candidates.remove(ticket)
+            if ticket['id'] in retry_ids:
                 with db.transaction() as conn:
                     conn.execute('DELETE FROM pipeline_review_retry WHERE ticket_id=?', (ticket['id'],))
                 if ticket['status'] != 'failed' or ticket_review_state(ticket, db) != 'failed':
                     continue
             if claim := self.review.claim(ticket):
-                self.review_jobs.append((claim, self.review.submit(executor, claim)))
+                self.review_queue.add(claim, self.review.submit(executor, claim))
                 active.append(claim.ticket)
                 scheduled += 1
-                if scheduled == free:
-                    break
-        self.stats['peak_review_jobs'] = max(self.stats['peak_review_jobs'], len(self.review_jobs))
+        self.stats['peak_review_jobs'] = max(self.stats['peak_review_jobs'], len(self.review_queue))
         return bool(scheduled)
 
     def _complete_review(self, executor):
-        if self.active_review is None:
-            if not self.review_jobs or not self.review_jobs[0][1].done():
-                return False
-            claim, future = self.review_jobs[0]
-            self.active_review = PendingModelWork(self.review.commit_steps(claim, future.result()))
-        progressed, result = self.active_review.advance(executor.submit)
-        if result is None:
-            return progressed
-        self.active_review = None
-        self.review_jobs.popleft()
-        self.stats['reviews'] += 1
-        self.stats['review_failed'] += result.get('status') == 'failed'
-        self.stats['review_conflicts'] += result['conflicts']
-        self.stats['re_reviews'] += result['re_reviews']
-        self.stats['catalog_addition_reuses'] += result['catalog_addition_reused']
-        return True
+        progressed, results = self.review_queue.advance(executor)
+        for result in results:
+            self.stats['reviews'] += 1
+            self.stats['review_failed'] += result.get('status') == 'failed'
+            self.stats['review_conflicts'] += result['conflicts']
+            self.stats['re_reviews'] += result['re_reviews']
+            self.stats['catalog_addition_reuses'] += result['catalog_addition_reused']
+            self.stats['catalog_change_reuses'] += result.get('catalog_change_reused', False)
+            self.stats['inspection_review_count'] += result.get('inspection_review_count', 0)
+            self.stats['inspection_reuse_count'] += result.get('inspection_reuse_count', 0)
+        return progressed
 
     def _refresh_handoffs(self):
         db = self.db
@@ -298,11 +310,7 @@ class Pipeline:
                     completed.append(self._schedule_delivery(delivery))
                 if any(completed):
                     continue
-                heads = []
-                if self.active_review is not None:
-                    heads.append(self.active_review.future)
-                elif self.review_jobs:
-                    heads.append(self.review_jobs[0][1])
+                heads = self.review_queue.waiting()
                 if self.active_intake is not None:
                     heads.append(self.active_intake[1].future)
                 elif self.intake_jobs and self.intake_jobs[0][2] is not None:
@@ -322,7 +330,7 @@ class Pipeline:
 
 def run_pipeline(db: Database, model, deliver, *, taggers=None, reviewers=None, delivery_limit=DELIVERY_ATTEMPTS,
                  retry_failed=False, watch=False, batch_ordered=False, stop=None, poll_interval=POLL_INTERVAL,
-                 max_re_reviews=None, multiplier=None):
+                 max_re_reviews=None, multiplier=None, review_order=None):
     if watch and batch_ordered:
         raise ValueError('batch ordering requires a finite drain')
     taggers = tagger_concurrency(taggers)
@@ -338,5 +346,6 @@ def run_pipeline(db: Database, model, deliver, *, taggers=None, reviewers=None, 
             raise ValueError('the persistent scheduler requires SQLite WAL')
         _recover(db, retry_failed)
         return Pipeline(db, model, deliver, taggers, reviewers, delivery_limit, retry_failed,
-                        multiplier=multiplier, batch_ordered=batch_ordered, max_re_reviews=max_re_reviews).run(
+                        multiplier=multiplier, batch_ordered=batch_ordered, max_re_reviews=max_re_reviews,
+                        review_order=review_order).run(
             watch, stop if stop is not None else Event(), poll_interval)

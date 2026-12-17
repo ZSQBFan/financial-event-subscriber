@@ -159,6 +159,16 @@ def validate_worker_decision(db: Database, ticket, decision, *, live: bool = Fal
     if errors:
         raise_errors()
     dtype = decision.get('decision', MISSING)
+    if 'used_root_ids' in decision:
+        value = decision['used_root_ids']
+        expect('used_root_ids', value, '根对象 ID 的字符串数组',
+               isinstance(value, list) and all(isinstance(identity, str) and identity.strip() for identity in value))
+        if isinstance(value, list):
+            roots = {row['id'] for row in db.all(
+                'SELECT id FROM object_nodes n WHERE NOT EXISTS (SELECT 1 FROM object_edges e WHERE e.child_id=n.id)')}
+            for i, identity in enumerate(value):
+                if isinstance(identity, str) and identity not in roots:
+                    fail(f'used_root_ids[{i}]', '使用本轮目录的有效顶层对象 ID。')
     expect('decision', dtype, 'approve、approve_with_changes 或 reject',
            dtype in ('approve', 'approve_with_changes', 'reject'))
     evidence = ticket_detail(db, ticket['id'])['evidence'] if evidence is None else evidence

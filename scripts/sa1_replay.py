@@ -162,6 +162,7 @@ def replay(args, rows, normalized, summary):
     reviewers = positive_int(review_concurrency(args.reviewers))
     max_re_reviews = review_retries(args.max_re_reviews)
     multiplier = window_multiplier(args.window_multiplier)
+    review_order = getattr(args, 'review_order', None) or 'fifo'
     catalogue = args.catalogue.read_bytes() if args.catalogue is not None else None
     output = args.output
     output.mkdir(parents=True, exist_ok=False)
@@ -169,7 +170,7 @@ def replay(args, rows, normalized, summary):
     summary.update(taxonomy=args.taxonomy, mode=args.mode, model=(model.model or None) if stage_models else None,
                    reasoning_effort=model.reasoning_effort if stage_models else None,
                    api=model.api if stage_models else None, stage_models=stage_models,
-                   taggers=taggers, reviewers=reviewers, window_multiplier=multiplier,
+                   taggers=taggers, reviewers=reviewers, window_multiplier=multiplier, review_order=review_order,
                    tool_concurrency=model.tool_concurrency,
                    max_re_reviews=max_re_reviews, delivery_attempts=args.delivery_attempts,
                    poll_interval=args.poll_interval, batches=[], status='running')
@@ -189,7 +190,7 @@ def replay(args, rows, normalized, summary):
             stats = run_pipeline(db, model, partial(sqlite_delivery, output / 'sink.sqlite'),
                                  taggers=taggers, reviewers=reviewers, batch_ordered=True,
                                  delivery_limit=args.delivery_attempts, poll_interval=args.poll_interval,
-                                 max_re_reviews=max_re_reviews, multiplier=multiplier)
+                                  max_re_reviews=max_re_reviews, multiplier=multiplier, review_order=review_order)
             failed |= any(stats[key] for key in ('intake_failed', 'review_failed', 'delivery_failed'))
             with closing(sqlite3.connect(output / f'batch-{number:03d}.sqlite')) as snapshot:
                 db.conn.backup(snapshot)

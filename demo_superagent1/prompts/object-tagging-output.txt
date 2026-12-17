@@ -1,2 +1,3 @@
 只输出一个包含 tags 和 proposals 两个数组的 JSON 对象。tags 元素为 {"object_id":"目录 ID","quote":"逐字引用","why":"适用理由"}。proposals 元素为 {"name":"具体对象","quote":"逐字引用","scope_hint":"纳入和排除范围","why":"跟踪理由","suggested_parent_ids":[]}。每个 quote 都须是当前消息 title 或 body 单个字段内的连续逐字原文，并支持对应对象。
-无已有对象时的结构示例：{"tags":[],"proposals":[{"name":"美国10年期国债拍卖","quote":"10-year note auction","scope_hint":"纳入10年期美债拍卖的发行与认购结果，排除二级市场收益率变动","why":"可独立跟踪的拍卖活动","suggested_parent_ids":[]}]}。示例仅说明结构，使用当前消息的原文与可用目录。
+tags 只列原文正向支持且名称、范围匹配的已有对象；排除项不得输出。tags=[] 时仍可有 proposals。suggested_parent_ids 可省略或填 []，允许顶层新建。
+有父级示例：已展示「交通运输」下的导航分组「机场运营指标」（ID airport-metrics，范围包含机场客流指标，assignable=false），核对后尚无旅客吞吐量对象；正文为「机场旅客吞吐量同比增长」。输出：{"tags":[],"proposals":[{"name":"机场旅客吞吐量","quote":"机场旅客吞吐量同比增长","scope_hint":"纳入机场旅客吞吐量及变化，排除货邮吞吐量","why":"可持续跟踪的客流指标","suggested_parent_ids":["airport-metrics"]}]}。仅建议最近可见父级，不额外挂父级标签。示例只说明结构，实际使用当前原文与本轮目录 ID。

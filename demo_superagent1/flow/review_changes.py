@@ -50,6 +50,36 @@ def review_ticket(db, ticket_id):
     return {**{key: detail[key] for key in keys}, 'sources': _research_sources(db, ticket_id)}
 
 
+def inspection_targets(db, ticket_id, catalog):
+    """Resolve inspected tickets to their actual, currently usable final objects."""
+    from .group_research import inspection_links
+    linked = inspection_links(db, [ticket_id])[ticket_id]
+    objects = {row['name']: row for row in catalog if row['assignable']}
+    targets = {}
+    for offset in range(0, len(linked), 400):
+        ids = sorted(linked)[offset:offset + 400]
+        marks = ','.join('?' for _ in ids)
+        rows = db.all(f'''SELECT d.ticket_id,d.id AS decision_id,d.action,d.tag_name,t.proposed_name
+                         FROM worker_decisions d JOIN tickets t ON t.id=d.ticket_id
+                         WHERE t.status='completed' AND t.kind='object' AND t.id IN ({marks})
+                           AND d.action IN ('new','merge','attach') ORDER BY d.created_at,d.id''', ids)
+        for row in rows:
+            if obj := objects.get(row['tag_name']):
+                targets[row['ticket_id']] = {**dict(row), 'object': dict(obj)}
+    return targets
+
+
+def creates_object(snapshot, decision):
+    if snapshot.detail['kind'] != 'object' or not isinstance(decision, dict):
+        return False
+    if decision.get('decision') not in ('approve', 'approve_with_changes'):
+        return False
+    if decision.get('change') == 'merge_to_existing':
+        return False
+    name = decision.get('tag_name', snapshot.detail['proposed_name'])
+    return isinstance(name, str) and name not in snapshot.tags
+
+
 def row_changes(before, after, key):
     old = {key(row): row for row in before}
     new = {key(row): row for row in after}
@@ -87,12 +117,16 @@ def _source_tickets(db, before, after, old_tags, new_tags):
     return result
 
 
-def review_changes(db, old, new):
+def review_changes(db, old, new, *, relevant_ids=None):
     changes = {}
     related = set()
     directory = []
     names = set()
-    for before, after in row_changes(old.index, new.index, lambda row: row.get('id', row['name'])):
+    old_index = getattr(old.index, 'catalog', old.index)
+    new_index = getattr(new.index, 'catalog', new.index)
+    for before, after in row_changes(old_index, new_index, lambda row: row.get('id', row['name'])):
+        if relevant_ids is not None and (after or before)['id'] not in relevant_ids:
+            continue
         names.update(row['name'] for row in (before, after) if row is not None)
         ticket_ids = _source_tickets(db, before, after, old.tags, new.tags)
         related.update(ticket_ids)
@@ -102,8 +136,12 @@ def review_changes(db, old, new):
         changes['catalog'] = directory
 
     canonical = []
+    relevant_names = ({row['name'] for row in [*old_index, *new_index] if row['id'] in relevant_ids}
+                      if relevant_ids is not None else None)
     for before, after in row_changes(old.tags.values(), new.tags.values(), lambda row: row['name']):
         name = (after or before)['name']
+        if relevant_names is not None and name not in relevant_names:
+            continue
         if name in names and all(row is None or row['status'] == 'active' for row in (before, after)):
             continue  # Already explained by the directory delta.
         ticket_ids = _source_tickets(db, before, after, old.tags, new.tags)
@@ -144,6 +182,10 @@ def unrelated_catalog_additions(old, new, decision):
     """Allow only append-only object changes unrelated to the actual candidate."""
     if old.detail != new.detail or old.related_evidence != new.related_evidence:
         return False
+    if hasattr(old.index, 'catalog'):
+        # Scoped views must honor queried misses and every observed tree.
+        from .review_scope import catalog_unchanged
+        return catalog_unchanged(old, new, decision)
     if old.detail['kind'] != 'object' or not isinstance(decision, dict):
         return False
     if decision.get('decision') not in ('approve', 'approve_with_changes'):

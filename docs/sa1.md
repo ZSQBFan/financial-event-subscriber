@@ -44,6 +44,7 @@ python3 -B -m scripts.sa1_replay replay --mode live --limit 5 --output "$run_dir
 | 模型和联网密钥 | 实跑用 `LLM_API_KEY`，Worker 联网研究用 `DEEPSEEK_API_KEY` | 环境变量 |
 | Tagger / 审核并发 | `LLM_TAGGER_CONCURRENCY` / `LLM_REVIEW_CONCURRENCY`，默认各 `4` | `replay`、`pipeline` 用 `--taggers` / `--reviewers`；`ingest`、`review` 用 `--concurrency` |
 | 持久调度的未提交任务窗口倍数 | `LLM_WINDOW_MULTIPLIER`，默认 `2` | `replay`、`pipeline` 用 `--window-multiplier` |
+| Worker 提交顺序 | 普通 `pipeline` 默认 `ready`，冻结批次 `replay` 默认 `fifo` | `--review-order ready` 或 `--review-order fifo` |
 | 单个模型适配器的工具并发 | `LLM_TOOL_CONCURRENCY`，默认 `8` | `--tool-concurrency` |
 | 证据更新后的额外审核次数 | `LLM_MAX_RE_REVIEWS`，默认 `2` | `replay`、`pipeline`、`review` 用 `--max-re-reviews`（可传 `0`） |
 | 已结案标签工单的续审窗口 | `LLM_CONCLUDED_TICKET_REUSE_DAYS`，距最后活动默认 `7` 天，`0` 关闭 | 环境变量 |
@@ -107,11 +108,29 @@ Worker 同一轮反馈可同时列出可独立判断的格式与引文错误，�
 
 Router 按新提案与旧工单的关系选择 `new`（独立审核）、`attach`（关联另一条消息的同名称、同口径工单）或 `group`（名称或口径不同，但可共享研究）。`attach` 的目标可在排队、审核中或已结案且仍在窗口内。代码在写入事务中复核资格，按目标当时的状态建单。目标若已结案，新工单记录 `reused_from` 并递增轮次，历史挂标及旧判决继续保留。
 
-持久调度器按环节限制在途模型 HTTP 尝试。Tagger 初次请求与目录指纹变化后的重打标共用 Tagger 额度，Worker 初审、续审、修复、补证和替代研究共用 Worker 额度。工具等待、请求之间的间隔及结果等待提交时会释放请求额度。两环节各自的未提交任务窗口为请求上限乘以窗口倍数，计入等待按序提交的任务。Worker 按领取顺序提交，同组持续占用到工单进入终态。Router 按消息和提案顺序执行，每次只处理一个提案。普通流水线允许路由与其他已就绪的审核交叠。同一消息的工单在该消息本轮路由结束后才派发审核，`batch_ordered` 回放则等整批路由结束。
+Router 对疑似同义、同对象不同叫法的提案优先用 `inspect_detail` 核对证据、定义和研究。名称或口径不同、但研究资料确可共用时使用 `group`；`attach` 仍严格要求同名称、同口径。实际执行过的详情读取随本提案建单事务写入 `ticket_inspections(ticket_id, inspected_ticket_id)`，保留从新工单到被读工单的方向，`inspect_outline` 不产生此记录。派单和审核按两个方向读取这些关联，详情关联本身不改变研究组。
+
+持久调度器按环节限制在途模型 HTTP 尝试。Tagger 初次请求与目录指纹变化后的重打标共用 Tagger 额度，Worker 初审、续审、修复、补证和替代研究共用 Worker 额度。工具等待、请求之间的间隔及结果等待提交时会释放请求额度。两环节各自的未提交任务窗口为请求上限乘以窗口倍数，包含已领取、仍在等待补证或提交的工单。
+
+Tagger 按输入顺序提交。Router 按消息和提案顺序执行，每次只处理一个提案。普通流水线在一条消息路由完成后即可审核该消息。`batch_ordered=True` 冻结本次入队范围，等整批路由结束再派发审核，即使显式选择 `ready` 也保留这道屏障。
+
+`run_pipeline` 的 `review_order` 控制 Worker 调度。普通模式默认 `ready`，独立工单就绪后即可由协调线程写入 SQLite。先领取的工单等待修复、补证或续审时，其他就绪工单仍可提交并释放窗口。冻结批次回放默认 `fifo`，按领取顺序提交。切回 `fifo` 只改变调度顺序，仍使用新版目录视图和审核校验。
 
 Router 每个提案首次选择后最多修正三次，读取摘要、详情和 HTTP 重试单独计数。每个「消息 × 候选」均有独立工单和判决。同组依次审核，后续工单可以读取先前的研究、来源和决定，组与组之间可并发。
 
-并发期间如果只是目录新增，程序检查 Worker 的实际判决目标与新增对象是否同名、别名重叠，或者沿任意父级路径存在共同祖先。已有目标使用目录中的父级，新建对象按判决指定的父级计算，未指定则视为顶层。没有命中这些条件且工单、证据和查询结果都相同，沿用原判，并在流水线汇总中增加 `catalog_addition_reuses`。已有条目变更、判决涉及改层、替代标签研究等仍执行原快照校验。
+### 工单派发与分树审核
+
+两种顺序都要求同一非空研究组或证据消息有交集的工单依次审核。每次派单重新核对在途工单的归属，直到结案才释放占用。`ready` 先让长时间被跳过的合格候选获得优先权，再依次选择与在途工单无详情关联的异树候选、未知树候选、同树候选，最后选择有详情关联的候选。同树或详情关联只作软避让，有合格工单就继续派发，不为避让空等，也不另加同树或关联并发上限。FIFO 领取、提交顺序及冻结批次的路由屏障保持原规则。
+
+Tagger 优先复用适用的已有对象。新提案可以建议本轮可见、范围明确包含它的最近直接父级，包括导航分组。缺省或空数组允许提出顶层对象。建议不产生挂标或目录边，最终位置由 Worker 审核。
+
+派单时沿当前目录的全部父路径求根。没有有效父级时，只用本条消息中来源为 `superagent-1` 的直接挂标，以及同组已批准或修改后批准的最终对象。两类线索按对象 ID 去重，每个对象为每个可达根投一票。票数相同则比较树中有效可挂标对象的去重数量，仍相同则按根 ID 升序选取。没有有效票时保持未知。
+
+对象 Worker 默认收到相关树的完整对象、所有顶层节点的业务信息及其他根的一层轻量子节点索引。可用 `review_catalog` 查精确名称、别名或 ID，`object_lookup` 按片段查找，`object_children` 读直接下级，`object_details` 读详情。判决的 `used_root_ids` 记录实际用于比较或排除的根。展示根本身不会使所有后代都成为审核依赖。
+
+提交时复核工单归属、消息证据、研究组、已读历史、相关树及实际判决目标。目录查询包含空结果，查空后出现匹配别名也会触发续审。改层或多父对象沿新旧路径检查。确认无关的另一棵树新增、改定义或增加无关别名可沿用原判。Tagger 仍按全目录检查快照。
+
+详情关联工单若已先结案，Worker 初审会收到其最终落地且当前可挂标的对象，按最终对象而非原提案名比较。若当前判决将新建对象，建标前发现关联工单的并发结果发生变化，即使双方属于不同树，也将变化并入已有增量复核。Worker 可用 `keep` 并说明两个对象为何保持独立，或显式修订为复用已有对象；程序不自动合并，也不增加相似度判断。仅有关联记录且产生可用最终对象时才有这道补查，未读取详情的疑似同义提案仍可能漏判。
 
 需要续审时，实跑 Worker 收到上轮候选判决、当前证据和变化条目。可按需查询当前目录、相关工单和消息历史。`keep` 沿用原判，`revise` 提交完整修订，`full_review` 请求完整重审。续审遇到 JSON 解析或字段错误时，在同一份续审证据与变更上下文中最多修复三轮。可解析时按字段路径修补并重验，JSON 解析失败时按本轮预期格式重答，出现未定义字段时重写续审 JSON 并搬回有效信息。格式修复预算耗尽后才回退为完整重审。程序在写入事务内再次复核归属、快照及已查询结果。`model_runs` 记录续审回复、逐轮修复调用及用量、变化、上轮调用 ID 和回退原因。重启时，只有快照和已查结果仍匹配的候选才会恢复。
 
@@ -129,6 +148,8 @@ python3 -B -m demo_superagent1.cli --db "$run_dir/replay/sa1.sqlite" export "$ru
 
 `objects --lookup NAME` 查对象，`objects --children OBJECT_ID` 查直接下级。`object-history` 默认只查直接挂标，加 `--include-descendants` 汇总后代并按消息去重。要继续处理已有库的队列，用 `pipeline --sink-db "$run_dir/replay/sink.sqlite"`，加 `--retry-failed` 重试失败项。恢复分层运行时沿用原来的 `--mode`、`--taxonomy` 和模型环境。已有平面检查点和待审工单可在当前版本接续。需要让旧消息从头按平面规则打标时，使用 [历史归档](sa1-legacy-archive.md)。有冻结批次要求的对照运行应使用独立新目录从原清单回放。
 
+打开已有数据库时自动创建 `ticket_inspections` 及索引，保留原有工单和判决，不回填历史详情读取记录。
+
 ## 开发从哪里入手
 
 | 位置 | 职责 |
@@ -137,6 +158,7 @@ python3 -B -m demo_superagent1.cli --db "$run_dir/replay/sa1.sqlite" export "$ru
 | [config.py](../demo_superagent1/config.py)、[提示词维护](../demo_superagent1/prompts/README.md) | 运行默认值与参数定义；各角色、修复提示词的独立文本及调试入口 |
 | [flow/intake.py](../demo_superagent1/flow/intake.py)、[flow/routing.py](../demo_superagent1/flow/routing.py) | 消息摄取、Tagger 校验与检查点、提案路由及工单归属 |
 | [flow/review.py](../demo_superagent1/flow/review.py)、[flow/worker.py](../demo_superagent1/flow/worker.py) | 并发审核、证据更新重审、校验并应用审核决定 |
+| [flow/review_dispatch.py](../demo_superagent1/flow/review_dispatch.py)、[flow/review_trees.py](../demo_superagent1/flow/review_trees.py)、[flow/review_scope.py](../demo_superagent1/flow/review_scope.py) | 就绪队列和派单顺序、按当前目录求根与投票、Worker 目录工具和快照依赖 |
 | [flow/handoff.py](../demo_superagent1/flow/handoff.py)、[flow/scheduler.py](../demo_superagent1/flow/scheduler.py) | 生成与确认交付；调度 SQLite 中的摄取、审核和交付任务 |
 | [flow/ledger.py](../demo_superagent1/flow/ledger.py)、[flow/tickets.py](../demo_superagent1/flow/tickets.py) | 阶段账本、模型运行记录和工单查询 |
 

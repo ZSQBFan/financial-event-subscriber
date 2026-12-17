@@ -145,7 +145,8 @@ def gate_objects(message, payload, index, *, feedback=None, visible_ids=None):
         parents = item.get('suggested_parent_ids', [])
         if isinstance(parents, list):
             entry['suggested_parent_ids'] = list(dict.fromkeys(value for value in parents
-                                                               if isinstance(value, str) and value in by_id))
+                                                               if isinstance(value, str) and value in by_id
+                                                               and (visible_ids is None or value in visible_ids)))
         proposals.append(entry)
         proposed.add(name)
     return {'tags': tags, 'proposals': proposals}, errors

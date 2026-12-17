@@ -49,6 +49,14 @@ CREATE TABLE IF NOT EXISTS review_claims (
   ticket_id TEXT PRIMARY KEY REFERENCES tickets(id) ON DELETE CASCADE,
   token TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS ticket_inspections (
+  ticket_id TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+  inspected_ticket_id TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+  CHECK(ticket_id != inspected_ticket_id),
+  PRIMARY KEY(ticket_id, inspected_ticket_id)
+);
+CREATE INDEX IF NOT EXISTS idx_ticket_inspections_inspected
+  ON ticket_inspections(inspected_ticket_id, ticket_id);
 CREATE TABLE IF NOT EXISTS ticket_evidence (
   ticket_id TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
   message_id TEXT NOT NULL REFERENCES messages(id), proposal_id TEXT NOT NULL REFERENCES tag_proposals(id),

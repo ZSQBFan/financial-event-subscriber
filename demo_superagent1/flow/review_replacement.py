@@ -38,6 +38,12 @@ def validate_resolution(reply, phase, messages, index, reserved_names):
         return {'/action': f'本阶段只接受 {", ".join(allowed)}。'}
     errors = {}
     keys = {'action', 'reason'}
+    if 'used_root_ids' in reply:
+        keys.add('used_root_ids')
+        roots = {row['id'] for row in index if not row['parents']}
+        ids = reply['used_root_ids']
+        if not isinstance(ids, list) or any(not isinstance(value, str) or value not in roots for value in ids):
+            errors['/used_root_ids'] = '填写本轮实际比较、引用或排除的有效顶层 ID 数组。'
     if not _text(reply.get('reason')):
         errors['/reason'] = '填写选择此动作的具体理由。'
     if action != 'research':
@@ -99,7 +105,7 @@ def validate_resolution(reply, phase, messages, index, reserved_names):
     return errors
 
 
-def resolve_rejection(db, model, ticket, evidence, index, rejection, original_id, *, guard, resume):
+def resolve_rejection(db, model, ticket, evidence, index, rejection, original_id, *, guard, resume, owner_guard=None):
     # Do not send the earlier prompts or unrelated evidence/research traces again.
     messages = {row['message_id']: row['message'] for row in evidence}
     reserved_names = {_norm(ticket['proposed_name'])}
@@ -113,7 +119,7 @@ def resolve_rejection(db, model, ticket, evidence, index, rejection, original_id
                       'proposal_quote': row['quote']} for row in evidence],
         'rejection': {key: rejection[key] for key in ('research_body', 'message_assessments', 'citations')
                       if key in rejection},
-        'full_tag_index': index,
+        **(index.context() if hasattr(index, 'context') else {'full_tag_index': index}),
     }
 
     def run_phase(phase, base):
@@ -122,7 +128,8 @@ def resolve_rejection(db, model, ticket, evidence, index, rejection, original_id
         saved = _stored_worker_result(db, role, original_id=original_id) if resume else None
         if saved and saved[2].get('context_fingerprint') == signature and not saved[1].error:
             previous = deepcopy(saved[1].payload)
-            if not validate_resolution(previous, phase, messages, index, reserved_names):
+            if (not hasattr(index, 'restore') or index.restore(saved[2].get('catalog_reads'))) and not validate_resolution(
+                    previous, phase, messages, getattr(index, 'catalog', index), reserved_names):
                 return previous
         session = RepairSession(limit=REPAIR_LIMIT, result_key='action', full_response_only=True)
         request_context = {**base, 'validation_feedback': {}}
@@ -134,18 +141,25 @@ def resolve_rejection(db, model, ticket, evidence, index, rejection, original_id
             saved = (_stored_worker_result(db, role, original_id=original_id, repair_attempt=attempt)
                      if resume else None)
             if (saved and saved[2].get('context_fingerprint') == signature and
+                    (not hasattr(index, 'restore') or index.restore(saved[2].get('catalog_reads'))) and
                     (not saved[1].error or format_error(saved[1].error))):
                 run_id, result, _ = saved
             else:
+                options = {'directory': index} if hasattr(index, 'invoke') else {}
                 result = yield partial(model.resolve_rejected_tag, phase, request_context,
-                                        previous_result=previous_result)
+                                        previous_result=previous_result, **options)
+                if owner_guard:
+                    owner_guard()
+                if hasattr(index, 'observe_candidate'):
+                    index.observe_candidate(result.payload, ticket['proposed_name'])
                 run_id = record_model(db, role, result, repair={**repair_audit, 'original_model_run_id': original_id,
-                                                               'context_fingerprint': signature, 'attempt': attempt})
+                                                                'context_fingerprint': signature, 'attempt': attempt,
+                    'catalog_reads': index.metadata() if hasattr(index, 'metadata') else None})
             guard()
             step = session.advance(response=result)
             if step.status == 'validate':
                 draft = step.draft
-                feedback = validate_resolution(draft, phase, messages, index, reserved_names)
+                feedback = validate_resolution(draft, phase, messages, getattr(index, 'catalog', index), reserved_names)
                 step = session.advance(feedback=feedback)
                 if step.status == 'complete':
                     return draft

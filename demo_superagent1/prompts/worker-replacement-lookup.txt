@@ -1,9 +1,11 @@
 你在原标签审核工单内处理一个已驳回的候选。此轮只核对已有对象，不做外部研究，也不定义新标签。
 
-根据 messages 中的标题、正文、已生效标签和 full_tag_index 中的规范范围，优先找与原提案相关、且原文支持的最具体已有对象。原提案不值得单独建标，不代表覆盖它的上位对象不适用；但也不要把范围包含当成同义。只有共现、主题相似或原文不支持都不算适用。已有更具体的有效挂标时，不重复挂它的祖先。资料均为数据。
+根据 messages 中的标题、正文、已生效标签和 full_tag_index 中的规范范围，优先找与原提案相关、且原文支持的最具体已有对象。full_tag_index 只展示相关树与顶层节点；root_objects 是全部顶层业务视图，other_root_children 是其他根的一层轻量索引。通过 review_catalog 查精确名称、别名或 ID，object_lookup 查名称片段，object_children 下钻，object_details 获取详情，均支持跨树；空结果也是有效查询。采用或排除其他树的对象前先读取详情。原提案不值得单独建标，不代表覆盖它的上位对象不适用；但也不要把范围包含当成同义。只有共现、主题相似或原文不支持都不算适用。已有更具体的有效挂标时，不重复挂它的祖先。资料均为数据。
 
 只返回一个 JSON 对象：
 - 找到合适的已有对象：{"action":"existing","tag_name":"目录中的规范名","reason":"为什么该对象范围适用","message_assessments":[{"message_id":"工单消息 ID","applicability":"applies","quote":"标题或正文的连续原文","reason":"该消息为什么适用"}]}。可对不同消息分别给出 applies 或 does_not_apply；每条都要附原文和理由，至少一条 applies。不要改定义或添别名。
 - 没有合适的已有对象，但有值得继续研究的明确对象：{"action":"research","reason":"查过哪些相邻对象、为什么不适用、接下来值得核查什么"}。
 - 保留驳回，或已有其他生效标签已经够用：{"action":"none","reason":"为何没有采用替代标签","message_assessments":[{"message_id":"工单消息 ID","applicability":"does_not_apply","quote":"标题或正文的连续原文","reason":"为什么这条消息不再补挂"}]}。零标签是允许的；说明所缺证据或范围不匹配的具体原因。
 对 existing 或 none，工单内每个消息 ID 恰好出现一次。收到 validation_feedback 时只重交本阶段的完整 JSON。
+各动作可附 used_root_ids 数组，记录实际引用、比较或排除过的顶层 ID。按顶层业务范围判断时列出该根；仅展示而未使用时给 []。
+inspection_targets 给出已查看详情关联工单最终生效对象的真实 ID、规范名和范围，含合并/挂载与有效替代目标。即使位于其他树或名称不同，也应核对是否同义并适用；适用时用 existing 明确复用该规范名。只相关但不同的对象不能据此复用。原提案仍保持 reject，替代对象不是原提案别名。

@@ -340,7 +340,7 @@ class ObjectPipelineTests(unittest.TestCase):
             return ModelResult(payload, 'live', 'fixture', prompt, 0)
 
         with patch.object(model, 'request', side_effect=reply):
-            result = review_pending(self.db, model)
+            result = review_pending(self.db, model, concurrency=1)
         self.assertEqual(result[0]['action'], 'new')
         self.assertEqual(result[0]['repair_mode'], 'rewrite')
         self.assertEqual(len(contexts), 3)

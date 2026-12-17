@@ -309,8 +309,12 @@ class ModelAdapter:
         prompt = worker_prompt(ticket)
         if self.mode == 'live':
             tools = [*web_tools.TOOL_SCHEMAS, HISTORY_TOOL] if history_lookup else web_tools.TOOL_SCHEMAS
+            if hasattr(index, 'invoke'):
+                from .flow.review_scope import CATALOG_TOOLS
+                tools = [*tools, *CATALOG_TOOLS]
             return self.request(prompt, self._review_context(ticket, evidence, index, feedback),
-                                tools=tools, history_lookup=history_lookup, stage='worker')
+                                tools=tools, history_lookup=history_lookup,
+                                local_tool=getattr(index, 'invoke', None), stage='worker')
         return ModelResult({'decision': 'approve', 'tag_name': ticket['proposed_name'], 'kind': ticket['kind'],
             'aliases': [], 'one_liner': 'fixture definition', 'scope_hint': '命中原词；不命中其他概念',
             'research_body': 'Synthetic entry supplies the definition for this deterministic offline fixture.', 'citations': [],
@@ -318,11 +322,15 @@ class ModelAdapter:
                                     'quote': f"Synthetic glossary entry: {ticket['proposed_name']}", 'source_type': 'fixture'}]},
             'fake', self.model, prompt, 0)
 
-    def resolve_rejected_tag(self, phase, context, *, previous_result=None) -> ModelResult:
+    def resolve_rejected_tag(self, phase, context, *, previous_result=None, directory=None) -> ModelResult:
         """Send only the prompt and tools for the current replacement phase."""
         prompt = load_prompt(f'worker-replacement-{phase}')
         tools = web_tools.TOOL_SCHEMAS if phase == 'research' else None
-        return self.request(prompt, context, tools=tools, stage='worker', previous_result=previous_result)
+        if directory is not None:
+            from .flow.review_scope import CATALOG_TOOLS
+            tools = [*(tools or []), *CATALOG_TOOLS]
+        return self.request(prompt, context, tools=tools, local_tool=getattr(directory, 'invoke', None),
+                            stage='worker', previous_result=previous_result)
 
     def reconsider_review(self, ticket, evidence, continuation, history_lookup, local_tool, local_tools):
         context = {'ticket': ticket, 'evidence': evidence, **continuation}
@@ -355,13 +363,18 @@ class ModelAdapter:
         context = self._review_context(ticket, evidence, index, feedback)
         context['previous_research'] = previous_research
         context['new_canonical_names'] = new_canonical_names
+        tools = [*web_tools.TOOL_SCHEMAS, HISTORY_TOOL]
+        if hasattr(index, 'invoke'):
+            from .flow.review_scope import CATALOG_TOOLS
+            tools.extend(CATALOG_TOOLS)
         return self.request(worker_prompt(ticket) + '\n' + load_prompt('worker-full-re-review-suffix'),
-                            context, tools=[*web_tools.TOOL_SCHEMAS, HISTORY_TOOL],
-                            history_lookup=history_lookup, stage='worker')
+                            context, tools=tools, history_lookup=history_lookup,
+                            local_tool=getattr(index, 'invoke', None), stage='worker')
 
     @staticmethod
     def _review_context(ticket, evidence, index, feedback):
-        return {'ticket': ticket, 'evidence': evidence, 'full_tag_index': index, 'validation_feedback': feedback}
+        directory = index.context() if hasattr(index, 'context') else {'full_tag_index': index}
+        return {'ticket': ticket, 'evidence': evidence, **directory, 'validation_feedback': feedback}
 
     def repair_review(self, ticket, evidence, index, original: ModelResult, feedback, *, draft,
                        rewrite=False, previous_result=None) -> ModelResult:

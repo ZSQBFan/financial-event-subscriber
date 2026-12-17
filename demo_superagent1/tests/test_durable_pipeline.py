@@ -197,20 +197,24 @@ class DurablePipelineTests(unittest.TestCase):
             pipeline.ingest_message(self.db, {'id': mid, 'title': 'Seed'}, fixture)
         pipeline.ingest_message(self.db, self.first, fixture)
         pipeline.ingest_message(self.db, {'id': 'other', 'title': 'Different', 'body': 'Different'}, fixture)
-        second_snapshot = threading.Event()
+        snapshots = threading.Barrier(2)
+        seen, seen_lock = set(), threading.Lock()
         rereviewing = threading.Event()
         delivered = threading.Event()
 
         class Reviewer(ObjectFixtureModel):
             def review(self, ticket, evidence, index, feedback=None, history_lookup=None):
-                if ticket['proposed_name'] == 'Different':
-                    if second_snapshot.is_set():
-                        rereviewing.set()
-                        if not delivered.wait(2):
-                            raise AssertionError('Worker re-review blocked the next delivery')
-                    second_snapshot.set()
-                elif not second_snapshot.wait(2):
-                    raise AssertionError('independent Worker did not take its snapshot')
+                with seen_lock:
+                    repeat = ticket['id'] in seen
+                    seen.add(ticket['id'])
+                if repeat:
+                    rereviewing.set()
+                    if not delivered.wait(2):
+                        raise AssertionError('Worker re-review blocked the next delivery')
+                else:
+                    # Both snapshots precede either commit; either completion
+                    # order must force exactly the other Worker to re-review.
+                    snapshots.wait(2)
                 result = super().review(ticket, evidence, index, feedback, history_lookup)
                 result.payload['placement'] = {'parent_ids': [seed_id]}
                 return result
@@ -422,6 +426,8 @@ class DurablePipelineTests(unittest.TestCase):
                 captured = dict(context)
                 captured['_previous_result'] = options.get('previous_result')
                 contexts.append(captured)
+                if len(contexts) == 1:
+                    options['local_tool']('review_catalog', {'queries': ['Existing']})
                 payload, error = next(replies)
                 return ModelResult(payload, 'live', 'fixture', prompt, 0, usage={'total_tokens': 10}, error=error)
 
@@ -515,6 +521,8 @@ class DurablePipelineTests(unittest.TestCase):
             if len(contexts) == 2:
                 return ModelResult({'action': 'full_review', 'reason': 'Need full context'}, 'live', 'fixture', prompt,
                                    0, tool_calls=[research])
+            if len(contexts) == 1:
+                options['local_tool']('review_catalog', {'queries': ['Existing']})
             return ModelResult(self.worker_approval(), 'live', 'fixture', prompt, 0)
 
         with patch.object(model, 'request', side_effect=reply):
@@ -586,6 +594,7 @@ class DurablePipelineTests(unittest.TestCase):
             contexts.append(context)
             if len(contexts) == 1:
                 self.assertEqual(options['history_lookup'](['Parent'])['total'], 0)
+                options['local_tool']('review_catalog', {'queries': ['Parent', 'Existing child']})
                 outcome = original
             else:
                 changes = context['changes']
@@ -629,6 +638,8 @@ class DurablePipelineTests(unittest.TestCase):
                     claim = reviewer.claim(reviewer.candidates()[0])
 
                     def reply(prompt, context, **options):
+                        if 'previous_decision' not in context:
+                            options['local_tool']('review_catalog', {'queries': ['Existing']})
                         decision = ({'action': 'keep', 'reason': 'Independent object'}
                                     if 'previous_decision' in context else self.worker_approval())
                         return ModelResult(decision, 'live', 'fixture', prompt, 0)

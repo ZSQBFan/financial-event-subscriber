@@ -1,0 +1,11 @@
+[
+  {"name":"Semiconductors", "scope":"Chip vendors and their product families"},
+  {"name":"NVIDIA", "scope":"NVIDIA accelerator families", "aliases":["NVDA"], "parents":["Semiconductors"]},
+  {"name":"Hopper", "scope":"Hopper architecture accelerators", "parents":["NVIDIA"]},
+  {"name":"Energy", "scope":"Power generation and electricity supply"},
+  {"name":"Power", "scope":"Electricity production and delivery", "parents":["Energy"]},
+  {"name":"Nuclear", "scope":"Electricity from nuclear plants", "parents":["Power"]},
+  {"name":"Cooling", "scope":"Thermal management technologies"},
+  {"name":"Liquid Cooling", "scope":"Liquid cooling systems and components", "parents":["Cooling"]},
+  {"name":"Accelerator Cold Plates", "scope":"Liquid cold plates for semiconductor accelerators", "parents":["Semiconductors", "Liquid Cooling"]}
+]
