@@ -172,7 +172,7 @@ def replay(args, rows, normalized, summary):
                    reasoning_effort=model.reasoning_effort if stage_models else None,
                    api=model.api if stage_models else None, stage_models=stage_models,
                    taggers=taggers, reviewers=reviewers, window_multiplier=multiplier, review_order=review_order,
-                   router_window=routing_window,
+                   router_window=routing_window, batch_ordered=args.batch_ordered,
                    tool_concurrency=model.tool_concurrency,
                    max_re_reviews=max_re_reviews, delivery_attempts=args.delivery_attempts,
                    poll_interval=args.poll_interval, batches=[], status='running')
@@ -190,7 +190,7 @@ def replay(args, rows, normalized, summary):
                 enqueue(db, row)
             offset += size
             stats = run_pipeline(db, model, partial(sqlite_delivery, output / 'sink.sqlite'),
-                                 taggers=taggers, reviewers=reviewers, batch_ordered=True,
+                                 taggers=taggers, reviewers=reviewers, batch_ordered=args.batch_ordered,
                                   delivery_limit=args.delivery_attempts, poll_interval=args.poll_interval,
                                   max_re_reviews=max_re_reviews, multiplier=multiplier, review_order=review_order,
                                   router_window=routing_window)
@@ -221,6 +221,8 @@ def main():
     add_model_arguments(command)
     command.add_argument('--catalogue', type=Path, help='optional fixed object directory JSON')
     add_scheduler_arguments(command)
+    command.add_argument('--batch-ordered', action='store_true',
+                         help='wait for all routing in each batch before starting reviews')
     args = parser.parse_args()
     if args.messages is None:
         args.messages = DEFAULT_MESSAGES

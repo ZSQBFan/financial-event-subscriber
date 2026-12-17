@@ -57,6 +57,24 @@ class ReplayTests(unittest.TestCase):
                 self.assertEqual(tuple(report[key] for key in ('taggers', 'reviewers', 'tool_concurrency',
                                  'max_re_reviews', 'delivery_attempts', 'poll_interval')), expected)
 
+    def test_replay_defaults_to_unordered_processing_and_allows_batch_ordering(self):
+        stats = {key: 0 for key in ('intake_failed', 'review_failed', 'delivery_failed')}
+        for name, flags, expected in (
+            ('default', (), False),
+            ('ordered', ('--batch-ordered',), True),
+        ):
+            with self.subTest(name=name):
+                output = self.directory / name
+                with patch.object(sys, 'argv', ['sa1_replay', 'replay', '--output', str(output),
+                                                '--messages', str(self.messages), *flags]), \
+                        patch('scripts.sa1_replay.run_pipeline', return_value=stats) as run, \
+                        redirect_stdout(StringIO()):
+                    self.assertEqual(main(), 0)
+
+                self.assertEqual(run.call_args.kwargs['batch_ordered'], expected)
+                summary = json.loads((output / 'run-manifest.json').read_text())
+                self.assertEqual(summary['batch_ordered'], expected)
+
     def test_pipeline_cli_flags_override_environment_before_conversion(self):
         env = dict.fromkeys(('LLM_TAGGER_CONCURRENCY', 'LLM_REVIEW_CONCURRENCY',
                              'LLM_TOOL_CONCURRENCY', 'LLM_MAX_RE_REVIEWS'), 'invalid')

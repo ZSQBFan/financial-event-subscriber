@@ -21,6 +21,8 @@ python3 -B -m scripts.sa1_replay replay --output "$run_dir/replay"
 
 `replay` 创建独立源库、回执库和逐批快照，并保存归一化输入、模型配置与处理统计。默认 `fake` 只匹配已有对象。可用 `--catalogue` 载入固定目录用于离线验证，目录条目包含 `name`、`scope`，以及可选的 `aliases` 和 `parents`。固定目录省略时从空库开始。运行记录里的正式挂标、消息状态和调度错误用于运行诊断，评分口径和盲评独立执行。[评分规范](sa1-tagging-benchmark.md)
 
+回放默认 `batch_ordered=False`，每条消息完成路由后即可进入审核。传入 `--batch-ordered` 时，整批消息路由结束后才开始审核。`run-manifest.json` 记录实际生效的 `batch_ordered` 值。
+
 ### 只回放前 N 条
 
 `inspect` 和 `replay` 都支持 `--limit N`，其中 `N` 为正整数。先校验完整输入与清单，再按文件顺序选择最多 `N` 条，保留批次边界并截短最后一个入选批次。省略 `--limit` 时回放全部消息。限定条数时，运行清单同时记录原包条数、请求上限和实际选中条数。
