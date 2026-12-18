@@ -1,6 +1,8 @@
 # 文档与测试索引
 
 - 日常开发从 [项目 README](../README.md) 和 [SA1 运行说明](sa1.md) 开始。
+- SA1 工单链与完成即提交调度见 [需求文档](sa1-router-chain-ready.md)、[独立验收报告](sa1-router-chain-acceptance.md) 和 [官方 Flash 首轮对照回测](sa1-router-chain-flash-comparison.md)。
+- 扩大样本的官方 Flash 观察见 [20 条真实消息对照](sa1-router-chain-flash-comparison-20.md)，包括效率、用量与铜产量标签过宽复用的样本复核。
 - 第一版消息树的设计讨论、订阅生命周期和 MVP 参考，见 [归档的设计讨论记录](archive/message-tree/design-discussion.md)。
 - 消息树的当前入口、新订阅发现（discovery）→ 已有订阅匹配（matching）两阶段、完成即提交和历史补匹配边界见 [运行说明](message-tree-mvp.md)，五类动作、候选吸收、仅引文证据、模型配置与增量续审见 [模型说明](message-tree-model.md)，持久化和 Python 接口见 [契约](message-tree-contracts.md)。
 - 消息树样例的来源与隔离规则见 [夹具说明](message-tree-fixtures.md)，历史 MVP 验收结果见 [归档的初版验收报告](archive/message-tree/acceptance-2026-12-14.md)。
@@ -40,6 +42,11 @@ python3 -B -m unittest discover -s tests
 | [test_worker_ready_pipeline.py](../demo_superagent1/tests/test_worker_ready_pipeline.py) | 验证慢工单让出提交机会、FIFO 回退和批量审核返回顺序 |
 | [test_suggested_parents.py](../demo_superagent1/tests/test_suggested_parents.py) | 验证 Tagger 仅建议本轮可见父级、允许导航分组和顶层候选 |
 | [test_router_links.py](../demo_superagent1/tests/test_router_links.py) | 验证 Router 详情关联的 schema、随建单持久化、幂等及摘要读取边界 |
+| [test_chain_store.py](../demo_superagent1/tests/test_chain_store.py) | 验证工单链登记、顺序、追加、令牌、旧库及审核门禁 |
+| [test_chain_routing.py](../demo_superagent1/tests/test_chain_routing.py) | 验证提案池候选、分级读取、合法动作及路由上下文隔离 |
+| [test_chain_scheduler.py](../demo_superagent1/tests/test_chain_scheduler.py) | 验证 Router 并发配置及实际请求槽计数 |
+| [test_chain_acceptance.py](../demo_superagent1/tests/test_chain_acceptance.py) | 经持久化入口验证并行推理、动态链、跨消息派单、交付及失败恢复 |
+| [test_chain_wire_recovery.py](../demo_superagent1/tests/test_chain_wire_recovery.py) | 经模拟 HTTP 验证概要到详情的连续读取、详情关系持久化及建单后中断恢复 |
 | [test_inspection_review.py](../demo_superagent1/tests/test_inspection_review.py) | 验证详情关联工单的最终可用对象进入初审或增量复核，以及独立保留和显式复用 |
 | [test_inspection_pipeline.py](../demo_superagent1/tests/test_inspection_pipeline.py) | 经真实流水线和模拟 HTTP 验证详情关联仍可并发、双向结果复核、显式复用或独立保留，以及重开库与入队幂等 |
 | [test_tools.py](../demo_superagent1/tests/test_tools.py) | 用模拟响应验证联网工具的参数、派发和失败处理 |

@@ -11,9 +11,10 @@ from pathlib import Path
 import sqlite3
 
 from demo_superagent1.config import (DEFAULT_MANIFEST, DEFAULT_MESSAGES, MODEL_STAGES,
-                                     add_model_arguments, add_scheduler_arguments, model_api_key,
-                                     model_overrides, positive_int, review_concurrency, review_retries,
-                                     router_window, stage_model_env, tagger_concurrency, window_multiplier)
+                                      add_model_arguments, add_scheduler_arguments, model_api_key,
+                                      model_overrides, positive_int, review_concurrency, review_retries,
+                                      router_concurrency, router_window, stage_model_env,
+                                      tagger_concurrency, window_multiplier)
 from demo_superagent1.db import Database
 from demo_superagent1.durable_pipeline import enqueue, run_pipeline, sqlite_delivery
 from demo_superagent1.model import ModelAdapter
@@ -160,6 +161,7 @@ def replay(args, rows, normalized, summary):
         stage_models = model.prepare_model_settings()
     taggers = positive_int(tagger_concurrency(args.taggers))
     reviewers = positive_int(review_concurrency(args.reviewers))
+    routers = positive_int(router_concurrency(args.router_concurrency))
     max_re_reviews = review_retries(args.max_re_reviews)
     multiplier = window_multiplier(args.window_multiplier)
     routing_window = router_window(args.router_window)
@@ -171,7 +173,8 @@ def replay(args, rows, normalized, summary):
     summary.update(taxonomy=args.taxonomy, mode=args.mode, model=(model.model or None) if stage_models else None,
                    reasoning_effort=model.reasoning_effort if stage_models else None,
                    api=model.api if stage_models else None, stage_models=stage_models,
-                   taggers=taggers, reviewers=reviewers, window_multiplier=multiplier, review_order=review_order,
+                   taggers=taggers, reviewers=reviewers, router_concurrency=routers,
+                   window_multiplier=multiplier, review_order=review_order,
                    router_window=routing_window, batch_ordered=args.batch_ordered,
                    tool_concurrency=model.tool_concurrency,
                    max_re_reviews=max_re_reviews, delivery_attempts=args.delivery_attempts,
@@ -193,7 +196,7 @@ def replay(args, rows, normalized, summary):
                                  taggers=taggers, reviewers=reviewers, batch_ordered=args.batch_ordered,
                                   delivery_limit=args.delivery_attempts, poll_interval=args.poll_interval,
                                   max_re_reviews=max_re_reviews, multiplier=multiplier, review_order=review_order,
-                                  router_window=routing_window)
+                                  router_window=routing_window, router_concurrency=routers)
             failed |= any(stats[key] for key in ('intake_failed', 'review_failed', 'delivery_failed'))
             with closing(sqlite3.connect(output / f'batch-{number:03d}.sqlite')) as snapshot:
                 db.conn.backup(snapshot)

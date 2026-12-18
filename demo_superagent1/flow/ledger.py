@@ -48,9 +48,10 @@ def record_tagger_disposition(prepared, kind: str, **metadata) -> None:
         record_model_disposition(result, kind, **metadata)
 
 
-def audit(db: Database, mid: str, op: str, inputs: Any, outputs: Any) -> None:
+def audit(db: Database, mid: str, op: str, inputs: Any, outputs: Any, *, commit: bool = True) -> None:
     db.conn.execute('INSERT INTO query_audit VALUES(?,?,?,?,?,?)', (stable_id('query',mid,op,now()),mid,op,_json(inputs),_json(outputs),now()))
-    db.conn.commit()
+    if commit:
+        db.conn.commit()
 
 def stage_row(db: Database, mid: str, stage: str) -> dict[str, Any] | None:
     row = db.one('SELECT * FROM stage_ledger WHERE message_id=? AND stage=?', (mid, stage))

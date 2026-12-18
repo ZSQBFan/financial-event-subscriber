@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import inspect
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import partial
 from datetime import datetime, timedelta, timezone
 
@@ -15,6 +17,23 @@ from ..objects import load_object_index
 from ..output_repair import MISSING, describe_value, pointer
 from .ledger import _json, audit, record_model
 from .tickets import ticket_detail, ticket_outline
+
+
+_route_claim_token = ContextVar('route_claim_token', default=None)
+
+
+@contextmanager
+def route_claim(token):
+    """Expose one proposal's claim only while its generator is being advanced."""
+    reset = _route_claim_token.set(token)
+    try:
+        yield
+    finally:
+        _route_claim_token.reset(reset)
+
+
+def current_route_claim():
+    return _route_claim_token.get()
 
 
 def _model_call(method, *args, previous_result=None, **kwargs):
@@ -30,6 +49,14 @@ def _model_call(method, *args, previous_result=None, **kwargs):
 
 def _scope(value):
     return ' '.join((value or '').split()).casefold()
+
+
+def _relation_action(item, name, scope_hint, same_message):
+    """Use the same name/scope rule for previews and transactional validation."""
+    if (_scope(item['name']) != _scope(name) or
+            _scope(item.get('scope_hint')) != _scope(scope_hint)):
+        return 'group'
+    return None if same_message else 'attach'
 
 
 def _parent_summary(objects, parent_ids, source, status):
@@ -66,6 +93,8 @@ def _reviewed_parents(row, decision, objects, active_objects):
 
 
 def _ticket_candidates(db, mid, item, days, *, objects=None):
+    from . import chains
+
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     rows = db.all("""SELECT t.id,t.proposed_name,t.kind,t.status,t.title,t.group_id,t.reused_from,t.round,
                       t.last_activity_at,t.decision_json,
@@ -77,6 +106,11 @@ def _ticket_candidates(db, mid, item, days, *, objects=None):
                         (status='completed' AND ? > 0 AND julianday(last_activity_at)>=julianday(?)))
                      ORDER BY created_at,id""", (mid, item['kind'], days, cutoff))
     candidates, actions = {}, {'attach': [], 'group': []}
+    pool = chains.pool(db, mid, item)
+    pool_by_id = {row['tid']: row for row in pool}
+    positions = {(row['chain_id'], row.get('chain_position', 0)): row['tid'] for row in pool}
+    own_tid = (chains.route_id(mid, item)
+               if all(field in item for field in ('name', 'kind', 'quote')) else None)
     active_objects = {node['name']: node for node in objects.values() if node['assignable']} if objects is not None else {}
     for source in rows:
         row = dict(source)
@@ -85,17 +119,49 @@ def _ticket_candidates(db, mid, item, days, *, objects=None):
         decision = json.loads(row.pop('decision_json') or '{}')
         fields = ('decision', 'tag_name', 'merge_to_existing')
         row['decision_summary'] = {key: decision.get(key) for key in fields} if decision else None
-        same = (_scope(row['proposed_name']) == _scope(item['name']) and
-                _scope(row['scope_hint']) == _scope(item.get('scope_hint')))
-        if same and not row['same_message']:
-            actions['attach'].append(row['id'])
-        elif not same:
-            actions['group'].append(row['id'])
+        chain = pool_by_id.get(row['id'])
+        action = _relation_action(item, row['proposed_name'], row['scope_hint'], row['same_message'])
+        if action and (not chain or chain['eligible']):
+            actions[action].append(row['id'])
+        if chain:
+            row.update(_chain_fields(chain, positions, action))
         if objects is not None:
             row['parent_context'] = (_reviewed_parents(row, decision, objects, active_objects)
                                      if row['status'] == 'completed' else _suggested_parents(proposal, objects))
         candidates[row['id']] = row
+    for chain in pool:
+        tid = chain['tid']
+        if tid in candidates or tid == own_tid \
+                or chain['state'] not in ('pending', 'routing'):
+            continue
+        proposal = chain['item']
+        if proposal.get('kind') != item['kind']:
+            continue
+        action = _relation_action(item, proposal['name'], proposal.get('scope_hint'), chain['mid'] == mid)
+        if action and chain['state'] == 'routing' and chain['eligible']:
+            actions[action].append(tid)
+        row = {
+            'id': tid, 'tid': tid, 'mid': chain['mid'], 'status': chain['state'],
+            'kind': proposal['kind'], 'proposed_name': proposal['name'],
+            'scope_hint': proposal.get('scope_hint', ''), 'title': f"Review {proposal['name']}",
+            'decision_summary': None, 'parent_context': _suggested_parents(proposal, objects)
+            if objects is not None else None,
+            **_chain_fields(chain, positions, action),
+        }
+        candidates[tid] = row
     return candidates, actions
+
+
+def _chain_fields(entry, positions, action):
+    predecessor = positions.get((entry['chain_id'], (entry.get('chain_position') or 0) - 1))
+    return {
+        'tid': entry['tid'], 'mid': entry['mid'], 'state': entry['state'],
+        'seq': entry.get('seq'), 'chain_id': entry.get('chain_id'),
+        'chain_position': entry.get('chain_position'), 'eligible': bool(action and entry['eligible']),
+        'chain_context': {'chain_id': entry.get('chain_id'),
+                          'position': entry.get('chain_position'),
+                          'predecessor': predecessor},
+    }
 
 
 class RouteError(ValueError):
@@ -124,42 +190,17 @@ def _ensure_group(conn, target):
 
 def _persist_route(db: Database, mid: str, item: dict, action: str, ticket_id: str | None, days=None,
                    *, inspected_ticket_ids=()) -> None:
-    pid = stable_id('proposal', mid, item['name'], item['kind'], item['quote'], item.get('scope_hint'))
-    with db.transaction(immediate=True) as conn:
-        if db.one('SELECT 1 FROM ticket_evidence WHERE message_id=? AND proposal_id=?', (mid, pid)):
-            return
-        current = now()
-        group_id = reused_from = None
-        round_number = 1
-        if action != 'new':
-            days = concluded_ticket_reuse_days() if days is None else days
-            candidates, allowed = _ticket_candidates(db, mid, item, days)
-            if ticket_id not in allowed[action]:
-                raise InvalidAttach(f'/ticket_id 收到 {describe_value(ticket_id)}，此工单当前不支持 {action!r}')
-            target = candidates[ticket_id]
-            group_id = _ensure_group(conn, target)
-            if action == 'attach' and target['status'] == 'completed':
-                reused_from = target['id']
-                round_number = target['round'] + 1
-        tid = stable_id('ticket', pid)
-        conn.execute('''INSERT INTO tickets(id,type,status,title,question,proposed_name,kind,created_at,last_activity_at,
-                            group_id,reused_from,round) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)''',
-                         (tid, 'tag_review', 'queued', f'Review {item["name"]}',
-                          f'Should {item["name"]} be approved, renamed, merged, or rejected?',
-                          item['name'], item['kind'], current, current, group_id, reused_from, round_number))
-        conn.execute('INSERT INTO tag_proposals VALUES(?,?,?,?,?,?,?,?,?)',
-                     (pid, item['name'], item['kind'], item.get('why', ''), item['quote'],
-                      item.get('source', 'model'), 'pending', _json(item), current))
-        conn.execute('INSERT INTO ticket_evidence VALUES(?,?,?,?,?,?)',
-                     (tid, mid, pid, item['quote'], item.get('why', ''), current))
-        for inspected_id in dict.fromkeys(inspected_ticket_ids):
-            if inspected_id != tid:
-                conn.execute('''INSERT OR IGNORE INTO ticket_inspections(ticket_id,inspected_ticket_id)
-                                SELECT ?,id FROM tickets WHERE id=?''', (tid, inspected_id))
-        conn.execute('UPDATE tickets SET last_activity_at=? WHERE id=?', (current, tid))
+    from . import chains
+
+    chains.commit_route(db, mid, item, current_route_claim(), action, ticket_id, days,
+                        inspected_ticket_ids)
 
 
 def _route_proposal(db: Database, mid: str, message: dict, item: dict, model: ModelAdapter):
+    if current_route_claim() is None:
+        from . import chains
+
+        chains.start_sync_route(db, mid, item)
     days = concluded_ticket_reuse_days()
     inspected = {}
     session = RepairSession(limit=REPAIR_LIMIT, result_key='action',
@@ -250,7 +291,12 @@ def _route_proposal(db: Database, mid: str, message: dict, item: dict, model: Mo
             level = action.removeprefix('inspect_')
             expanded = ticket_outline(db, tid) if level == 'outline' else ticket_detail(db, tid)
             inspected.setdefault(tid, {})[level] = expanded
-            audit(db, mid, f'get_tag_review_ticket_{level}', {'id': tid, 'proposal': item}, expanded)
+            if level == 'detail':
+                from . import chains
+
+                chains.record_inspection(db, mid, item, tid, detail=expanded)
+            else:
+                audit(db, mid, 'get_tag_review_ticket_outline', {'id': tid, 'proposal': item}, expanded)
             session.advance(feedback={})
             session = RepairSession(limit=REPAIR_LIMIT, result_key='action',
                                     apply_response=_apply_route_repair_response)

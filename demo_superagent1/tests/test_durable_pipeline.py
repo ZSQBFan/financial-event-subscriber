@@ -738,8 +738,10 @@ class DurablePipelineTests(unittest.TestCase):
         finally:
             worker.join(6)
         self.assertEqual(failure, [])
-        self.assertEqual(received, [('first',), ('first',), ('second',)])
-        self.assertEqual(outcome['review_conflicts'], 1)
+        # Appending a successor and its empty research group does not change
+        # the running head's evidence or research. Keep both verdicts separate.
+        self.assertEqual(received, [('first',), ('second',)])
+        self.assertEqual(outcome['review_conflicts'], 0)
         self.assertEqual(self.db.one('SELECT count(*) FROM tickets')[0], 2)
         self.assertEqual(self.db.one('SELECT count(DISTINCT group_id) FROM tickets')[0], 1)
         self.assertEqual((outcome['delivery_attempts'], outcome['delivered']), (3, 3))

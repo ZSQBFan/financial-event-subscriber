@@ -42,7 +42,8 @@ def _group_research(db, ticket):
 
 def ticket_detail(db: Database, tid: str) -> dict[str, Any]:
     ticket = db.one('SELECT * FROM tickets WHERE id=?', (tid,))
-    if not ticket: raise ValueError(f'unknown ticket: {tid}')
+    if not ticket:
+        return _proposal_detail(db, tid)
     evidence = []
     for ev in db.all('SELECT e.*,m.raw_json,p.proposed_name,p.kind FROM ticket_evidence e JOIN messages m ON m.id=e.message_id JOIN tag_proposals p ON p.id=e.proposal_id WHERE ticket_id=? ORDER BY e.created_at,e.message_id,e.proposal_id', (tid,)):
         row = dict(ev)
@@ -59,8 +60,50 @@ def ticket_detail(db: Database, tid: str) -> dict[str, Any]:
 
 def ticket_outline(db: Database, tid: str) -> dict[str, Any]:
     ticket = db.one('SELECT * FROM tickets WHERE id=?', (tid,))
-    if not ticket: raise ValueError(f'unknown ticket: {tid}')
+    if not ticket:
+        proposal = _proposal_route(db, tid)
+        if proposal is None:
+            raise ValueError(f'unknown ticket: {tid}')
+        item = proposal['item']
+        return {
+            'id': tid, 'status': proposal['state'], 'kind': item['kind'],
+            'proposed_name': item['name'], 'title': f"Review {item['name']}",
+            'question': 'Proposal has not yet become a formal review ticket.',
+            'seq': proposal.get('seq'), 'chain_id': proposal.get('chain_id'),
+            'chain_position': proposal.get('chain_position'), 'eligible': proposal['eligible'],
+            'review_status': 'not_created',
+        }
     return {k: ticket[k] for k in ('id','status','kind','proposed_name','title','question','last_activity_at')}
+
+
+def _proposal_route(db, tid):
+    from .chains import get_proposal
+
+    return get_proposal(db, tid)
+
+
+def _proposal_detail(db, tid):
+    proposal = _proposal_route(db, tid)
+    if proposal is None:
+        raise ValueError(f'unknown ticket: {tid}')
+    item = proposal['item']
+    message_row = db.one('SELECT raw_json FROM messages WHERE id=?', (proposal['mid'],))
+    message = json.loads(message_row['raw_json']) if message_row else None
+    evidence = [{
+        'message_id': proposal['mid'], 'quote': item.get('quote', ''),
+        'why': item.get('why', ''), 'proposed_name': item['name'], 'kind': item['kind'],
+        'message': message, 'candidate': {key: value for key, value in item.items()
+                                          if key != 'observations'},
+    }]
+    return {
+        'id': tid, 'status': proposal['state'], 'kind': item['kind'],
+        'proposed_name': item['name'], 'title': f"Review {item['name']}",
+        'question': 'Proposal has not yet become a formal review ticket.',
+        'mid': proposal['mid'], 'seq': proposal.get('seq'),
+        'chain_id': proposal.get('chain_id'), 'chain_position': proposal.get('chain_position'),
+        'eligible': proposal['eligible'], 'review_status': 'not_created',
+        'item': item, 'evidence': evidence, 'research': [],
+    }
 
 
 def ticket_review_state(ticket, db: Database | None = None) -> str:

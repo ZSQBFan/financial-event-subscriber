@@ -326,12 +326,21 @@ def _snapshot(db: Database, tid: str):
     tags = {row['name']: {**dict(row), 'aliases': json.loads(row['aliases_json'])}
             for row in db.all('SELECT * FROM tags ORDER BY name')}
     related = [dict(row) for row in rows]
-    stable_ticket = {key: value for key, value in detail.items()
+    fingerprint_detail = {key: value for key, value in detail.items() if key != 'group_id'}
+    group = detail.get('group') or {}
+    fingerprint_detail.pop('group', None)
+    fingerprint_detail.pop('prior_rounds', None)
+    if group.get('research_body') or group.get('research_decision_id') or group.get('sources'):
+        fingerprint_detail['group'] = {key: group.get(key) for key in
+                                       ('research_body', 'research_decision_id', 'sources')}
+    if detail.get('prior_rounds'):
+        fingerprint_detail['prior_rounds'] = detail['prior_rounds']
+    stable_ticket = {key: value for key, value in fingerprint_detail.items()
                      if key not in {'status', 'research_body', 'decision_json', 'last_activity_at', 'completed_at'}}
     base = {'ticket': stable_ticket, 'index': index, 'tags': tags}
     checkpoint = _payload_fingerprint({**base, 'related_evidence': [
         {key: value for key, value in row.items() if key != 'status'} for row in related]})
-    version = _payload_fingerprint({**base, 'ticket': detail, 'related_evidence': related})
+    version = _payload_fingerprint({**base, 'ticket': fingerprint_detail, 'related_evidence': related})
     core = _payload_fingerprint({'ticket': stable_ticket, 'related_evidence': [
         {key: value for key, value in row.items() if key != 'status'} for row in related]})
     if detail['kind'] == 'object':
@@ -433,11 +442,14 @@ class ReviewCoordinator:
         return tickets
 
     def claim(self, ticket: dict) -> Claim | None:
+        from .chains import review_eligible
         db, tid = self.db, ticket['id']
         token = uuid4().hex
         with db.transaction(immediate=True) as conn:
             current = dict(db.one('SELECT * FROM tickets WHERE id=?', (tid,)))
             if current['status'] == 'completed' or (current['status'] == 'failed' and ticket['status'] != 'failed'):
+                return None
+            if not review_eligible(db, tid):
                 return None
             for row in db.all('SELECT DISTINCT message_id FROM ticket_evidence WHERE ticket_id=?', (tid,)):
                 set_stage(db, row['message_id'], 'worker', 'running', result={'ticket_id': tid}, commit=False)
@@ -848,8 +860,16 @@ def review_batch(db: Database, model: ModelAdapter, retry_failed: bool = False, 
     coordinator = ReviewCoordinator(db, model, max_re_reviews=max_re_reviews)
     tickets = coordinator.candidates(retry_failed)
     if concurrency == 1:
-        return [coordinator.commit(claim, coordinator.prepare_serial(claim))
-                for ticket in tickets if (claim := coordinator.claim(ticket)) is not None]
+        output = []
+        while tickets:
+            for ticket in tickets:
+                if (claim := coordinator.claim(ticket)) is not None:
+                    tickets.remove(ticket)
+                    output.append(coordinator.commit(claim, coordinator.prepare_serial(claim)))
+                    break
+            else:
+                break
+        return output
     if db.path != ':memory:':
         db.conn.execute('PRAGMA journal_mode=WAL').fetchone()
     order = {ticket['id']: number for number, ticket in enumerate(tickets)}

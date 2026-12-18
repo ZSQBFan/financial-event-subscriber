@@ -19,15 +19,7 @@ class ReviewTreeWorkflows(TreeCase):
         stages = []
 
         def reply(prompt, context, **kwargs):
-            if 'changes' in context:
-                stages.append('continue')
-                changes = context['changes']
-                self.assertEqual(changes['ticket']['group_id'], {'before': None, 'after': second['group_id']})
-                self.assertTrue(changes['group_research_changed'])
-                self.assertEqual([e['message_id'] for e in context['evidence']], ['chip'])
-                self.assertEqual(context['previous_decision']['tag_name'], 'Rubin')
-                return ModelResult({'action': 'keep', 'reason': 'Only group membership changed.'},
-                                   'live', 'fixture', prompt, 0)
+            self.assertNotIn('changes', context, 'an empty group and appended tail must not cause a re-review')
             ticket = context['ticket']
             name = ticket['proposed_name']
             stages.append(name)
@@ -50,10 +42,10 @@ class ReviewTreeWorkflows(TreeCase):
                 second = self.propose('rack', 'Rack manifold', 'Liquid Cooling')
             self.assertIsNotNone(second['group_id'])
             result = reviewer.commit(claim, prepared)
-            self.assertEqual((result['conflicts'], result['re_reviews']), (1, 1))
+            self.assertEqual((result['conflicts'], result['re_reviews']), (0, 0))
             followup = reviewer.claim(second)
             other = reviewer.commit(followup, reviewer.prepare_serial(followup))
-            self.assertEqual(stages, ['Rubin', 'continue', 'Rack manifold'])
+            self.assertEqual(stages, ['Rubin', 'Rack manifold'])
 
         self.assertNotEqual(result['decision_id'], other['decision_id'])
         links = self.db.all('SELECT message_id,tag_name,decision_id FROM message_tags ORDER BY message_id')

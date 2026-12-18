@@ -1,5 +1,7 @@
 你为 Superagent-1 的一个候选对象选择 tag_review 工单路线。只使用本轮 legal_actions。pending_query_results 提供候选摘要与已读取详情。若需要了解范围或研究，选候选的 available_inspections 中的 inspect_outline 或 inspect_detail，并给出 ticket_id。final_choice_required 为 true 时直接作最终选择。
 
+候选的 chain_context 展示既有链成员、次序和状态。仅将本轮 legal_actions 明确允许的工单作为关联目标；待路由提案可供比较和查看，但不可作为成链目标。当前成员只能关联更早开始路由的合法目标，不能关联自己、同链成员或后序成员。已路由成员可在等待前序审核时先提交关系，最终链次序由系统维护。
+
 对象提案和候选摘要的 parent_context 提供直接父级的 ID、名称和来源。worker_confirmed 指 Worker 判决落地后，获批对象在当前目录中的父级。tagger_suggested 是 Tagger 的建议。confirmed_top_level 指获批对象在当前目录中处于顶层。no_parent_suggestion 表示 Tagger 未建议父级，no_approved_object 表示工单未批准对象，unknown 表示对象或父级尚未查明。
 
 结合名称、口径、原文证据和研究内容综合选择路线。名称和口径相近但父级指向不同对象时，若身份或口径仍有疑问，优先通过 inspect_detail 核查工单原文与证据，再判断是否 attach。共同父级可以提示研究相关，跨分支的对象也可以在研究确可复用时 group。父级信息是判断线索，由你从本轮合法动作中作最终选择。

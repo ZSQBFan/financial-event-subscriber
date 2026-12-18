@@ -354,3 +354,35 @@ class TaggerReadyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'positive integer'):
             run_pipeline(self.db, ModelAdapter('fake'), lambda p: sqlite_delivery(self.sink, p), router_window=0)
         self.assertEqual(tuple(self.db.one('SELECT status,attempts FROM pipeline_inbox')), ('running', 1))
+
+    def test_invalid_router_configuration_is_checked_before_recovery_writes(self):
+        enqueue(self.db, {'id': 'Existing', 'title': 'Existing'})
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE pipeline_inbox SET status='running',attempts=1")
+        with self.assertRaisesRegex(ValueError, 'positive integer'):
+            run_pipeline(self.db, ModelAdapter('fake'), lambda p: sqlite_delivery(self.sink, p),
+                         router_concurrency=0)
+        self.assertEqual(tuple(self.db.one('SELECT status,attempts FROM pipeline_inbox')), ('running', 1))
+        with self.assertRaisesRegex(ValueError, 'positive integer'):
+            run_pipeline(self.db, ModelAdapter('fake'), lambda p: sqlite_delivery(self.sink, p),
+                         router_concurrency=4, multiplier=0)
+        self.assertEqual(tuple(self.db.one('SELECT status,attempts FROM pipeline_inbox')), ('running', 1))
+
+    def test_single_message_routes_all_proposals_beyond_task_window(self):
+        class ManyProposals(ModelAdapter):
+            def tag(self, message, index, feedback=None):
+                proposals = [
+                    {'name': f"{message['id']}-{number}", 'kind': 'object',
+                     'quote': message['title'], 'scope_hint': 'fixture'}
+                    for number in range(3)
+                ]
+                return ModelResult({'tags': [], 'proposals': proposals}, 'fake', 'fixture', '', 0)
+
+        enqueue(self.db, {'id': 'Many', 'title': 'Many'})
+        stats = run_pipeline(self.db, ManyProposals('fake'), lambda p: sqlite_delivery(self.sink, p),
+                             router_concurrency=1, multiplier=2, poll_interval=.01)
+
+        routes = self.db.all('SELECT state FROM proposal_routes WHERE mid=? ORDER BY position', ('Many',))
+        self.assertEqual([row['state'] for row in routes], ['routed'] * 3)
+        self.assertEqual(stats['intake_completed'], 1)
+        self.assertLessEqual(stats['peak_router_tasks'], stats['router_task_window'])

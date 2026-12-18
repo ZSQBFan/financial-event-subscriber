@@ -156,6 +156,23 @@ CREATE TABLE IF NOT EXISTS tagger_handoffs (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_tagger_handoffs_status ON tagger_handoffs(status, sequence);
+CREATE TABLE IF NOT EXISTS proposal_routes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tid TEXT NOT NULL UNIQUE, mid TEXT NOT NULL REFERENCES messages(id), pid TEXT NOT NULL,
+  item_json TEXT NOT NULL, position INTEGER NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('pending','routing','routed','failed')),
+  seq INTEGER UNIQUE, token TEXT,
+  chain_id TEXT NOT NULL, chain_position INTEGER NOT NULL DEFAULT 0,
+  action TEXT, target_tid TEXT, group_id TEXT REFERENCES ticket_groups(id), error TEXT, failure_kind TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_proposal_routes_queue ON proposal_routes(state,id);
+CREATE INDEX IF NOT EXISTS idx_proposal_routes_chain ON proposal_routes(chain_id,chain_position);
+CREATE INDEX IF NOT EXISTS idx_proposal_routes_message ON proposal_routes(mid,state);
+CREATE TABLE IF NOT EXISTS proposal_inspections (
+  ticket_id TEXT NOT NULL, inspected_ticket_id TEXT NOT NULL,
+  CHECK(ticket_id != inspected_ticket_id),
+  PRIMARY KEY(ticket_id,inspected_ticket_id)
+);
 CREATE TABLE IF NOT EXISTS handoff_refresh_queue (
   message_id TEXT PRIMARY KEY REFERENCES messages(id)
 );
@@ -238,6 +255,8 @@ class Database:
     def _migrate_existing(self) -> None:
         # Existing MVP databases keep their rows; additive columns/tables make the
         # repaired pipeline restartable without clearing business evidence.
+        if not any(r['name'] == 'failure_kind' for r in self.conn.execute('PRAGMA table_info(proposal_routes)')):
+            self.conn.execute('ALTER TABLE proposal_routes ADD COLUMN failure_kind TEXT')
         cols = {r['name'] for r in self.conn.execute('PRAGMA table_info(handoffs)')}
         additions = {
             'schema_version': "TEXT NOT NULL DEFAULT '1.1'", 'manifest_ref': 'TEXT',

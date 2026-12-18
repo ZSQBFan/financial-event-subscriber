@@ -45,6 +45,8 @@ python3 -B -m scripts.sa1_replay replay --mode live --limit 5 --output "$run_dir
 | Chat Completions 上限字段 | `LLM_CHAT_OUTPUT_TOKEN_FIELD`，默认 `max_completion_tokens`，旧网关可选 `max_tokens` | `--chat-output-token-field` |
 | 模型和联网密钥 | 实跑用 `LLM_API_KEY`，Worker 联网研究用 `DEEPSEEK_API_KEY` | 环境变量 |
 | Tagger / 审核并发 | `LLM_TAGGER_CONCURRENCY` / `LLM_REVIEW_CONCURRENCY`，默认各 `4` | `replay`、`pipeline` 用 `--taggers` / `--reviewers`；`ingest`、`review` 用 `--concurrency` |
+| Router 在途请求并发 | `LLM_ROUTER_CONCURRENCY`，默认 `4` | `replay`、`pipeline` 用 `--router-concurrency` |
+| Router 消息积压 | `LLM_ROUTER_WINDOW`，默认 `4`，包含在途消息 | `replay`、`pipeline` 用 `--router-window` |
 | 持久调度的未提交任务窗口倍数 | `LLM_WINDOW_MULTIPLIER`，默认 `2` | `replay`、`pipeline` 用 `--window-multiplier` |
 | Worker 提交顺序 | 普通 `pipeline` 默认 `ready`，冻结批次 `replay` 默认 `fifo` | `--review-order ready` 或 `--review-order fifo` |
 | 单个模型适配器的工具并发 | `LLM_TOOL_CONCURRENCY`，默认 `8` | `--tool-concurrency` |
@@ -108,13 +110,19 @@ Tagger 首次输出有效双空会复查一次，第二次仍为空则进入 `ne
 
 Worker 同一轮反馈可同时列出可独立判断的格式与引文错误，并给出已核对的原文摘录。字段修订沿用补丁协议。Worker 回传整稿时，程序将允许路径内的改动转换为补丁并执行完整校验，发现越界改动或删除则反馈对应路径。完整决定含未定义的顶层字段时，仍在三轮预算内要求重写，把有依据的信息归入合法字段。
 
-Router 按新提案与旧工单的关系选择 `new`（独立审核）、`attach`（关联另一条消息的同名称、同口径工单）或 `group`（名称或口径不同，但可共享研究）。`attach` 的目标可在排队、审核中或已结案且仍在窗口内。代码在写入事务中复核资格，按目标当时的状态建单。目标若已结案，新工单记录 `reused_from` 并递增轮次，历史挂标及旧判决继续保留。
+Router 按新提案与已有成员的关系选择 `new`（独立审核）、`attach`（关联另一条消息的同名称、同口径工单）或 `group`（名称或口径不同，但可共享研究）。`attach` 的目标可处于路由中、排队中、审核中或已结案且仍在窗口内。代码在写入事务中复核资格，按目标当时的状态建单。目标若已结案，新工单记录 `reused_from` 并递增轮次，历史挂标及旧判决继续保留。
 
-Router 对疑似同义、同对象不同叫法的提案优先用 `inspect_detail` 核对证据、定义和研究。名称或口径不同、但研究资料确可共用时使用 `group`；`attach` 仍严格要求同名称、同口径。实际执行过的详情读取随本提案建单事务写入 `ticket_inspections(ticket_id, inspected_ticket_id)`，保留从新工单到被读工单的方向，`inspect_outline` 不产生此记录。派单和审核按两个方向读取这些关联，详情关联本身不改变研究组。
+Router 对疑似同义、同对象不同叫法的提案优先用 `inspect_detail` 核对证据、定义和研究。详情审计与 `proposal_inspections` 在同一事务写入。两端都已建单时，系统将关联写入 `ticket_inspections(ticket_id, inspected_ticket_id)`，保留从新工单到被读工单的方向。`inspect_outline` 仅记审计。派单和审核按两个方向读取这些关联，详情关联本身不改变研究组。
 
-持久调度器按环节限制在途模型 HTTP 尝试。Tagger 初次请求与目录指纹变化后的重打标共用 Tagger 额度，Worker 初审、续审、修复、补证和替代研究共用 Worker 额度。工具等待、请求之间的间隔及结果等待提交时会释放请求额度。两环节各自的未提交任务窗口为请求上限乘以窗口倍数，包含已领取、仍在等待补证或提交的工单。
+持久调度器分别限制 Tagger、Router 和 Worker 的在途模型 HTTP 请求。各环节的初次请求与后续修订共用该环节的额度。工具等待、请求之间的间隔及结果等待提交时会释放请求额度。各环节的未提交任务窗口为请求上限乘以窗口倍数。
 
-Tagger 按输入顺序提交。Router 按消息和提案顺序执行，每次只处理一个提案。普通流水线在一条消息路由完成后即可审核该消息。`batch_ordered=True` 冻结本次入队范围，等整批路由结束再派发审核，即使显式选择 `ready` 也保留这道屏障。
+普通流水线中的 Tagger 按就绪顺序校验和交接，同时登记消息内全部有效提案。Router 按登记顺序领取，提案间并行推理，结果通过校验后即可提交。Router 的提案任务窗口为请求并发上限乘窗口倍数，默认 `8`；消息积压窗口单独控制。等待前序审核的已路由成员不占 Router 请求额度。`batch_ordered=True` 保留原有按消息路由和整批路由完成后再审核的行为。
+
+Router 可以查看待路由、路由中、待审核、审核中以及复用窗口内已完成工单。候选列表提供摘要及链位置，概要和详情仍按需读取，详情查阅关系持久化。成链目标须已开始路由且早于当前成员，待路由提案可查阅但不可成链。`new` 保持独立，`attach` 与 `group` 保留业务区别，同时把当前未审核的成员及其后继追加到目标链尾。目标尚在路由时也能先提交关系，随后由协调器解析链归属。每张工单保持独立证据和裁决。
+
+Worker 仅领取各链最早未正常结算的成员。该成员路由完成、其消息全部提案路由完成且同消息无其他审核占用后，才进入优先级排序。不同链可按完成顺序推进，链内逐单提交。运行中追加仅更新队列，不因新空研究组或链尾变化重审当前成员；证据、目录和实际研究变化仍参与提交校验。相关链技术失败时等待恢复，无关链继续推进。单条消息交付无需等待属于其他消息的链尾。完整要求见 [工单链需求](sa1-router-chain-ready.md)。
+
+排查积压时，`peak_router_jobs` 统计交接中的消息数峰值，`peak_router_tasks` 统计已领取且尚未提交的提案数峰值，`peak_router_requests` 统计实际在途模型请求峰值。普通流水线会保留同消息内已成功的路由。失败时可查 `proposal_routes.failure_kind` 和 `error`，修复后使用 `--retry-failed` 恢复。
 
 `run_pipeline` 的 `review_order` 控制 Worker 调度。普通模式默认 `ready`，独立工单就绪后即可由协调线程写入 SQLite。先领取的工单等待修复、补证或续审时，其他就绪工单仍可提交并释放窗口。冻结批次回放默认 `fifo`，按领取顺序提交。切回 `fifo` 只改变调度顺序，仍使用新版目录视图和审核校验。
 

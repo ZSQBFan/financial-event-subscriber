@@ -8,25 +8,31 @@ from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from pathlib import Path
-from threading import BoundedSemaphore, Event
+from threading import BoundedSemaphore, Event, Lock
+from time import sleep
 
 from fes_shared.inbox import enqueue as enqueue_inbox
 
 from ..config import (DELIVERY_ATTEMPTS, POLL_INTERVAL, review_concurrency, review_retries,
-                      router_window as configured_router_window, tagger_concurrency, window_multiplier)
+                      router_concurrency as configured_router_concurrency,
+                      router_window as configured_router_window,
+                      router_task_window as configured_router_task_window,
+                      tagger_concurrency, window_multiplier)
 from ..db import Database, now
 from ..model import model_attempt_slot
 from ..objects import load_object_index
 from .handoff import handoff_is_eligible, refresh_worker_handoff
+from . import intake
 from .intake import (finish_intake, intake_steps, needs_tagger, prepare_tagger,
-                     prepared_is_current, route_steps)
+                      prepared_is_current)
 from .model_wait import PendingModelWork, TaggerCall, run_inline
-from .ledger import stage_row
+from .ledger import set_stage, stage_row
 from .group_research import inspection_links, review_identities
 from .review import ReviewCoordinator
 from .review_dispatch import ReviewQueue, select_review
 from .review_trees import DirectoryTrees, ticket_roots_many
 from .tickets import ticket_review_state
+from . import chains, routing
 
 
 def enqueue(db: Database, message: dict) -> dict:
@@ -49,6 +55,26 @@ def coordinator_lock(path: str | Path):
         except BlockingIOError as exc:
             raise ValueError('another scheduler or batch writer owns this database') from exc
         yield
+
+
+class _CountingBoundedSemaphore(BoundedSemaphore):
+    def __init__(self, value, stats, lock):
+        super().__init__(value)
+        self.stats = stats
+        self.lock = lock
+
+    def __enter__(self):
+        self.acquire()
+        with self.lock:
+            current = self.stats['router_requests_in_flight'] + 1
+            self.stats['router_requests_in_flight'] = current
+            self.stats['peak_router_requests'] = max(self.stats['peak_router_requests'], current)
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        with self.lock:
+            self.stats['router_requests_in_flight'] -= 1
+        self.release()
 
 
 def sqlite_delivery(path: str | Path, payload: dict) -> dict:
@@ -96,7 +122,8 @@ def _recover(db, retry_failed, batch_ordered=False):
 
 class Pipeline:
     def __init__(self, db, model, deliver, taggers, reviewers, delivery_limit, retry_failed, *,
-                 multiplier, batch_ordered=False, max_re_reviews=None, review_order=None, router_window=None):
+                 multiplier, batch_ordered=False, max_re_reviews=None, review_order=None, router_window=None,
+                 router_concurrency_value=None):
         self.db = db
         self.model = model
         if hasattr(model, 'bind_audit'):
@@ -107,6 +134,8 @@ class Pipeline:
         self.intake_window = taggers * multiplier
         self.review_window = reviewers * multiplier
         self.router_window = configured_router_window(router_window)
+        self.router_concurrency = configured_router_concurrency(router_concurrency_value)
+        self.router_task_window = configured_router_task_window(self.router_concurrency, multiplier)
         self.delivery_limit = delivery_limit
         self.inbox_end = (db.one('SELECT COALESCE(MAX(sequence),0) FROM pipeline_inbox')[0]
                           if batch_ordered else None)
@@ -119,6 +148,8 @@ class Pipeline:
                 conn.execute("INSERT INTO pipeline_review_retry SELECT id FROM tickets WHERE status='failed'")
         self.intake_jobs = deque()
         self.active_intake = None
+        self.router_jobs = []
+        self.router_request_lock = Lock()
         self.review_order = review_order or ('fifo' if batch_ordered else 'ready')
         if self.review_order not in ('ready', 'fifo'):
             raise ValueError('review order must be ready or fifo')
@@ -131,9 +162,14 @@ class Pipeline:
                           delivery_attempts=0, delivered=0, duplicate_receipts=0, delivery_failed=0,
                           peak_intake_jobs=0, peak_review_jobs=0, peak_router_jobs=self._router_jobs(),
                           tagger_snapshot_conflicts=0, tagger_snapshot_reuses=0, tagger_retags=0,
-                          intake_window=self.intake_window, review_window=self.review_window,
-                          router_window=self.router_window,
-                          review_order=self.review_order)
+                           intake_window=self.intake_window, review_window=self.review_window,
+                           router_window=self.router_window,
+                           router_concurrency=self.router_concurrency,
+                           router_task_window=self.router_task_window,
+                           peak_router_tasks=0, peak_router_requests=0, router_requests_in_flight=0,
+                           review_order=self.review_order)
+        self.router_attempt_slots = _CountingBoundedSemaphore(
+            self.router_concurrency, self.stats, self.router_request_lock)
 
     def _schedule_intake(self, executor):
         db = self.db
@@ -210,22 +246,86 @@ class Pipeline:
         return progressed
 
     def _complete_router(self, executor):
-        if self.active_intake is None:
-            row = self.db.one('''SELECT i.* FROM tagger_handoffs h JOIN pipeline_inbox i
-                                ON i.message_id=h.message_id WHERE h.status='pending' AND i.status='running'
-                                ORDER BY h.sequence LIMIT 1''')
+        progressed = False
+        for job in list(self.router_jobs):
+            route, row, work = job
+            advanced, result = work.advance(executor.submit)
+            progressed |= advanced
+            if result is None:
+                continue
+            self.router_jobs.remove(job)
+            progressed = True
+
+        # A drain and a restart use the same durable outcome, regardless of
+        # which proposal finished last or whether its Future still exists.
+        settled = self.db.all('''SELECT i.* FROM pipeline_inbox i JOIN tagger_handoffs h ON h.message_id=i.message_id
+            WHERE i.status='running' AND h.status IN ('pending','running')
+            AND NOT EXISTS (SELECT 1 FROM proposal_routes p WHERE p.mid=i.message_id
+                            AND p.state IN ('pending','routing'))
+            ORDER BY h.sequence''')
+        for row in settled:
+            mid = row['message_id']
+            failed = self.db.one("""SELECT item_json, failure_kind, error FROM proposal_routes
+                WHERE mid=? AND state='failed' ORDER BY position,id LIMIT 1""", (mid,))
+            if failed:
+                count = self.db.one("SELECT count(*) FROM proposal_routes WHERE mid=? AND state='routed'", (mid,))[0]
+                intake.finish_route_failure(self.db, mid, row['payload_hash'], json.loads(failed['item_json']),
+                                            failed['failure_kind'] or 'routing_request_error', failed['error'],
+                                            count, inbox_sequence=row['sequence'])
+                self.stats['intake_failed'] += 1
+                progressed = True
+                continue
+            tagger = stage_row(self.db, mid, 'tagger')
+            if tagger and tagger['status'] == 'completed' and tagger['result_json']:
+                self._finish_routed_message(row, json.loads(tagger['result_json']))
+                progressed = True
+
+        while len(self.router_jobs) < self.router_task_window:
+            route = chains.claim_route(self.db)
+            if route is None:
+                break
+            row = self.db.one('SELECT * FROM pipeline_inbox WHERE message_id=?', (route['mid'],))
             if row is None:
-                return False
-            with self.db.transaction() as conn:
-                conn.execute("UPDATE tagger_handoffs SET status='running' WHERE message_id=?", (row['message_id'],))
-            steps = route_steps(self.db, json.loads(row['payload_json']), self.model)
-            self.active_intake = row, PendingModelWork(steps)
-        row, work = self.active_intake
-        progressed, result = work.advance(executor.submit)
-        if result is not None:
-            self.active_intake = None
-            self._finish_intake(row, result)
+                chains.fail_route(self.db, route['tid'], route['token'], 'missing pipeline inbox row')
+                progressed = True
+                continue
+            message = json.loads(row['payload_json'])
+            steps = self._route_claim_steps(route, message)
+            self.router_jobs.append((route, row, PendingModelWork(steps)))
+            progressed = True
+        self.stats['peak_router_tasks'] = max(self.stats['peak_router_tasks'], len(self.router_jobs))
         return progressed
+
+    def _route_claim_steps(self, route, message):
+        generator = intake._route_proposal(self.db, route['mid'], message, route['item'], self.model)
+        try:
+            first = True
+            response = None
+            while True:
+                try:
+                    with routing.route_claim(route['token']):
+                        request = next(generator) if first else generator.send(response)
+                except StopIteration:
+                    return {'status': 'completed', 'message_id': route['mid']}
+                response = yield request
+                first = False
+        except Exception as exc:
+            kind = exc.kind if isinstance(exc, routing.RouteError) else 'routing_request_error'
+            error = str(exc) if isinstance(exc, routing.RouteError) else f'{type(exc).__name__}: {exc}'
+            chains.fail_route(self.db, route['tid'], route['token'], error, failure_kind=kind)
+            return {'status': 'failed', 'message_id': route['mid'], 'error': error}
+        finally:
+            generator.close()
+
+    def _finish_routed_message(self, row, gated):
+        mid = row['message_id']
+        with self.db.transaction(immediate=True) as conn:
+            set_stage(self.db, mid, 'route', 'completed', input_fingerprint=row['payload_hash'],
+                      result={'proposal_count': len(gated['proposals'])}, commit=False)
+            conn.execute("UPDATE tagger_handoffs SET status='completed' WHERE message_id=?", (mid,))
+        finish_intake(self.db, mid, gated, row['payload_hash'])
+        status = self.db.one('SELECT status FROM messages WHERE id=?', (mid,))['status']
+        self._finish_intake(row, {'status': status})
 
     def _finish_intake(self, row, result):
         db = self.db
@@ -359,10 +459,22 @@ class Pipeline:
                          (status, error, now(), row['event_id']))
         return True
 
+    def _waiting_futures(self):
+        heads = self.review_queue.waiting()
+        if self.active_intake is not None:
+            heads.append(self.active_intake[1].future)
+        heads.extend(work.future for _, _, work in self.router_jobs if work.future is not None)
+        heads.extend(job[2] for job in self.intake_jobs
+                     if job[2] is not None and not job[2].done())
+        if self.delivery:
+            heads.append(self.delivery[1])
+        return heads
+
     def run(self, watch, stop, poll_interval):
         with (ThreadPoolExecutor(max_workers=self.intake_window, initializer=model_attempt_slot.set,
                                  initargs=(BoundedSemaphore(self.taggers),)) as intake,
-              ThreadPoolExecutor(max_workers=1) as router,
+              ThreadPoolExecutor(max_workers=self.router_task_window, initializer=model_attempt_slot.set,
+                                 initargs=(self.router_attempt_slots,)) as router,
               ThreadPoolExecutor(max_workers=self.review_window, initializer=model_attempt_slot.set,
                                  initargs=(BoundedSemaphore(self.reviewers),)) as review,
               ThreadPoolExecutor(max_workers=1) as delivery):
@@ -376,16 +488,13 @@ class Pipeline:
                     completed.append(self._schedule_delivery(delivery))
                 if any(completed):
                     continue
-                heads = self.review_queue.waiting()
-                if self.active_intake is not None:
-                    heads.append(self.active_intake[1].future)
-                heads.extend(job[2] for job in self.intake_jobs if job[2] is not None and not job[2].done())
-                if self.delivery:
-                    heads.append(self.delivery[1])
+                heads = self._waiting_futures()
                 if heads:
                     wait(heads, timeout=poll_interval, return_when=FIRST_COMPLETED)
+                elif self.router_jobs:
+                    sleep(poll_interval)
                 elif self.intake_jobs:
-                    continue  # A Tagger may have completed between advancement and wait collection.
+                    sleep(poll_interval)
                 elif watch and not stop.is_set():
                     stop.wait(poll_interval)
                 else:
@@ -397,13 +506,16 @@ class Pipeline:
 
 def run_pipeline(db: Database, model, deliver, *, taggers=None, reviewers=None, delivery_limit=DELIVERY_ATTEMPTS,
                  retry_failed=False, watch=False, batch_ordered=False, stop=None, poll_interval=POLL_INTERVAL,
-                 max_re_reviews=None, multiplier=None, review_order=None, router_window=None):
+                 max_re_reviews=None, multiplier=None, review_order=None, router_window=None,
+                 router_concurrency=None):
     if watch and batch_ordered:
         raise ValueError('batch ordering requires a finite drain')
     taggers = tagger_concurrency(taggers)
     reviewers = review_concurrency(reviewers)
     multiplier = window_multiplier(multiplier)
     router_window = configured_router_window(router_window)
+    router_concurrency = configured_router_concurrency(router_concurrency)
+    configured_router_task_window(router_concurrency, multiplier)
     max_re_reviews = review_retries(max_re_reviews)
     if min(taggers, reviewers, delivery_limit) < 1 or poll_interval <= 0:
         raise ValueError('worker limits and poll interval must be positive')
@@ -413,7 +525,10 @@ def run_pipeline(db: Database, model, deliver, *, taggers=None, reviewers=None, 
         if db.conn.execute('PRAGMA journal_mode=WAL').fetchone()[0] != 'wal':
             raise ValueError('the persistent scheduler requires SQLite WAL')
         _recover(db, retry_failed, batch_ordered)
+        if not batch_ordered:
+            chains.recover(db, retry_failed)
         return Pipeline(db, model, deliver, taggers, reviewers, delivery_limit, retry_failed,
                         multiplier=multiplier, batch_ordered=batch_ordered, max_re_reviews=max_re_reviews,
-                        review_order=review_order, router_window=router_window).run(
+                        review_order=review_order, router_window=router_window,
+                        router_concurrency_value=router_concurrency).run(
             watch, stop if stop is not None else Event(), poll_interval)

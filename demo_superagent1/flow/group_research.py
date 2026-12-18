@@ -40,6 +40,10 @@ def review_identities(db, tickets):
 
 
 def eligible_group_review(ticket, active, *, db=None, identities=None):
+    if db is not None:
+        from .chains import review_eligible
+        if not review_eligible(db, ticket['id'], active_ids=[other['id'] for other in active]):
+            return False
     if identities is None and db is not None:
         identities = review_identities(db, [ticket, *active])
     if identities is not None:

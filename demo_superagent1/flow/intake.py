@@ -14,6 +14,7 @@ from ..model import ModelAdapter
 from ..object_tagging import gate_objects
 from ..objects import load_object_index
 from fes_shared.llm.repair import RepairSession
+from . import chains
 from .handoff import _mark_handoff_blocked, refresh_handoff
 from .ledger import (_json, _payload_fingerprint, archive_session, audit, record_model,
                      record_tagger_disposition, set_stage, stage_row)
@@ -236,9 +237,26 @@ def intake_steps(db, message, model, *, prepared=None, tagger_only=False):
             if gated['proposals'] and tagger_only:
                 conn.execute('''INSERT INTO tagger_handoffs(message_id,status,created_at) VALUES(?,'pending',?)
                                 ON CONFLICT(message_id) DO UPDATE SET status='pending' ''', (mid, now()))
+                chains.register(conn, mid, gated['proposals'])
     if tagger_only and gated['proposals']:
         return {'message_id': mid, 'status': 'routing_pending'}
     return (yield from route_steps(db, message, model, gated=gated))
+
+
+def finish_route_failure(db, mid, input_fp, item, kind, error, routed_count, *, inbox_sequence=None):
+    semantic = kind == 'routing_semantic'
+    details = {'failure_kind': kind, 'proposal': item, 'routed_proposals': routed_count}
+    with db.transaction(immediate=True) as conn:
+        set_stage(db, mid, 'route', 'failed', input_fingerprint=input_fp,
+                  result=details, error=error, commit=False)
+        conn.execute("UPDATE tagger_handoffs SET status='failed' WHERE message_id=?", (mid,))
+        if inbox_sequence is not None:
+            conn.execute("UPDATE pipeline_inbox SET status='failed',error=?,updated_at=? WHERE sequence=?",
+                         (error, now(), inbox_sequence))
+        _mark_handoff_blocked(db, mid, 'needs_review' if semantic else 'failed')
+    archive_session(db, mid)
+    return {'message_id': mid, 'status': 'route_failed' if semantic else 'model_failed',
+            'stage': 'route', 'error': error, **details}
 
 
 def route_steps(db, message, model, *, gated=None):
@@ -258,17 +276,11 @@ def route_steps(db, message, model, *, gated=None):
         try:
             yield from _route_proposal(db, mid, message, item, model)
         except RouteError as exc:
-            semantic = exc.kind == 'routing_semantic'
-            error = str(exc)
-            details = {'failure_kind': exc.kind, 'proposal': item, 'routed_proposals': len(routed)}
-            with db.transaction():
-                set_stage(db, mid, 'route', 'failed', input_fingerprint=input_fp,
-                          result=details, error=error, commit=False)
-                db.conn.execute("UPDATE tagger_handoffs SET status='failed' WHERE message_id=?", (mid,))
-                _mark_handoff_blocked(db, mid, 'needs_review' if semantic else 'failed')
-            archive_session(db, mid)
-            return {'message_id': mid, 'status': 'route_failed' if semantic else 'model_failed',
-                    'stage': 'route', 'error': error, **details}
+            chains.fail_route(db, chains.route_id(mid, item), None, str(exc), failure_kind=exc.kind)
+            return finish_route_failure(db, mid, input_fp, item, exc.kind, str(exc), len(routed))
+        except Exception as exc:
+            chains.fail_route(db, chains.route_id(mid, item), None, f'{type(exc).__name__}: {exc}')
+            raise
         routed.add(key)
     with db.transaction(immediate=True) as conn:
         set_stage(db, mid, 'route', 'completed', input_fingerprint=input_fp,
