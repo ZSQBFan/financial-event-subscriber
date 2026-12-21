@@ -7,7 +7,8 @@ import unittest
 from unittest.mock import patch
 
 from demo_superagent1.db import Database
-from demo_superagent1.flow.handoff import receive_handoff
+from demo_superagent1.flow.handoff import receive_handoff, refresh_handoff
+from demo_superagent1.flow.worker import apply_worker_decision
 from demo_superagent1.flow.intake import ingest_message, prepare_tagger
 from demo_superagent1.model import ModelAdapter, ModelResult
 from demo_superagent1.objects import apply_placement, ensure_object, load_object_index, query_messages
@@ -135,14 +136,29 @@ class ReadyDatasetTests(unittest.TestCase):
 
     def assert_business_result(self, db, message, result, case):
         expected = case['expected']
-        self.assertEqual(result['tags'], expected['tags'])
+        partial = bool(expected['tags'] and expected['tags'][0] != expected['ancestor'])
+        if partial:
+            self.assertEqual(result['status'], 'waiting_review')
+            self.assertEqual(result['tags'], [])
+            self.assertIsNone(result['handoff'])
+            ticket, = db.all('SELECT id,proposed_name FROM tickets')
+            self.assertEqual(ticket['proposed_name'], expected['tags'][0])
+            verdict = apply_worker_decision(db, ticket['id'], {
+                'decision': 'approve', 'kind': 'object', 'tag_name': ticket['proposed_name'],
+                'aliases': [], 'path_review': [], 'research_body': '原文仅支持已存在的子级。',
+            })
+            self.assertEqual(verdict['action'], 'attach')
+        else:
+            self.assertEqual(result['tags'], expected['tags'])
         links = db.all('SELECT tag_name,quote FROM message_tags WHERE message_id=? ORDER BY tag_name',
                        (message['id'],))
         self.assertEqual([(row['tag_name'], row['quote']) for row in links],
                          [(name, case['quote']) for name in expected['tags']])
         if expected['tags']:
-            self.assertEqual(result['status'], 'tagged')
-            handoff = result['handoff']
+            handoff = refresh_handoff(db, message['id']) if partial else result['handoff']
+            self.assertEqual(handoff['status'], 'tagged')
+            self.assertEqual([[node['name'] for node in path['nodes']] for path in handoff['tag_paths']],
+                             [expected['tags']])
             self.assertEqual([(row['tag_name'], row['quote']) for row in handoff['tags']],
                              [(name, case['quote']) for name in expected['tags']])
             self.assertEqual(receive_handoff(db, handoff['event_id'])['result'], 'accepted')
@@ -153,7 +169,7 @@ class ReadyDatasetTests(unittest.TestCase):
                                      [message['id']])
             if 'excluded_ancestor' in expected:
                 self.assertEqual(query_messages(db, ids[expected['excluded_ancestor']], True), [])
-            self.assertEqual(db.one('SELECT count(*) FROM tickets')[0], 0)
+            self.assertEqual(db.one('SELECT count(*) FROM tickets')[0], int(partial))
         else:
             self.assertEqual(result['status'], 'waiting_review')
             self.assertIsNone(result['handoff'])

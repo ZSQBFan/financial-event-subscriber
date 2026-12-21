@@ -1,1 +1,2 @@
-本轮不开放目录工具。核对原稿、root_objects 或 full_object_index，以及 previous_directory_results 里已经展示的 ID。修复路径只来自 allowed_paths。
+本轮修订输出约定覆盖正常打标的 paths 顶层约定；本轮只输出 patches。普通打标规则继续约束补丁应用后的路径内容。
+本轮不开放目录工具。核对原稿、root_objects 或 full_object_index，以及 previous_directory_results 里已经展示的 ID。修复位置只来自 allowed_paths；未获授权的节点顺序、引文和 object_id 保持原样。不要自行填写或修改 path_id，也不要删除节点或重写 paths。引文字段获准修改时，从当前标题或正文逐字复制；对象身份获准修改时，仅使用已经展示的有效 ID。

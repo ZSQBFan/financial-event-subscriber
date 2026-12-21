@@ -70,12 +70,22 @@ CREATE TABLE IF NOT EXISTS message_tags (
 );
 CREATE TABLE IF NOT EXISTS object_nodes (
   id TEXT PRIMARY KEY NOT NULL,
-  tag_name TEXT UNIQUE REFERENCES tags(name),
-  group_name TEXT,
-  group_scope_hint TEXT NOT NULL DEFAULT '', group_one_liner TEXT NOT NULL DEFAULT '',
+  tag_name TEXT NOT NULL UNIQUE REFERENCES tags(name),
   created_by_decision_id TEXT,
-  CHECK ((tag_name IS NULL) != (group_name IS NULL)),
   UNIQUE(id, tag_name)
+);
+CREATE TABLE IF NOT EXISTS message_tag_paths (
+  path_id TEXT PRIMARY KEY, message_id TEXT NOT NULL REFERENCES messages(id),
+  why TEXT NOT NULL, source TEXT NOT NULL, proposal_id TEXT, decision_id TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_message_tag_paths_message ON message_tag_paths(message_id, path_id);
+CREATE TABLE IF NOT EXISTS message_tag_path_nodes (
+  path_id TEXT NOT NULL REFERENCES message_tag_paths(path_id) ON DELETE CASCADE,
+  position INTEGER NOT NULL CHECK(position >= 0),
+  object_id TEXT NOT NULL, name TEXT NOT NULL, quote TEXT NOT NULL, scope_hint TEXT,
+  FOREIGN KEY(object_id, name) REFERENCES object_nodes(id, tag_name),
+  PRIMARY KEY(path_id, position), UNIQUE(path_id, object_id)
 );
 CREATE TABLE IF NOT EXISTS object_edges (
   child_id TEXT NOT NULL REFERENCES object_nodes(id),
@@ -139,7 +149,7 @@ CREATE TABLE IF NOT EXISTS session_archives (
 CREATE TABLE IF NOT EXISTS handoffs (
   message_id TEXT NOT NULL REFERENCES messages(id), revision INTEGER NOT NULL,
   event_id TEXT NOT NULL UNIQUE, payload_json TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL,
-  schema_version TEXT NOT NULL DEFAULT '1.1', manifest_ref TEXT, input_fingerprint TEXT,
+  schema_version TEXT NOT NULL DEFAULT '1.2', manifest_ref TEXT, input_fingerprint TEXT,
   result_fingerprint TEXT, payload_hash TEXT, covered_evidence_json TEXT NOT NULL DEFAULT '[]',
   covered_tag_revision TEXT, unresolved_json TEXT NOT NULL DEFAULT '[]', failure_reason TEXT,
   supersedes TEXT, PRIMARY KEY(message_id, revision)
@@ -259,7 +269,7 @@ class Database:
             self.conn.execute('ALTER TABLE proposal_routes ADD COLUMN failure_kind TEXT')
         cols = {r['name'] for r in self.conn.execute('PRAGMA table_info(handoffs)')}
         additions = {
-            'schema_version': "TEXT NOT NULL DEFAULT '1.1'", 'manifest_ref': 'TEXT',
+            'schema_version': "TEXT NOT NULL DEFAULT '1.2'", 'manifest_ref': 'TEXT',
             'input_fingerprint': 'TEXT', 'result_fingerprint': 'TEXT', 'payload_hash': 'TEXT',
             'covered_evidence_json': "TEXT NOT NULL DEFAULT '[]'", 'covered_tag_revision': 'TEXT',
             'unresolved_json': "TEXT NOT NULL DEFAULT '[]'", 'failure_reason': 'TEXT', 'supersedes': 'TEXT',

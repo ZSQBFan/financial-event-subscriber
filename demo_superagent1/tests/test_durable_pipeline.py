@@ -17,6 +17,7 @@ from demo_superagent1.flow.review import ReviewCoordinator
 from demo_superagent1.db import Database
 from demo_superagent1.durable_pipeline import coordinator_lock, enqueue, run_pipeline, sqlite_delivery
 from demo_superagent1.model import ModelAdapter, ModelResult
+from demo_superagent1.tests.citation_fixture import fixture_citation, fixture_fetches, live_review_result
 from demo_superagent1.objects import apply_placement, ensure_object
 
 
@@ -242,14 +243,14 @@ class DurablePipelineTests(unittest.TestCase):
             'decision': 'approve', 'tag_name': 'Novel', 'kind': 'object', 'aliases': [],
             'one_liner': 'Original definition', 'scope_hint': 'Original scope',
             'research_body': 'Original research',
-            'external_citations': [{'source_url': 'https://example.test/novel', 'quote': 'Novel'}],
+            'external_citations': [fixture_citation('novel', 'Novel')],
         }
         contexts = []
 
         def reply(prompt, context, tools=None, **options):
             contexts.append(context)
             response = original if len(contexts) == 1 else {'action': 'keep', 'reason': 'Independent object'}
-            return ModelResult(response, 'live', 'fixture', prompt, 0)
+            return live_review_result(response, 'live', 'fixture', prompt, 0)
 
         with patch.object(model, 'request', side_effect=reply):
             review = reviewer.prepare_serial(claim)
@@ -277,7 +278,7 @@ class DurablePipelineTests(unittest.TestCase):
         claim = reviewer.claim(reviewer.candidates()[0])
         decision = {**self.worker_approval(), 'decision': 'approve_with_changes',
                     'change': 'merge_to_existing', 'merge_to_existing': 'Existing target'}
-        replies = [ModelResult(decision, 'live', 'fixture', '', 0),
+        replies = [live_review_result(decision, 'live', 'fixture', '', 0),
                    ModelResult({'action': 'keep', 'reason': 'Distinct scopes'}, 'live', 'fixture', '', 0)]
         with patch.object(model, 'request', side_effect=replies) as request:
             review = reviewer.prepare_serial(claim)
@@ -429,7 +430,7 @@ class DurablePipelineTests(unittest.TestCase):
                 if len(contexts) == 1:
                     options['local_tool']('review_catalog', {'queries': ['Existing']})
                 payload, error = next(replies)
-                return ModelResult(payload, 'live', 'fixture', prompt, 0, usage={'total_tokens': 10}, error=error)
+                return live_review_result(payload, 'live', 'fixture', prompt, 0, usage={'total_tokens': 10}, error=error)
 
             with patch.object(model, 'request', side_effect=reply):
                 review = reviewer.prepare_serial(claim)
@@ -460,7 +461,7 @@ class DurablePipelineTests(unittest.TestCase):
                 outcome = original
             else:
                 outcome = original if len(contexts) == 1 else revised
-            return ModelResult(outcome, 'live', 'fixture', prompt, 0)
+            return live_review_result(outcome, 'live', 'fixture', prompt, 0)
 
         with patch.object(model, 'request', side_effect=reply):
             review = reviewer.prepare_serial(claim)
@@ -485,7 +486,9 @@ class DurablePipelineTests(unittest.TestCase):
         def reply(prompt, context, **options):
             contexts.append(context)
             if len(contexts) == 1:
-                result = {**original, 'external_citations': []}
+                # Keep the citation claim nonempty but omit a successful fetch trace so
+                # the review enters the citation supplement path.
+                return ModelResult({**original, 'external_citations': citations}, 'live', 'fixture', prompt, 0)
             elif len(contexts) == 2:
                 self.seed('Alias addition')
                 with self.db.transaction() as conn:
@@ -493,7 +496,7 @@ class DurablePipelineTests(unittest.TestCase):
                 result = {'external_citations': citations}
             else:
                 result = {'action': 'keep', 'reason': 'Independent object'}
-            return ModelResult(result, 'live', 'fixture', prompt, 0)
+            return live_review_result(result, 'live', 'fixture', prompt, 0)
 
         with patch.object(model, 'request', side_effect=reply):
             outcome = reviewer.commit(claim, reviewer.prepare_serial(claim))
@@ -523,7 +526,7 @@ class DurablePipelineTests(unittest.TestCase):
                                    0, tool_calls=[research])
             if len(contexts) == 1:
                 options['local_tool']('review_catalog', {'queries': ['Existing']})
-            return ModelResult(self.worker_approval(), 'live', 'fixture', prompt, 0)
+            return live_review_result(self.worker_approval(), 'live', 'fixture', prompt, 0)
 
         with patch.object(model, 'request', side_effect=reply):
             review = reviewer.prepare_serial(claim)
@@ -533,7 +536,7 @@ class DurablePipelineTests(unittest.TestCase):
 
         self.assertEqual(outcome['action'], 'new')
         self.assertEqual(len(contexts), 3)
-        self.assertEqual(contexts[2]['previous_research'], [research])
+        self.assertEqual(contexts[2]['previous_research'], [*fixture_fetches(self.worker_approval()), research])
 
     def test_changed_related_ticket_is_read_again_before_commit(self):
         fixture = ObjectFixtureModel()
@@ -552,7 +555,7 @@ class DurablePipelineTests(unittest.TestCase):
         def reply(prompt, context, **options):
             contexts.append(context)
             if len(contexts) == 1:
-                return ModelResult(self.worker_approval(), 'live', 'fixture', prompt, 0)
+                return live_review_result(self.worker_approval(), 'live', 'fixture', prompt, 0)
             self.assertEqual(context['related_ticket_ids'], [related])
             found = options['local_tool']('review_ticket', {'ticket_id': related})
             if len(contexts) == 2:
@@ -563,7 +566,7 @@ class DurablePipelineTests(unittest.TestCase):
             else:
                 self.assertEqual(context['changes']['changed_related_ticket_ids'], [related])
                 self.assertEqual(found['sources'][0]['verified'], 1)
-            return ModelResult({'action': 'revise', 'decision': merge, 'reason': 'Confirmed equivalent scope'},
+            return live_review_result({'action': 'revise', 'decision': merge, 'reason': 'Confirmed equivalent scope'},
                                'live', 'fixture', prompt, 0)
 
         with patch.object(model, 'request', side_effect=reply):
@@ -606,7 +609,7 @@ class DurablePipelineTests(unittest.TestCase):
                 self.assertEqual(history['before']['total'], 0)
                 self.assertEqual([row['message_id'] for row in history['after']['messages']], ['other'])
                 outcome = {'action': 'keep', 'reason': 'The parent describes a separate dimension'}
-            return ModelResult(outcome, 'live', 'fixture', prompt, 0)
+            return live_review_result(outcome, 'live', 'fixture', prompt, 0)
 
         placed = {**original, 'tag_name': 'Rival', 'placement': {'reparent': [
             {'child_id': child_id, 'add_parent_ids': [parent_id]}]}}
@@ -642,7 +645,7 @@ class DurablePipelineTests(unittest.TestCase):
                             options['local_tool']('review_catalog', {'queries': ['Existing']})
                         decision = ({'action': 'keep', 'reason': 'Independent object'}
                                     if 'previous_decision' in context else self.worker_approval())
-                        return ModelResult(decision, 'live', 'fixture', prompt, 0)
+                        return live_review_result(decision, 'live', 'fixture', prompt, 0)
 
                     def stop_after_checkpoint(db, tid, decision, **kwargs):
                         raise Interrupted
@@ -669,7 +672,7 @@ class DurablePipelineTests(unittest.TestCase):
             'decision': 'approve', 'tag_name': 'Novel', 'kind': 'object', 'aliases': [],
             'one_liner': 'Original definition', 'scope_hint': 'Original scope',
             'research_body': 'Original research',
-            'external_citations': [{'source_url': 'https://example.test/novel', 'quote': 'Novel'}],
+            'external_citations': [fixture_citation('novel', 'Novel')],
         }
 
     def test_new_group_member_during_review_keeps_separate_evidence(self):

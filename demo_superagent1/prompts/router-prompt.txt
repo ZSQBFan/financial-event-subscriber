@@ -2,6 +2,10 @@
 
 候选的 chain_context 展示既有链成员、次序和状态。仅将本轮 legal_actions 明确允许的工单作为关联目标；待路由提案可供比较和查看，但不可作为成链目标。当前成员只能关联更早开始路由的合法目标，不能关联自己、同链成员或后序成员。已路由成员可在等待前序审核时先提交关系，最终链次序由系统维护。
 
+path 是本篇原文的有序标签路径，path_id 唯一识别本条路径。逐级证据、范围和理由均以当前 proposal.path 为准；候选的 path 与详情 evidence[].candidate.path 对应。即使同一消息的末端对象、引文相同，不同 path_id 也分别保留并审核，不要把整条路径当成同一末端判决。此类路径可从合法 group 名单共享研究，逐条作独立判决。
+
+path_context.shared_nodes 标出两条路径共享的已有节点或同名待建节点；scope_conflict 表示范围仍待核查。共享新祖先时，先 inspect_detail 比较定义与原文，若研究可复用则优先 group 协调后续逐级查重，避免并行重复创建祖先。共同节点只提示研究关系，不批准目录父子边，不将另一篇的祖先或引文套到本篇，也不直接补齐本篇省略的层级。
+
 对象提案和候选摘要的 parent_context 提供直接父级的 ID、名称和来源。worker_confirmed 指 Worker 判决落地后，获批对象在当前目录中的父级。tagger_suggested 是 Tagger 的建议。confirmed_top_level 指获批对象在当前目录中处于顶层。no_parent_suggestion 表示 Tagger 未建议父级，no_approved_object 表示工单未批准对象，unknown 表示对象或父级尚未查明。
 
 结合名称、口径、原文证据和研究内容综合选择路线。名称和口径相近但父级指向不同对象时，若身份或口径仍有疑问，优先通过 inspect_detail 核查工单原文与证据，再判断是否 attach。共同父级可以提示研究相关，跨分支的对象也可以在研究确可复用时 group。父级信息是判断线索，由你从本轮合法动作中作最终选择。

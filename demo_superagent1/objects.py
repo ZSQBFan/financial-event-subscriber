@@ -6,7 +6,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 from typing import Any, Iterator
 
-from .db import Database, stable_id
+from .db import Database, now, stable_id
 
 
 def ensure_object(conn: sqlite3.Connection, name: str) -> str:
@@ -20,7 +20,7 @@ def ensure_object(conn: sqlite3.Connection, name: str) -> str:
 
 
 def load_object_index(db: Database) -> list[dict[str, Any]]:
-    """List the object directory, including navigation-only groups."""
+    """List formal object tags and their current directory relationships."""
     parents: dict[str, list[str]] = defaultdict(list)
     with_children = set()
     for edge in db.all('SELECT child_id, parent_id FROM object_edges ORDER BY parent_id'):
@@ -36,11 +36,8 @@ def load_object_index(db: Database) -> list[dict[str, Any]]:
         'parents': parents[row['id']],
         'has_children': row['id'] in with_children,
     } for row in db.all('''
-        SELECT n.id, COALESCE(t.name, n.group_name) AS name, t.kind, t.status,
-            COALESCE(t.aliases_json, '[]') AS aliases_json,
-            COALESCE(t.scope_hint, n.group_scope_hint) AS scope_hint,
-            COALESCE(t.one_liner, n.group_one_liner) AS one_liner
-        FROM object_nodes n LEFT JOIN tags t ON t.name = n.tag_name
+        SELECT n.id, t.name, t.kind, t.status, t.aliases_json, t.scope_hint, t.one_liner
+        FROM object_nodes n JOIN tags t ON t.name = n.tag_name
         ORDER BY name, n.id
     ''')]
 
@@ -70,49 +67,65 @@ def _items(value: Any, field: str) -> list[Any]:
 
 
 def apply_placement(conn: sqlite3.Connection, target_id: str,
-                    placement: dict[str, Any] | None, decision_id: str) -> None:
+                    placement: dict[str, Any] | None, decision_id: str, *,
+                    refs: dict[str, str] | None = None) -> dict[str, str]:
     """Apply reviewed parent sets and local edge changes without moving evidence.
 
     `parent_ids` replaces the target's parents; `new_nodes` defines local refs
-    for navigation groups; `reparent` adds/removes selected edges on other nodes.
+    for formal object tags; `reparent` adds/removes selected edges on other nodes.
+    External refs identify formal tags already approved by the path review.
     """
     if placement is None or placement == {}:
-        return
+        return dict(refs or {})
     if not isinstance(placement, dict) or placement.keys() - {'parent_ids', 'new_nodes', 'reparent'}:
         raise ValueError('Invalid placement fields')
     _text(decision_id, 'decision_id')
 
     with _atomic(conn, 'object_placement'):
-        refs: dict[str, str] = {}
-        groups = []
+        local_refs = dict(refs or {})
+        for ref, identity in local_refs.items():
+            _text(ref, 'ref')
+            if not ref.startswith('new:') or not ref[4:].strip():
+                raise ValueError(f'Invalid object ref: {ref!r}')
+            if conn.execute('SELECT 1 FROM object_nodes n JOIN tags t ON n.tag_name=t.name '
+                            "WHERE n.id=? AND t.kind='object' AND t.status='active'", (identity,)).fetchone() is None:
+                raise ValueError(f'Unknown object ref: {ref!r}')
+        parent_updates = []
         if conn.execute('SELECT 1 FROM object_nodes WHERE id = ?', (target_id,)).fetchone() is None:
             raise ValueError(f'Unknown object: {target_id!r}')
         for node in _items(placement.get('new_nodes', []), 'new_nodes'):
             if not isinstance(node, dict) or node.keys() - {'ref', 'name', 'scope_hint', 'one_liner', 'parent_ids'}:
                 raise ValueError('Invalid new_nodes entry')
             ref = _text(node.get('ref'), 'ref')
-            if ref in refs or conn.execute('SELECT 1 FROM object_nodes WHERE id = ?', (ref,)).fetchone():
-                raise ValueError(f'Conflicting group ref: {ref!r}')
-            node_id = stable_id('grp', decision_id, target_id, ref)
+            if not ref.startswith('new:') or not ref[4:].strip() or ref in local_refs:
+                raise ValueError(f'Conflicting object ref: {ref!r}')
             name = _text(node.get('name'), 'name')
-            scope, description = node.get('scope_hint', ''), node.get('one_liner', '')
-            if not isinstance(scope, str) or not isinstance(description, str):
-                raise ValueError('Group scope_hint and one_liner must be text')
-            metadata = (name, scope, description, decision_id)
-            conn.execute('''INSERT INTO object_nodes(id, group_name, group_scope_hint, group_one_liner, created_by_decision_id)
-                VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING''', (node_id, *metadata))
-            stored = conn.execute('''SELECT group_name, group_scope_hint, group_one_liner, created_by_decision_id
-                FROM object_nodes WHERE id = ?''', (node_id,)).fetchone()
-            if tuple(stored) != metadata:
-                raise ValueError(f'Conflicting group metadata: {ref!r}')
-            refs[ref] = node_id
-            groups.append((node_id, node.get('parent_ids', [])))
+            scope = _text(node.get('scope_hint'), 'scope_hint')
+            description = _text(node.get('one_liner'), 'one_liner')
+            stored = conn.execute('SELECT t.name,t.kind,t.status,t.scope_hint,t.one_liner,n.id,n.created_by_decision_id '
+                                  'FROM tags t LEFT JOIN object_nodes n ON n.tag_name=t.name WHERE t.name=?', (name,)).fetchone()
+            if stored is not None:
+                if tuple(stored[:5]) != (name, 'object', 'active', scope, description) or stored[6] != decision_id:
+                    raise ValueError(f'Conflicting object metadata: {name!r}')
+                node_id = stored[5]
+            else:
+                for tag in conn.execute('SELECT name,aliases_json FROM tags'):
+                    if name.strip().casefold() in {value.strip().casefold() for value in [tag[0], *json.loads(tag[1])]}:
+                        raise ValueError(f'Conflicting object name or alias: {name!r}')
+                conn.execute('INSERT INTO tags VALUES (?,?,?,?,?,?,?,?,?)',
+                             (name, 'object', '[]', description, scope, 'active', 'worker', now(), None))
+                node_id = ensure_object(conn, name)
+                conn.execute('UPDATE object_nodes SET created_by_decision_id=? WHERE id=?', (decision_id, node_id))
+            local_refs[ref] = node_id
+            if 'parent_ids' in node:
+                parent_updates.append((node_id, node['parent_ids']))
 
-        def resolve(value: Any, *, allow_ref: bool = True) -> str:
+        def resolve(value: Any) -> str:
             identifier = _text(value, 'object ID')
-            if allow_ref and identifier in refs:
-                return refs[identifier]
-            if conn.execute('SELECT 1 FROM object_nodes WHERE id = ?', (identifier,)).fetchone() is None:
+            if identifier in local_refs:
+                return local_refs[identifier]
+            if conn.execute('SELECT 1 FROM object_nodes n JOIN tags t ON t.name=n.tag_name '
+                            "WHERE n.id=? AND t.kind='object' AND t.status='active'", (identifier,)).fetchone() is None:
                 raise ValueError(f'Unknown object: {identifier!r}')
             return identifier
 
@@ -122,9 +135,9 @@ def apply_placement(conn: sqlite3.Connection, target_id: str,
         additions: set[tuple[str, str]] = set()
         removals: set[tuple[str, str]] = set()
         if 'parent_ids' in placement:
-            groups.append((target_id, placement['parent_ids']))
-        changed = {child for child, _ in groups}
-        for child, parents in groups:
+            parent_updates.append((target_id, placement['parent_ids']))
+        changed = {child for child, _ in parent_updates}
+        for child, parents in parent_updates:
             desired = ids(parents, 'parent_ids')
             previous = {r[0] for r in conn.execute('SELECT parent_id FROM object_edges WHERE child_id = ?', (child,))}
             additions.update((child, parent) for parent in desired - previous)
@@ -133,7 +146,7 @@ def apply_placement(conn: sqlite3.Connection, target_id: str,
         for move in _items(placement.get('reparent', []), 'reparent'):
             if not isinstance(move, dict) or move.keys() - {'child_id', 'remove_parent_ids', 'add_parent_ids'}:
                 raise ValueError('Invalid reparent entry')
-            child = resolve(move.get('child_id'), allow_ref=False)
+            child = resolve(move.get('child_id'))
             if child in changed:
                 raise ValueError(f'Multiple changes for object: {child!r}')
             changed.add(child)
@@ -154,6 +167,7 @@ def apply_placement(conn: sqlite3.Connection, target_id: str,
             if str(error) == 'Object placement would create a cycle':
                 raise ValueError(str(error)) from error
             raise
+        return local_refs
 
 
 def query_messages(db: Database, object_id: str, include_descendants: bool = False) -> list[dict[str, Any]]:

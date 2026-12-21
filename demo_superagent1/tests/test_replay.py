@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from demo_superagent1.tests.citation_fixture import fixture_citation
 from scripts.sa1_replay import main
 
 
@@ -226,15 +227,17 @@ class ReplayTests(unittest.TestCase):
                 '--output', str(self.output), '--limit', '1', '--tagger-api', 'anthropic-messages',
                 '--router-api', 'openai-chat', '--router-max-output-tokens', '1024',
                 '--router-chat-output-token-field', 'max_tokens', '--worker-model', 'haiku']
+        citation = fixture_citation('copper', 'Copper is a metal.')
         replies = iter((
             ('messages', 'haiku', 'low', {'tags': [], 'proposals': [
                 {'name': 'Copper', 'quote': 'Copper', 'scope_hint': 'Copper metal'}]}),
             ('chat/completions', 'flash', 'low', {'action': 'inspect_detail'}),
             ('chat/completions', 'flash', 'low', {'action': 'new'}),
+            ('responses', 'haiku', 'high', None),
             ('responses', 'haiku', 'high', {
                 'decision': 'approve', 'aliases': [], 'one_liner': 'The metal copper',
                 'scope_hint': 'Copper metal', 'research_body': 'Copper is a metal.', 'citations': [],
-                'external_citations': [{'source_url': 'https://example.test/copper', 'quote': 'Copper is a metal.'}]}),
+                'external_citations': [citation]}),
             ('responses', 'haiku', 'high', {'patches': [{'path': '/kind', 'value': 'object'}]}),
         ))
 
@@ -253,6 +256,9 @@ class ReplayTests(unittest.TestCase):
             if endpoint == 'responses':
                 self.assertEqual(body['reasoning']['effort'], effort)
                 self.assertEqual(body['max_output_tokens'], 2048)
+                if payload is None:
+                    return {'output': [{'type': 'function_call', 'call_id': 'fetched', 'name': 'web_fetch',
+                                        'arguments': json.dumps({'url': citation['source_url']})}]}, None, None
                 return {'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': text}]}]}, None, None
             self.assertEqual(body['reasoning_effort'], effort)
             self.assertEqual(body['max_tokens'], 1024)
@@ -261,13 +267,16 @@ class ReplayTests(unittest.TestCase):
 
         with patch.dict(os.environ, env, clear=True), patch('sys.argv', argv), redirect_stdout(StringIO()), \
                 patch('urllib.request.urlopen', return_value=StringIO('{"max_tokens": 128000}')) as metadata, \
+                patch('demo_superagent1.tools.deepseek_fetch', return_value={'content': citation['quote']}) as fetch, \
                 patch('demo_superagent1.model.ModelAdapter._request_once', side_effect=respond) as request:
             self.assertEqual(main(), 0)
+        fetch.assert_called_once()
+        self.assertEqual(fetch.call_args.args[0], citation['source_url'])
         metadata.assert_called_once()
         get = metadata.call_args.args[0]
         self.assertEqual(get.full_url, 'https://model.example.test/v1/models/haiku')
         self.assertEqual(get.get_header('X-api-key'), 'haiku-key')
-        self.assertEqual(request.call_count, 5)
+        self.assertEqual(request.call_count, 6)
         report_text = (self.output / 'run-manifest.json').read_text()
         report = json.loads(report_text)
         self.assertIsNone(report['model'])
@@ -285,6 +294,7 @@ class ReplayTests(unittest.TestCase):
         })
         with closing(sqlite3.connect(self.output / 'sa1.sqlite')) as db:
             rows = db.execute('SELECT model, params_json FROM model_runs ORDER BY created_at').fetchall()
+            self.assertEqual(db.execute('SELECT verified FROM external_citations').fetchone()[0], 1)
         params = [json.loads(row[1]) for row in rows]
         self.assertEqual([(row[0], p['api'], p['reasoning_effort']) for row, p in zip(rows, params)],
                          [('haiku', 'anthropic-messages', 'low'), ('flash', 'openai-chat', 'low'),

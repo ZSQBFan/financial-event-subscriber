@@ -118,6 +118,21 @@ def _proposal_names(attempts: list[Any]) -> set[str] | None:
                 name = proposal['name'].strip().casefold()
                 if name:
                     names.add(name)
+            paths = payload.get('paths', [])
+            if not isinstance(paths, list):
+                return None
+            for path in paths:
+                if not isinstance(path, dict) or not isinstance(path.get('nodes'), list):
+                    return None
+                for node in path['nodes']:
+                    if not isinstance(node, dict):
+                        return None
+                    if 'object_id' not in node:
+                        if not isinstance(node.get('name'), str):
+                            return None
+                        name = node['name'].strip().casefold()
+                        if name:
+                            names.add(name)
     return names
 
 
@@ -139,7 +154,8 @@ def _candidate_ids(attempts: list[Any], by_id: dict[str, dict[str, Any]]) -> set
                 continue
             tags = payload.get('tags', [])
             proposals = payload.get('proposals', [])
-            if not isinstance(tags, list) or not isinstance(proposals, list):
+            paths = payload.get('paths', [])
+            if not isinstance(tags, list) or not isinstance(proposals, list) or not isinstance(paths, list):
                 return None
             for tag in tags:
                 if not isinstance(tag, dict) or not isinstance(tag.get('object_id'), str):
@@ -158,6 +174,20 @@ def _candidate_ids(attempts: list[Any], by_id: dict[str, dict[str, Any]]) -> set
                     if not isinstance(identity, str):
                         return None
                     if identity not in by_id:
+                        return None
+                    identities.add(identity)
+            for path in paths:
+                if not isinstance(path, dict) or not isinstance(path.get('nodes'), list):
+                    return None
+                for node in path['nodes']:
+                    if not isinstance(node, dict):
+                        return None
+                    identity = node.get('object_id')
+                    if identity is None:
+                        if not isinstance(node.get('name'), str) or not isinstance(node.get('scope_hint'), str):
+                            return None
+                        continue
+                    if not isinstance(identity, str) or identity not in by_id:
                         return None
                     identities.add(identity)
     return identities

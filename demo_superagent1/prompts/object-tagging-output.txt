@@ -1,3 +1,7 @@
-只输出一个包含 tags 和 proposals 两个数组的 JSON 对象。tags 元素为 {"object_id":"目录 ID","quote":"逐字引用","why":"适用理由"}。proposals 元素为 {"name":"具体对象","quote":"逐字引用","scope_hint":"纳入和排除范围","why":"跟踪理由","suggested_parent_ids":[]}。每个 quote 都须是当前消息 title 或 body 单个字段内的连续逐字原文，并支持对应对象。
-tags 只列原文正向支持且名称、范围匹配的已有对象；排除项不得输出。tags=[] 时仍可有 proposals。suggested_parent_ids 可省略或填 []，允许顶层新建。
-有父级示例：已展示「交通运输」下的导航分组「机场运营指标」（ID airport-metrics，范围包含机场客流指标，assignable=false），核对后尚无旅客吞吐量对象；正文为「机场旅客吞吐量同比增长」。输出：{"tags":[],"proposals":[{"name":"机场旅客吞吐量","quote":"机场旅客吞吐量同比增长","scope_hint":"纳入机场旅客吞吐量及变化，排除货邮吞吐量","why":"可持续跟踪的客流指标","suggested_parent_ids":["airport-metrics"]}]}。仅建议最近可见父级，不额外挂父级标签。示例只说明结构，实际使用当前原文与本轮目录 ID。
+只输出一个 JSON 对象，唯一顶层字段为 paths。paths 是数组，每个元素为 {"why":"原文路径理由","nodes":[...]}。单点也必须是一条单节点路径。
+
+每条路径的 nodes 按原文明确的业务范围从大到小排列。已有节点使用本轮目录中 assignable=true 的 object_id 和逐字 quote。新节点使用 name、scope_hint 和逐字 quote，省略 object_id。每个 quote 都必须来自当前消息 title 或 body 单个字段内的连续逐字原文，并支持对应节点。程序会依据消息、节点身份、范围和引文生成稳定 path_id，模型不填写 path_id。
+
+多层路径示例：本轮目录已展示 assignable=true 的「运营平台」（ID ops-platform）和其直接子对象「远程监控套件」（ID remote-monitoring）；正文为「运营平台新增远程监控套件」。输出：{"paths":[{"why":"原文明确说明平台范围及具体套件","nodes":[{"object_id":"ops-platform","quote":"运营平台"},{"object_id":"remote-monitoring","quote":"远程监控套件"}]}]}
+空目录多层示例：正文为「Mira Rail launched its hydrogen locomotive family and H2-400 engine」。输出：{"paths":[{"why":"原文同时明确公司、产品族和具体发动机","nodes":[{"name":"Mira Rail","scope_hint":"纳入 Mira Rail 公司及其持续业务进展","quote":"Mira Rail"},{"name":"hydrogen locomotive family","scope_hint":"纳入 Mira Rail 氢能机车产品族","quote":"hydrogen locomotive family"},{"name":"H2-400 engine","scope_hint":"纳入 H2-400 发动机及其产品进展","quote":"H2-400 engine"}]}]}
+混合多链示例：正文同时明确「Lumen Health」下的「Pulse platform」和「Pulse Home kit」，并明确「Lumen Labs」下的同名「Pulse platform」。输出两条 paths，保留各自公司前缀、分叉节点和末端，不因同名而合并，也不从目录补齐未被原文提及的节点。

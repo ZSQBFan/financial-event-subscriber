@@ -102,6 +102,29 @@ class TaggerScopeTests(unittest.TestCase):
         changed[-1]['aliases'] = ['new CHIP']
         self.assertFalse(can_reuse(scope, changed))
 
+    def test_new_path_prefix_name_rechecks_global_canonical_and_alias_matches(self):
+        path = {'why': 'The article names a new prefix.',
+                'nodes': [{'name': 'New product family', 'scope_hint': 'family',
+                           'quote': 'New product family'}]}
+        attempt = self.attempt(gated={'tags': [], 'proposals': [], 'paths': [path]},
+                               payload={'tags': [], 'proposals': [], 'paths': [path]})
+        scope = self.scope(attempts=[attempt])
+        changed = deepcopy(self.index)
+        changed[-1]['aliases'] = ['new PRODUCT FAMILY']
+        self.assertFalse(can_reuse(scope, changed))
+
+    def test_path_node_ids_make_each_ancestor_tree_a_snapshot_dependency(self):
+        path = {'why': 'The article explicitly names Hopper.',
+                'nodes': [{'object_id': 'semis', 'quote': '半导体'},
+                          {'object_id': 'gpu', 'quote': 'GPU'},
+                          {'object_id': 'hopper', 'quote': 'Hopper'}]}
+        attempt = self.attempt(gated={'tags': [], 'proposals': [], 'paths': [path]},
+                               payload={'tags': [], 'proposals': [], 'paths': [path]})
+        scope = self.scope(attempts=[attempt])
+        changed = deepcopy(self.index)
+        changed[2]['scope_hint'] = 'updated Hopper scope'
+        self.assertFalse(can_reuse(scope, changed))
+
     def test_all_attempts_including_reconsider_empty_are_checked(self):
         first = self.attempt()
         later = self.attempt(calls=[self.call('object_lookup', {'queries': ['Hopper']})])

@@ -412,6 +412,49 @@ class ProposalChainAcceptanceTests(unittest.TestCase):
         self.assertEqual(self.fixture.db.one("SELECT COUNT(*) FROM handoffs WHERE message_id='Q'")[0], 1)
         self.assertEqual(self.fixture.db.one("SELECT COUNT(*) FROM handoffs WHERE message_id='P'")[0], 1)
 
+    def test_terminal_review_failure_releases_successor_without_tagging_failed_object(self):
+        reviewed = []
+
+        def route(item, incoming, context):
+            if item['name'] == 'P-successor':
+                target, = [row for row in context['pending_query_results']
+                           if row.get('mid') == 'P' and row.get('proposed_name') == 'P-fail']
+                return {'action': 'group', 'ticket_id': target['tid']}
+            return {'action': 'new'}
+
+        class TerminalFailureModel(ChainAcceptanceModel):
+            def review(self, ticket, evidence, index, feedback=None, history_lookup=None):
+                reviewed.append(ticket['proposed_name'])
+                result = super().review(ticket, evidence, index, feedback, history_lookup)
+                if ticket['proposed_name'] == 'P-fail':
+                    result.payload['decision'] = 'invalid'
+                return result
+
+        model = TerminalFailureModel(
+            {'P': [proposal('P-fail'), proposal('P-successor')]},
+            plan=route,
+        )
+        self.fixture.enqueue(message('P', 'P-fail', 'P-successor'))
+        report = self.fixture.run(model, taggers=1, reviewers=1, router_concurrency=1, multiplier=2)
+
+        routes = {json.loads(row['item_json'])['name']: row for row in self.fixture.route_rows()}
+        self.assertEqual(report['intake_failed'], 0, {'report': report, 'routes': routes})
+        self.assertEqual(report['review_failed'], 1, {'report': report, 'routes': routes})
+        self.assertEqual(report['delivered'], 1)
+        self.assertGreaterEqual(reviewed.count('P-fail'), 1)
+        self.assertEqual(reviewed[-1], 'P-successor')
+        self.assertLess(routes['P-fail']['chain_position'], routes['P-successor']['chain_position'])
+        failed = self.fixture.db.one('SELECT status FROM tickets WHERE id=?', (routes['P-fail']['tid'],))
+        successor = self.fixture.db.one('SELECT status FROM tickets WHERE id=?', (routes['P-successor']['tid'],))
+        self.assertEqual('failed', failed['status'])
+        self.assertEqual('completed', successor['status'])
+        self.assertIsNone(self.fixture.db.one("SELECT 1 FROM message_tags WHERE message_id='P' AND tag_name='P-fail'"))
+        self.assertIsNotNone(self.fixture.db.one(
+            "SELECT 1 FROM message_tags WHERE message_id='P' AND tag_name='P-successor'"))
+        handoff = self.fixture.db.one("SELECT status,payload_json FROM handoffs WHERE message_id='P'")
+        self.assertEqual('ready', handoff['status'])
+        self.assertEqual(['P-successor'], [row['tag_name'] for row in json.loads(handoff['payload_json'])['tags']])
+
 
 if __name__ == '__main__':
     unittest.main()

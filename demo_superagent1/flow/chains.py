@@ -9,7 +9,11 @@ from ..db import now, stable_id
 
 
 def _proposal_id(mid, item):
-    return stable_id('proposal', mid, item['name'], item['kind'], item['quote'], item.get('scope_hint'))
+    identity = [mid, item['name'], item['kind'], item['quote'], item.get('scope_hint')]
+    path_id = (item.get('path') or {}).get('path_id')
+    if path_id:
+        identity.append(path_id)
+    return stable_id('proposal', *identity)
 
 
 def route_id(mid, item):
@@ -234,7 +238,7 @@ def _validate_target(db, source, item, action, tid, days):
     same_message = target['mid'] == source['mid'] or db.one(
         'SELECT 1 FROM ticket_evidence WHERE ticket_id=? AND message_id=?', (tid, source['mid']))
     if item['kind'] != other['kind'] or action != _relation_action(
-            item, other['name'], other.get('scope_hint'), same_message):
+            item, other['name'], other.get('scope_hint'), same_message, other.get('path')):
         raise InvalidAttach('Target does not satisfy route name, scope, kind or message rules')
     if formal:
         days = concluded_ticket_reuse_days() if days is None else days
@@ -287,8 +291,8 @@ def review_eligible(db, tid, *, active_ids=()):
         prior = db.all('''SELECT p.tid,p.state,t.* FROM proposal_routes p LEFT JOIN tickets t ON t.id=p.tid
             WHERE p.chain_id=? AND p.chain_position<? ORDER BY p.chain_position''',
                        (own['chain_id'], own['chain_position']))
-        if any(row['state'] != 'routed' or row['id'] is None or ticket_review_state(row, db) != 'completed'
-               for row in prior):
+        if any(row['state'] != 'routed' or row['id'] is None or
+               ticket_review_state(row, db) not in ('completed', 'failed') for row in prior):
             return False
     mids = [row['message_id'] for row in db.all('SELECT DISTINCT message_id FROM ticket_evidence WHERE ticket_id=?', (tid,))]
     for mid in mids:

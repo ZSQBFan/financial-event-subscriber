@@ -48,6 +48,12 @@ class DirectoryTrees:
         return self._sizes[root]
 
 
+def _candidate_roots(candidate):
+    return {*candidate.get('suggested_parent_ids', ()),
+            *(node['object_id'] for node in (candidate.get('path') or {}).get('nodes', ())
+              if node.get('object_id'))}
+
+
 def _root_inputs(db, tickets):
     parents, nodes = defaultdict(set), defaultdict(set)
     ids = list(dict.fromkeys(ticket['id'] for ticket in tickets))
@@ -57,7 +63,7 @@ def _root_inputs(db, tickets):
         for row in db.all(f'''SELECT e.ticket_id,p.raw_json FROM ticket_evidence e
                 JOIN tag_proposals p ON p.id=e.proposal_id WHERE e.ticket_id IN ({marks})''', chunk):
             candidate = json.loads(row['raw_json'])
-            parents[row['ticket_id']].update(candidate.get('suggested_parent_ids', ()))
+            parents[row['ticket_id']].update(_candidate_roots(candidate))
         for row in db.all(f'''SELECT DISTINCT e.ticket_id,n.id FROM ticket_evidence e
                 JOIN message_tags mt ON mt.message_id=e.message_id
                 JOIN object_nodes n ON n.tag_name=mt.tag_name
@@ -74,7 +80,7 @@ def _root_inputs(db, tickets):
     for ticket in tickets:
         if 'evidence' in ticket:
             parents[ticket['id']] = {parent for evidence in ticket['evidence']
-                for parent in evidence.get('candidate', {}).get('suggested_parent_ids', ())}
+                for parent in _candidate_roots(evidence.get('candidate', {}))}
     return parents, nodes
 
 

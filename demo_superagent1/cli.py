@@ -33,6 +33,11 @@ def main() -> int:
     p = sub.add_parser('object-history', help='read original messages for an object')
     p.add_argument('object_id')
     p.add_argument('--include-descendants', action='store_true')
+    p = sub.add_parser('message-paths', help='read an original message\'s approved tag paths')
+    p.add_argument('message_id')
+    p = sub.add_parser('path-history', help='read messages containing ordered objects on one tag path')
+    p.add_argument('object_ids', metavar='OBJECT_ID', nargs='+')
+    p.add_argument('--start', action='store_true', help='require the first object to start the path')
     p = sub.add_parser('worker'); p.add_argument('ticket_id'); p.add_argument('decision_json')
     p = sub.add_parser('review', help='review pending tickets')
     p.add_argument('--retry-failed', action='store_true')
@@ -127,6 +132,20 @@ def dispatch(args, db):
                 raise ValueError(f'unknown object: {args.object_id}')
             output = {'object_id': args.object_id,
                       'messages': query_messages(db, args.object_id, args.include_descendants)}
+        elif args.cmd == 'message-paths':
+            from .paths import load_paths
+
+            if db.one('SELECT id FROM messages WHERE id=?', (args.message_id,)) is None:
+                raise ValueError(f'unknown message: {args.message_id}')
+            output = {'message_id': args.message_id, 'tag_paths': load_paths(db, args.message_id)}
+        elif args.cmd == 'path-history':
+            from .paths import query_path_messages
+
+            for object_id in args.object_ids:
+                if db.one('SELECT id FROM object_nodes WHERE id=?', (object_id,)) is None:
+                    raise ValueError(f'unknown object: {object_id}')
+            output = {'object_ids': args.object_ids, 'start': args.start,
+                      'messages': query_path_messages(db, args.object_ids, start=args.start)}
         elif args.cmd == 'worker': output = apply_worker_decision(db,args.ticket_id,json.loads(args.decision_json))
         elif args.cmd == 'review':
             output = review_pending(db, model, args.retry_failed, concurrency=args.concurrency,

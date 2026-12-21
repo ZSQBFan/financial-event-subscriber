@@ -93,9 +93,16 @@ class ChainStoreTests(unittest.TestCase):
         self.assertTrue(chains.review_eligible(self.db, ca['tid']))
         self.assertFalse(chains.review_eligible(self.db, cb['tid']))
         with self.db.transaction() as conn:
-            conn.execute("UPDATE tickets SET status='failed',decision_json='{}' WHERE id=?", (ca['tid'],))
+            conn.execute("UPDATE tickets SET status='running' WHERE id=?", (ca['tid'],))
         self.assertFalse(chains.review_eligible(self.db, cb['tid']))
         with self.db.transaction() as conn:
+            conn.execute("UPDATE tickets SET status='failed',decision_json='{}' WHERE id=?", (ca['tid'],))
+        self.assertTrue(chains.review_eligible(self.db, cb['tid']))
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE proposal_routes SET state='failed' WHERE tid=?", (ca['tid'],))
+        self.assertFalse(chains.review_eligible(self.db, cb['tid']))
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE proposal_routes SET state='routed' WHERE tid=?", (ca['tid'],))
             conn.execute("UPDATE tickets SET status='completed' WHERE id=?", (ca['tid'],))
         self.assertTrue(chains.review_eligible(self.db, cb['tid']))
 

@@ -16,6 +16,7 @@ from demo_superagent1.model import ModelAdapter, ModelResult
 from demo_superagent1.tests.chain_acceptance_fixture import (
     ChainAcceptanceFixture, ChainAcceptanceModel, message, proposal,
 )
+from demo_superagent1.tests.citation_fixture import fixture_citation, mock_fetch_trace
 
 
 class InterruptedAfterRead(BaseException):
@@ -202,10 +203,11 @@ class ChainWireRecoveryTests(unittest.TestCase):
                 name = first['ticket']['proposed_name']
                 payload = {'decision': 'approve', 'kind': 'object', 'tag_name': name, 'aliases': [],
                            'one_liner': name, 'scope_hint': name, 'research_body': name + ' research',
-                           'external_citations': [{'source_url': 'https://fixture.invalid/ref', 'quote': name}]}
+                           'external_citations': [fixture_citation('chain-wire', name)]}
             return {'choices': [{'message': {'content': json.dumps(payload)}}]}, None, None
 
         self.enterContext(patch.object(model, '_request_once', side_effect=respond))
+        self.enterContext(mock_fetch_trace())
 
         def drain(db):
             return run_pipeline(db, model, lambda p: sqlite_delivery(sink, p), poll_interval=.005)

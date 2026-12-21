@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from ..citation_audit import store_citations
+from ..citation_audit import external_citation_errors, store_citations
 from ..db import Database, now, stable_id
 from ..object_tagging import valid_quote
 from ..quotes import find_quote
@@ -12,6 +12,7 @@ from ..output_repair import MISSING, describe_value, legacy_pointer, pointer, wo
 from .handoff import refresh_handoff
 from .ledger import _json, set_stage
 from .tickets import ticket_detail
+from .path_review import apply_path_review, validate_path_review
 
 KINDS = {'entity', 'theme', 'asset'}
 
@@ -32,20 +33,27 @@ def _complete_materials(value) -> list[dict]:
 
 
 def _missing_materials(value) -> list[str]:
+    if isinstance(value, list) and not value:
+        return []
     if _complete_materials(value):
         return []
     return [f'external_citations[{i}].{key}' for i, row in enumerate(_material_rows(value) or [{}])
             for key in ('quote', 'source_url') if key not in row]
 
 
-def _merge_materials(original: dict, supplement: dict) -> dict:
-    combined = _material_rows(original.get('external_citations'))
+def _merge_materials(original: dict, supplement: dict, *, research=None) -> dict:
+    combined = [row for row in _material_rows(original.get('external_citations'))
+                if ('source_url' in row or 'quote' in row)
+                and (research is None or not external_citation_errors([row], research))]
     for row in _complete_materials(supplement.get('external_citations')):
-        same_url = [i for i, prior in enumerate(combined) if prior.get('source_url') == row['source_url']]
-        if any(combined[i].get('quote') == row['quote'] for i in same_url):
+        if any(prior.get('source_url') == row['source_url'] and prior.get('quote') == row['quote']
+               for prior in combined):
             continue
-        if len(same_url) == 1 and 'quote' not in combined[same_url[0]]:
-            i = same_url[0]
+        incomplete = [i for i, prior in enumerate(combined)
+                      if ('quote' not in prior and prior['source_url'] == row['source_url'])
+                      or ('source_url' not in prior and prior['quote'] == row['quote'])]
+        if len(incomplete) == 1:
+            i = incomplete[0]
             combined[i] = {**combined[i], **row}
         else:
             combined.append(row)
@@ -55,18 +63,21 @@ def _merge_materials(original: dict, supplement: dict) -> dict:
     return revised
 
 
-class MissingMaterials(ValueError):
-    def __init__(self, fields):
-        self.fields = fields
-        super().__init__('缺少同一组外引中的资料片段或来源：' + '、'.join(fields))
-
-
 class WorkerFormatError(ValueError):
     """Shape errors eligible for bounded model repair."""
 
     def __init__(self, message: str, feedback=None):
         super().__init__(message)
         self.feedback = feedback or {'': message}
+
+
+class MissingMaterials(WorkerFormatError):
+    def __init__(self, fields, feedback=None):
+        self.fields = fields
+        message = '缺少同一组外引中的资料片段或来源：' + '、'.join(fields)
+        if feedback is None:
+            feedback = {legacy_pointer(field): message for field in fields}
+        super().__init__(message, feedback)
 
 
 class WorkerRewriteRequired(WorkerFormatError):
@@ -119,7 +130,8 @@ def _worker_action(db: Database, ticket, decision: dict, *, live: bool, multiple
     return action, target, existing, required
 
 
-def validate_worker_decision(db: Database, ticket, decision, *, live: bool = False, evidence=None, normalize=False):
+def validate_worker_decision(db: Database, ticket, decision, *, live: bool = False, evidence=None, normalize=False,
+                             research=()):
     errors = {}
 
     def fail(path, message):
@@ -127,7 +139,8 @@ def validate_worker_decision(db: Database, ticket, decision, *, live: bool = Fal
 
     def raise_errors():
         raise WorkerFormatError('；'.join(errors.values()),
-                                {legacy_pointer(path): reason for path, reason in errors.items()})
+                                {path if path.startswith('/') else legacy_pointer(path): reason
+                                 for path, reason in errors.items()})
 
     def expect(field, value, description, ok):
         if ok:
@@ -172,16 +185,83 @@ def validate_worker_decision(db: Database, ticket, decision, *, live: bool = Fal
     expect('decision', dtype, 'approve、approve_with_changes 或 reject',
            dtype in ('approve', 'approve_with_changes', 'reject'))
     evidence = ticket_detail(db, ticket['id'])['evidence'] if evidence is None else evidence
+    if ticket['kind'] == 'object':
+        from .edge_review import edge_errors
+        errors.update(validate_path_review(db, evidence, decision, normalize=normalize))
+        errors.update(edge_errors(decision))
     messages = {row['message_id']: row['message'] for row in evidence}
     message_ids = set(messages)
     action, target, existing, required = _worker_action(db, ticket, decision, live=live,
-                                                         multiple_messages=len(message_ids) > 1)
+                                                          multiple_messages=len(message_ids) > 1)
+    missing_material_fields = None
+    materials = decision.get('external_citations', [])
+    # A nonempty citation claim requests outside support; empty lists are valid
+    # when the message and catalog already support the decision.
+    if live and ('external_citations' in decision or materials):
+        citation_errors = external_citation_errors(materials, research)
+        if citation_errors:
+            fields = []
+            for path in citation_errors:
+                parts = path.split('/')
+                fields.append(f'external_citations[{parts[2]}].{parts[3]}' if len(parts) == 4
+                              else 'external_citations')
+            missing_material_fields = fields
+        errors.update(citation_errors)
+    if live and ticket['kind'] == 'object' and isinstance(target, str):
+        placement = decision.get('placement')
+        parents = placement.get('parent_ids') if isinstance(placement, dict) else None
+        if existing and isinstance(parents, list):
+            node = db.one('SELECT id FROM object_nodes WHERE tag_name=?', (target,))
+            if node and node[0] in parents:
+                fail('/placement/parent_ids', f'末端已复用 {target!r}（{node[0]}），不能作为自己的父级。'
+                     '无需改变归属时请省略 placement，保留原有全部父级。')
+            moves = placement.get('reparent')
+            if node and isinstance(moves, list):
+                for i, move in enumerate(moves):
+                    if isinstance(move, dict) and move.get('child_id') == node[0]:
+                        fail(f'/placement/reparent/{i}/child_id',
+                             f'末端 {target!r} 已用 parent_ids 设置父级。请只保留一种操作，'
+                             '用 parent_ids 列出所有有效父级，或仅用 reparent 增删指定边。')
+        if isinstance(placement, dict) and isinstance(placement.get('new_nodes'), list):
+            for i, row in enumerate(placement['new_nodes']):
+                if (isinstance(row, dict) and isinstance(row.get('name'), str)
+                        and row['name'].strip().casefold() == target.strip().casefold()):
+                    fail(f'/placement/new_nodes/{i}', f'末端 {target!r} 已由顶层判决声明，请删除重复目录项；'
+                         '将其有效父级迁入 placement.parent_ids，审核边的 child_id 使用 target。')
+        if action == 'merge' and not existing:
+            obj = db.one('SELECT tag_name FROM object_nodes WHERE id=?', (target,))
+            if obj:
+                fail('/merge_to_existing', f'需要规范名而非 ID，请核对是否应填写 {obj[0]!r}。')
+        prefix_rows = decision.get('path_review')
+        for i, row in enumerate(prefix_rows if isinstance(prefix_rows, list) else []):
+            if not isinstance(row, dict) or row.get('action') == 'reject':
+                continue
+            if row.get('action') == 'reuse' and isinstance(row.get('object_id'), str):
+                obj = db.one('SELECT tag_name FROM object_nodes WHERE id=?', (row['object_id'],))
+                prefix = obj[0] if obj else None
+            else:
+                prefix = row.get('name')
+            if isinstance(prefix, str) and prefix.strip().casefold() == target.strip().casefold():
+                fail(f'/path_review/{i}/action', '前缀与末端指向同一对象。主判决仅审核末端，分别判断上级，若重复则驳回重复前缀。')
     for field in ('research_body', 'tag_name', 'merge_to_existing', 'one_liner', 'scope_hint'):
         if field in decision or field in required:
             text(decision, field, field)
+    if ticket['kind'] == 'object' and dtype != 'approve_with_changes' and (
+            decision.get('change') is not None or decision.get('merge_to_existing') is not None):
+        fail('/change', f'判决 {dtype!r} 与变更指令冲突。若确需合并，请完整重答：decision="approve_with_changes"、'
+             'change="merge_to_existing"，merge_to_existing 填已有规范名，省略 tag_name。'
+             '若只批准或驳回原提案，请移除 change 与 merge_to_existing。')
     if 'change' in decision or 'change' in required:
         change = decision.get('change', MISSING)
-        expect('change', change, 'rename 或 merge_to_existing', change in ('rename', 'merge_to_existing'))
+        expect('change', change, '字符串字面量 "rename" 或 "merge_to_existing"，不是对象或 ID。'
+               '改名时顶层填 "change":"rename","tag_name":"新规范名"；合并时顶层填 '
+               '"change":"merge_to_existing","merge_to_existing":"已有规范名"', change in ('rename', 'merge_to_existing'))
+        merge = decision.get('merge_to_existing')
+        if isinstance(merge, str) and ticket['kind'] == 'object' and live and change != 'merge_to_existing':
+            node = db.one('SELECT tag_name FROM object_nodes WHERE id=?', (merge,))
+            canonical = node[0] if node else merge
+            fail('/merge_to_existing', f'合并须同时在顶层填写 change="merge_to_existing" 和 merge_to_existing={canonical!r}；'
+                 '若只是改名，移除合并字段。')
     if 'kind' in decision or 'kind' in required:
         kind = decision.get('kind', MISSING)
         valid_kind = isinstance(kind, str) and kind in (KINDS | {'object'})
@@ -258,7 +338,17 @@ def validate_worker_decision(db: Database, ticket, decision, *, live: bool = Fal
                 fail(path, f'{legacy_pointer(path)} 收到 {describe_value(quote)}。'
                      f'请从消息 {mid!r} 的标题或正文连续摘录{example}')
 
+    if errors and live and ticket['kind'] == 'object':
+        from .article_adjustments import terminal_guidance
+        for key, reason in list(errors.items()):
+            if (key in ('merge_to_existing', '/merge_to_existing', 'change', '/change')
+                    or ('前缀' in reason and '末端' in reason and '同一对象' in reason)):
+                errors[key] = reason + '。' + terminal_guidance(evidence, target, ticket['proposed_name'])
     if errors:
+        if missing_material_fields:
+            feedback = {path if path.startswith('/') else legacy_pointer(path): reason
+                        for path, reason in errors.items()}
+            raise MissingMaterials(missing_material_fields, feedback)
         raise_errors()
     return action, target, existing
 
@@ -290,7 +380,7 @@ def _object_index_decision(decision):
 
 def apply_worker_decision(db: Database, ticket_id: str, decision: dict[str, Any],
                           model_result: ModelResult | None = None, *, write_guard=None,
-                          rejection_resolution=None) -> dict[str, Any]:
+                          rejection_resolution=None, replacement_research=()) -> dict[str, Any]:
     ticket = db.one('SELECT * FROM tickets WHERE id=?',(ticket_id,))
     if not ticket: raise KeyError(ticket_id)
     from copy import deepcopy
@@ -300,8 +390,13 @@ def apply_worker_decision(db: Database, ticket_id: str, decision: dict[str, Any]
         decision = _object_index_decision(decision)
     evidence = ticket_detail(db, ticket_id)['evidence']
     live = model_result is not None and model_result.mode == 'live'
+    research = model_result.tool_calls if live else ()
     action, target, existing = validate_worker_decision(db, ticket, decision, live=live,
-                                                         evidence=evidence, normalize=True)
+                                                          evidence=evidence, normalize=True, research=research)
+    if live and ticket['kind'] == 'object' and (model_result.params or {}).get('edge_contract'):
+        from .edge_review import edge_errors
+        if issues := edge_errors(decision, require=True):
+            raise WorkerRewriteRequired('；'.join(issues.values()), issues)
     original_decision = decision
     dtype = decision['decision']
     if rejection_resolution is not None:
@@ -324,8 +419,25 @@ def apply_worker_decision(db: Database, ticket_id: str, decision: dict[str, Any]
         if resolution_action in ('existing', 'new'):
             decision = {key: value for key, value in resolution.items() if key not in ('reason', 'action')}
             decision.update(decision='approve', kind='object', aliases=[], research_body=resolution['reason'])
+            decision = _merge_materials(decision, original_decision)
+            for key in ('path_adjustments', 'edge_reviews', 'withdrawn_edges'):
+                if key in original_decision:
+                    decision[key] = original_decision[key]
+            if 'path_review' in original_decision:
+                decision['path_review'] = original_decision['path_review']
+                decision['research_body'] = original_decision['research_body'] + '\n\n' + decision['research_body']
+            if isinstance(original_decision.get('placement'), dict):
+                if 'placement' in decision:
+                    decision['placement'] = {**original_decision['placement'], **decision['placement'],
+                        'new_nodes': [*original_decision['placement'].get('new_nodes', []),
+                                      *decision['placement'].get('new_nodes', [])],
+                        'reparent': [*original_decision['placement'].get('reparent', []),
+                                     *decision['placement'].get('reparent', [])]}
+                else:
+                    decision['placement'] = original_decision['placement']
             action, target, existing = validate_worker_decision(db, ticket, decision, live=live,
-                                                                evidence=evidence, normalize=True)
+                                                                 evidence=evidence, normalize=True,
+                                                                 research=[*(research or []), *replacement_research])
             expected = 'attach' if resolution_action == 'existing' else 'new'
             if action != expected:
                 raise ValueError(f'replacement target changed before commit: {target!r}')
@@ -359,18 +471,8 @@ def apply_worker_decision(db: Database, ticket_id: str, decision: dict[str, Any]
         raise ValueError('object approval requires at least one applicable message。'
                          '/message_assessments 中至少一条须有原文依据且 applicability=applies。'
                          '若所有消息均不适用，请调整 /decision 为 reject 并说明原因')
-    placement = decision.get('placement') if is_object else None
-    if placement is not None and (action != 'new' or existing or not applicable):
-        raise ValueError(f'/placement 仅用于新建对象且至少一条消息适用，当前动作是 {action!r}。'
-                         '复用或合并对象时省略此字段')
-    changes_tag = action != 'reject' and (action != 'attach' or set(aliases) != set(existing_aliases))
-    if changes_tag and (missing := _missing_materials(decision.get('external_citations'))):
-        raise MissingMaterials(missing)
     did = stable_id('decision',ticket_id,original_decision)
     object_assessments = {row['message_id']: row for row in assessments or []} if is_object else {}
-    if is_object:
-        from ..objects import apply_placement, ensure_object
-
     with db.transaction(immediate=write_guard is not None) as c:
         if write_guard:
             write_guard()
@@ -380,13 +482,11 @@ def apply_worker_decision(db: Database, ticket_id: str, decision: dict[str, Any]
             elif set(aliases) != set(existing_aliases):
                 c.execute('UPDATE tags SET aliases_json=? WHERE name=?', (_json(aliases), target))
         c.execute('INSERT INTO worker_decisions VALUES(?,?,?,?,?,?,?,?,?,?)',(did,ticket_id,dtype,action,target if action!='reject' else None,ticket['proposed_name'],original_decision['research_body'],_json(original_decision.get('citations',[])),_json(original_decision),now()))
-        if is_object and action != 'reject':
-            object_id = ensure_object(c, target)
-            if placement is not None:
-                try:
-                    apply_placement(c, object_id, placement, did)
-                except ValueError as exc:
-                    raise ValueError(f'/placement {exc}。请核对有效目录 ID、组引用及父子关系') from exc
+        if is_object:
+            try:
+                apply_path_review(c, evidence, decision, did, target if action != 'reject' else None, applicable)
+            except ValueError as exc:
+                raise ValueError(f'{exc}。请核对逐级判决、有效目录 ID、局部引用及父子关系') from exc
         for ev in evidence:
             c.execute('UPDATE tag_proposals SET status=? WHERE id=?',('rejected' if dtype == 'reject' or ev['message_id'] not in applicable else 'approved', ev['proposal_id']))
             mid = ev['message_id']
@@ -398,9 +498,10 @@ def apply_worker_decision(db: Database, ticket_id: str, decision: dict[str, Any]
                 index = next(i for i, row in enumerate(assessments or []) if row['message_id'] == mid)
                 raise ValueError(f'/message_assessments/{index}/quote 收到 {describe_value(quote)}。'
                                  f'请从消息 {mid!r} 标题或正文原样复制引文，或省略以沿用有效原引文')
-            c.execute('INSERT OR IGNORE INTO message_tags VALUES(?,?,?,?,?,?,?)',
-                      (mid,target,'worker',decision['research_body'],quote,ev['proposal_id'],did))
-        store_citations(c, ticket_id, external)
+            if not is_object:
+                c.execute('INSERT OR IGNORE INTO message_tags VALUES(?,?,?,?,?,?,?)',
+                          (mid,target,'worker',decision['research_body'],quote,ev['proposal_id'],did))
+        store_citations(c, ticket_id, external, verified=live)
         if ticket['group_id'] and external:
             c.execute("""UPDATE ticket_groups SET research_body=?,research_decision_id=?
                          WHERE id=? AND research_decision_id IS NULL""",

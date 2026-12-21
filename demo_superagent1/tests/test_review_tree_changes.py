@@ -3,9 +3,10 @@ import json
 from unittest.mock import patch
 
 from demo_superagent1.flow.review import ReviewCoordinator
-from demo_superagent1.model import ModelAdapter, ModelResult
+from demo_superagent1.model import ModelAdapter
 from demo_superagent1.objects import apply_placement, ensure_object, query_messages
 from demo_superagent1.tests.review_tree_fixture import TreeCase
+from demo_superagent1.tests.citation_fixture import fixture_citation, live_review_result
 
 
 class ReviewTreeChanges(TreeCase):
@@ -19,9 +20,9 @@ class ReviewTreeChanges(TreeCase):
             'decision': 'approve', 'kind': 'object', 'tag_name': name, 'aliases': [],
             'one_liner': name, 'scope_hint': name, 'research_body': 'New component',
             'placement': {'parent_ids': [self.ids[parent]]},
-            'external_citations': [{'source_url': 'https://example.test/device', 'quote': name}],
+            'external_citations': [fixture_citation('device', name)],
         }
-        response = ModelResult(self.approval, 'live', 'fixture', '', 0)
+        response = live_review_result(self.approval, 'live', 'fixture', '', 0)
         with patch.object(self.model, 'request', return_value=response) as initial:
             self.review = self.coordinator.prepare_serial(self.claim)
         initial.assert_called_once()
@@ -39,7 +40,7 @@ class ReviewTreeChanges(TreeCase):
         reply = {'action': 'keep', 'reason': 'No change to the proposed scope'}
         if revision:
             reply = {'action': 'revise', 'reason': 'Resolve collision', 'decision': revision}
-        response = ModelResult(reply, 'live', 'fixture', '', 0)
+        response = live_review_result(reply, 'live', 'fixture', '', 0)
         with patch.object(self.model, 'request', side_effect=[response]) as followup:
             result = self.coordinator.commit(self.claim, self.review)
         self.assertEqual(result['conflicts'], expected, result)

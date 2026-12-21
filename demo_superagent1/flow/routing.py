@@ -36,14 +36,15 @@ def current_route_claim():
     return _route_claim_token.get()
 
 
-def _model_call(method, *args, previous_result=None, **kwargs):
+def _model_call(method, *args, previous_result=None, optional_kwargs=None, **kwargs):
     """Keep pre-conversation fixture adapters usable without swallowing call errors."""
     target = getattr(method, 'side_effect', None)
     target = target if callable(target) else method
-    parameters = inspect.signature(target).parameters.values()
-    if any(parameter.name == 'previous_result' or parameter.kind == parameter.VAR_KEYWORD
-           for parameter in parameters):
-        kwargs['previous_result'] = previous_result
+    parameters = inspect.signature(target).parameters
+    accepts_all = any(p.kind == p.VAR_KEYWORD for p in parameters.values())
+    for key, value in {**(optional_kwargs or {}), 'previous_result': previous_result}.items():
+        if accepts_all or key in parameters:
+            kwargs[key] = value
     return partial(method, *args, **kwargs)
 
 
@@ -51,12 +52,32 @@ def _scope(value):
     return ' '.join((value or '').split()).casefold()
 
 
-def _relation_action(item, name, scope_hint, same_message):
+def _relation_action(item, name, scope_hint, same_message, other_path=None):
     """Use the same name/scope rule for previews and transactional validation."""
     if (_scope(item['name']) != _scope(name) or
             _scope(item.get('scope_hint')) != _scope(scope_hint)):
         return 'group'
-    return None if same_message else 'attach'
+    if same_message:
+        source_path_id = (item.get('path') or {}).get('path_id')
+        target_path_id = (other_path or {}).get('path_id')
+        return 'group' if source_path_id and target_path_id and source_path_id != target_path_id else None
+    return 'attach'
+
+
+def _path_context(item, proposal):
+    """Expose overlap for research coordination without asserting directory edges."""
+    source_nodes = (item.get('path') or {}).get('nodes', [])
+    target_path = proposal.get('path')
+    shared = []
+    for node in (target_path or {}).get('nodes', []):
+        for source in source_nodes:
+            same_id = node.get('object_id') and node.get('object_id') == source.get('object_id')
+            same_name = _scope(node.get('name')) and _scope(node.get('name')) == _scope(source.get('name'))
+            if same_id or same_name:
+                shared.append({**{key: node[key] for key in ('object_id', 'name', 'scope_hint') if key in node},
+                               'scope_conflict': _scope(node.get('scope_hint')) != _scope(source.get('scope_hint'))})
+                break
+    return {'path': target_path, 'path_context': {'shared_nodes': shared}} if target_path else {}
 
 
 def _parent_summary(objects, parent_ids, source, status):
@@ -120,7 +141,8 @@ def _ticket_candidates(db, mid, item, days, *, objects=None):
         fields = ('decision', 'tag_name', 'merge_to_existing')
         row['decision_summary'] = {key: decision.get(key) for key in fields} if decision else None
         chain = pool_by_id.get(row['id'])
-        action = _relation_action(item, row['proposed_name'], row['scope_hint'], row['same_message'])
+        action = _relation_action(item, row['proposed_name'], row['scope_hint'], row['same_message'], proposal.get('path'))
+        row.update(_path_context(item, proposal))
         if action and (not chain or chain['eligible']):
             actions[action].append(row['id'])
         if chain:
@@ -137,7 +159,7 @@ def _ticket_candidates(db, mid, item, days, *, objects=None):
         proposal = chain['item']
         if proposal.get('kind') != item['kind']:
             continue
-        action = _relation_action(item, proposal['name'], proposal.get('scope_hint'), chain['mid'] == mid)
+        action = _relation_action(item, proposal['name'], proposal.get('scope_hint'), chain['mid'] == mid, proposal.get('path'))
         if action and chain['state'] == 'routing' and chain['eligible']:
             actions[action].append(tid)
         row = {
@@ -147,6 +169,7 @@ def _ticket_candidates(db, mid, item, days, *, objects=None):
             'decision_summary': None, 'parent_context': _suggested_parents(proposal, objects)
             if objects is not None else None,
             **_chain_fields(chain, positions, action),
+            **_path_context(item, proposal),
         }
         candidates[tid] = row
     return candidates, actions
@@ -254,7 +277,9 @@ def _route_proposal(db: Database, mid: str, message: dict, item: dict, model: Mo
         repair = request.metadata() if request is not None else None
         step = session.advance(response=plan)
         previous_result = plan
-        model_run = record_model(db, f'proposal-plan:{mid}:{item["name"]}:{attempt}', plan, repair=repair)
+        path_id = (item.get('path') or {}).get('path_id')
+        role = f'proposal-plan:{mid}:{item["name"]}' + (f':{path_id}' if path_id else '')
+        model_run = record_model(db, f'{role}:{attempt}', plan, repair=repair)
         if step.status == 'failed':
             if step.failure_kind == 'budget':
                 raise RouteError(f'{step.error}。{choice_hint}', 'routing_semantic')

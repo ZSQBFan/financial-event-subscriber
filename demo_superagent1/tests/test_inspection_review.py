@@ -3,7 +3,8 @@ import json
 from unittest.mock import patch
 
 from demo_superagent1.flow.review import ReviewCoordinator
-from demo_superagent1.model import ModelAdapter, ModelResult
+from demo_superagent1.model import ModelAdapter
+from demo_superagent1.tests.citation_fixture import fixture_citation, live_review_result
 from demo_superagent1.tests.review_tree_fixture import TreeCase
 
 
@@ -17,7 +18,7 @@ class InspectionReview(TreeCase):
         return {'decision': 'approve', 'kind': 'object', 'tag_name': name, 'aliases': [],
                 'one_liner': name + ' definition', 'scope_hint': name + ' scope',
                 'research_body': name + ' research',
-                'external_citations': [{'source_url': 'https://example.test/source', 'quote': name}]}
+                'external_citations': [fixture_citation('source', name)]}
 
     def test_late_linked_outcome_is_reviewed_even_across_unrelated_roots(self):
         first = self.propose('one', 'Alpha compute', 'NVIDIA')
@@ -31,7 +32,7 @@ class InspectionReview(TreeCase):
             contexts.append(context)
             payload = ({'action': 'keep', 'reason': 'Related but different concepts.'}
                        if 'changes' in context else self.approve(context['ticket']['proposed_name']))
-            return ModelResult(payload, 'live', 'fixture', prompt, 0)
+            return live_review_result(payload, 'live', 'fixture', prompt, 0)
 
         with patch.object(model, 'request', side_effect=reply):
             claims = [coordinator.claim(ticket) for ticket in (first, second)]
@@ -67,7 +68,7 @@ class InspectionReview(TreeCase):
                        self.approve(context['ticket']['proposed_name']))
             if same_tree and 'changes' not in context and context['ticket']['id'] == first['id']:
                 payload['placement'] = {'parent_ids': [self.ids['NVIDIA']]}
-            return ModelResult(payload, 'live', 'fixture', prompt, 0)
+            return live_review_result(payload, 'live', 'fixture', prompt, 0)
 
         with patch.object(model, 'request', side_effect=reply):
             claim = coordinator.claim(second)
@@ -95,10 +96,10 @@ class InspectionReview(TreeCase):
         coordinator = ReviewCoordinator(self.db, model)
         valid = self.approve('Alpha compute')
         invalid = {**valid, 'tag_name': ['bad name']}
-        with patch.object(model, 'review', return_value=ModelResult(invalid, 'live', 'fixture', '', 0)):
+        with patch.object(model, 'review', return_value=live_review_result(invalid, 'live', 'fixture', '', 0)):
             claim = coordinator.claim(ticket)
             prepared = coordinator.prepare_serial(claim)
-        fixed = ModelResult(valid, 'live', 'fixture', '', 0)
+        fixed = live_review_result(valid, 'live', 'fixture', '', 0)
         with patch.object(model, 'repair_review', return_value=fixed) as repair:
             result = coordinator.commit(claim, prepared)
         self.assertEqual(result['action'], 'new')
@@ -108,10 +109,10 @@ class InspectionReview(TreeCase):
         ticket = self.propose('one', 'Alpha compute')
         model = ModelAdapter('live')
         coordinator = ReviewCoordinator(self.db, model)
-        with patch.object(model, 'review', return_value=ModelResult(['bad decision'], 'live', 'fixture', '', 0)):
+        with patch.object(model, 'review', return_value=live_review_result(['bad decision'], 'live', 'fixture', '', 0)):
             claim = coordinator.claim(ticket)
             prepared = coordinator.prepare_serial(claim)
-        fixed = ModelResult(self.approve('Alpha compute'), 'live', 'fixture', '', 0)
+        fixed = live_review_result(self.approve('Alpha compute'), 'live', 'fixture', '', 0)
         with patch.object(model, 'repair_review', return_value=fixed) as repair:
             result = coordinator.commit(claim, prepared)
         self.assertEqual(result['action'], 'new')
@@ -147,7 +148,7 @@ class InspectionReview(TreeCase):
                     coordinator.commit(other, coordinator.prepare_serial(other))
                     payload = {'action': 'new', 'tag_name': 'Compute family', 'one_liner': 'Compute family',
                                'scope_hint': 'Compute family scope', 'reason': 'Broader sustainable object.',
-                               'external_citations': [{'source_url': 'https://example.test/compute', 'quote': 'Compute'}],
+                               'external_citations': [fixture_citation('compute', 'Compute')],
                                'message_assessments': [{'message_id': 'two', 'quote': 'Rejected memo',
                                                         'applicability': 'applies', 'reason': 'Supported.'}]}
             elif context['ticket']['id'] == first['id']:
@@ -155,7 +156,7 @@ class InspectionReview(TreeCase):
             else:
                 phases.append('reject')
                 payload = {'decision': 'reject', 'research_body': 'Memo is not an object.'}
-            return ModelResult(payload, 'live', 'fixture', prompt, 0)
+            return live_review_result(payload, 'live', 'fixture', prompt, 0)
 
         with patch.object(model, 'request', side_effect=reply):
             outcome = coordinator.commit(claim, coordinator.prepare_serial(claim))
@@ -180,7 +181,7 @@ class InspectionReview(TreeCase):
 
         def reply(prompt, context, **kwargs):
             contexts.append(context)
-            return ModelResult(self.approve('Beta thermal'), 'live', 'fixture', prompt, 0)
+            return live_review_result(self.approve('Beta thermal'), 'live', 'fixture', prompt, 0)
 
         with patch.object(model, 'request', side_effect=reply):
             claim = coordinator.claim(second)
@@ -203,7 +204,7 @@ class InspectionReview(TreeCase):
             contexts.append(context)
             payload = ({'action': 'keep', 'reason': 'Different scopes.'} if 'changes' in context else
                        self.approve('Nuclear' if context['ticket']['id'] == first['id'] else 'Beta compute'))
-            return ModelResult(payload, 'live', 'fixture', prompt, 0)
+            return live_review_result(payload, 'live', 'fixture', prompt, 0)
 
         with patch.object(model, 'request', side_effect=reply):
             claims = [coordinator.claim(ticket) for ticket in (first, second)]
@@ -227,7 +228,7 @@ class InspectionReview(TreeCase):
             contexts.append(context)
             payload = ({'action': 'keep', 'reason': 'Different scopes.'} if 'changes' in context else
                        self.approve(context['ticket']['proposed_name']))
-            return ModelResult(payload, 'live', 'fixture', prompt, 0)
+            return live_review_result(payload, 'live', 'fixture', prompt, 0)
 
         with patch.object(model, 'request', side_effect=reply):
             claims = [coordinator.claim(ticket) for ticket in (first, second)]
@@ -265,13 +266,13 @@ class InspectionReview(TreeCase):
                     coordinator.commit(other, coordinator.prepare_serial(other))
                     payload = {'action': 'new', 'tag_name': 'Compute family', 'one_liner': 'Compute',
                                'scope_hint': 'Compute scope', 'reason': 'Broader object.',
-                               'external_citations': [{'source_url': 'https://example.test/compute', 'quote': 'Compute'}],
+                               'external_citations': [fixture_citation('compute', 'Compute')],
                                'message_assessments': assessments}
             elif context['ticket']['id'] == first['id']:
                 payload = self.approve('Alpha compute')
             else:
                 payload = {'decision': 'reject', 'research_body': 'Memo is not an object.'}
-            return ModelResult(payload, 'live', 'fixture', prompt, 0)
+            return live_review_result(payload, 'live', 'fixture', prompt, 0)
 
         with patch.object(model, 'request', side_effect=reply):
             claim = coordinator.claim(second)
@@ -301,7 +302,7 @@ class InspectionReview(TreeCase):
                 payload = {'action': 'keep', 'reason': 'These are different objects.'}
             else:
                 payload = self.approve(context['ticket']['proposed_name'])
-            return ModelResult(payload, 'live', 'fixture', prompt, 0)
+            return live_review_result(payload, 'live', 'fixture', prompt, 0)
 
         with patch.object(model, 'request', side_effect=reply):
             claim = coordinator.claim(ticket)
@@ -326,7 +327,7 @@ class InspectionReview(TreeCase):
             contexts.append(context)
             payload = ({'action': 'keep', 'reason': 'Different scopes.'} if 'changes' in context else
                        self.approve(context['ticket']['proposed_name']))
-            return ModelResult(payload, 'live', 'fixture', prompt, 0)
+            return live_review_result(payload, 'live', 'fixture', prompt, 0)
 
         with patch.object(model, 'request', side_effect=reply):
             claim = coordinator.claim(second)

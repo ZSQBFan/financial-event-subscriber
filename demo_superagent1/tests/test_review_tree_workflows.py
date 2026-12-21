@@ -8,6 +8,7 @@ from demo_superagent1.flow.review_changes import catalog_lookup
 from demo_superagent1.model import ModelAdapter, ModelResult
 from demo_superagent1.objects import load_object_index, query_messages
 from demo_superagent1.prompts import load_prompt
+from demo_superagent1.tests.citation_fixture import fixture_citation, live_review_result
 from demo_superagent1.tests.review_tree_fixture import TreeCase
 
 
@@ -30,8 +31,8 @@ class ReviewTreeWorkflows(TreeCase):
             decision = {'decision': 'approve', 'kind': 'object', 'tag_name': name, 'aliases': [],
                         'one_liner': name, 'scope_hint': name, 'research_body': f'Research for {name}',
                         'placement': {'parent_ids': context['evidence'][0]['candidate']['suggested_parent_ids']},
-                        'external_citations': [{'source_url': 'https://example.test/rack', 'quote': name}]}
-            return ModelResult(decision, 'live', 'fixture', prompt, 0)
+                        'external_citations': [fixture_citation('rack', name)]}
+            return live_review_result(decision, 'live', 'fixture', prompt, 0)
 
         with patch.object(model, 'request', side_effect=reply):
             claim = reviewer.claim(first)

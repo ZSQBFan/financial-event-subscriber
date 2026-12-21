@@ -21,4 +21,4 @@ WORKER_FIELDS = frozenset({
 
 
 def worker_fields(kind):
-    return sorted(WORKER_FIELDS | ({'placement', 'used_root_ids'} if kind == 'object' else set()))
+    return sorted(WORKER_FIELDS | ({'placement', 'used_root_ids', 'path_review', 'path_adjustments', 'edge_reviews', 'withdrawn_edges'} if kind == 'object' else set()))

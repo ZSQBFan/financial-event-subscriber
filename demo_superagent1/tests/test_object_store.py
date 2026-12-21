@@ -73,6 +73,7 @@ class ObjectStoreTest(unittest.TestCase):
             change = {
                 'parent_ids': ['new:group'],
                 'new_nodes': [{'ref': 'new:group', 'name': 'Data center chips', 'scope_hint': 'Data center silicon',
+                               'one_liner': 'Data center chip products',
                                'parent_ids': [root]}],
                 'reparent': [{'child_id': old, 'remove_parent_ids': [root], 'add_parent_ids': ['new:group']}],
             }
@@ -80,7 +81,7 @@ class ObjectStoreTest(unittest.TestCase):
             objects.apply_placement(conn, new, change, 'regroup-review')
             index = {obj['name']: obj for obj in objects.load_object_index(db)}
             group = index['Data center chips']
-            self.assertFalse(group['assignable'])
+            self.assertTrue(group['assignable'])
             self.assertTrue(group['has_children'])
             self.assertEqual(group['parents'], [root])
             self.assertEqual(index['Old product']['id'], old)
@@ -105,13 +106,71 @@ class ObjectStoreTest(unittest.TestCase):
             baseline = objects.load_object_index(db)
             for parent, reason in ((child, 'cycle'), ('missing', 'Unknown object')):
                 change = {'parent_ids': ['new:group'], 'new_nodes': [
-                    {'ref': 'new:group', 'name': 'Transient group', 'parent_ids': [parent]},
+                    {'ref': 'new:group', 'name': 'Transient group', 'scope_hint': 'Scope',
+                     'one_liner': 'Description', 'parent_ids': [parent]},
                 ]}
                 with self.assertRaisesRegex(ValueError, reason):
                     objects.apply_placement(conn, root, change, 'failed-review')
                 self.assertEqual(objects.load_object_index(db), baseline)
             objects.apply_placement(conn, child, {'parent_ids': []}, 'root-review')
             self.assertFalse(next(obj for obj in objects.load_object_index(db) if obj['id'] == root)['has_children'])
+
+    def test_directory_only_parent_and_local_child_refs_are_formal_objects(self):
+        from demo_superagent1 import objects
+
+        db = Database(':memory:')
+        self.addCleanup(db.close)
+        with db.transaction() as conn:
+            add_tag(conn, 'Existing leaf')
+            leaf = objects.ensure_object(conn, 'Existing leaf')
+            refs = objects.apply_placement(conn, leaf, {'new_nodes': [
+                {'ref': 'new:root', 'name': 'Root', 'one_liner': 'Root products', 'scope_hint': 'Root scope'},
+                {'ref': 'new:middle', 'name': 'Middle', 'one_liner': 'Middle products', 'scope_hint': 'Middle scope'},
+            ], 'reparent': [
+                {'child_id': 'new:middle', 'add_parent_ids': ['new:root']},
+                {'child_id': 'new:leaf', 'add_parent_ids': ['new:middle']},
+            ]}, 'review', refs={'new:leaf': leaf})
+            index = {obj['name']: obj for obj in objects.load_object_index(db)}
+            self.assertEqual(index['Existing leaf']['id'], leaf)
+            self.assertEqual(index['Existing leaf']['parents'], [refs['new:middle']])
+            self.assertEqual(index['Middle']['parents'], [refs['new:root']])
+            self.assertTrue(all(obj['assignable'] for obj in index.values()))
+            self.assertEqual(db.all('SELECT * FROM message_tags'), [])
+            self.assertEqual(objects.ensure_object(conn, 'Root'), refs['new:root'])
+            self.assertEqual(db.one("SELECT kind FROM tags WHERE name='Middle'")[0], 'object')
+
+    def test_conflicting_new_parent_rolls_back_all_formal_tag_metadata(self):
+        from demo_superagent1 import objects
+
+        db = Database(':memory:')
+        self.addCleanup(db.close)
+        with db.transaction() as conn:
+            add_tag(conn, 'Existing leaf')
+            leaf = objects.ensure_object(conn, 'Existing leaf')
+            baseline = objects.load_object_index(db)
+            for name in ('Alias', 'existing LEAF'):
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'Conflicting'):
+                    objects.apply_placement(conn, leaf, {'new_nodes': [
+                        {'ref': 'new:first', 'name': 'Transient', 'one_liner': 'Description', 'scope_hint': 'Scope'},
+                        {'ref': 'new:conflict', 'name': name, 'one_liner': 'Description', 'scope_hint': 'Scope'},
+                    ]}, 'review')
+                self.assertEqual(objects.load_object_index(db), baseline)
+                self.assertIsNone(db.one("SELECT 1 FROM tags WHERE name='Transient'"))
+
+    def test_empty_local_ref_suffix_is_rejected_without_creating_tags(self):
+        from demo_superagent1 import objects
+
+        db = Database(':memory:')
+        self.addCleanup(db.close)
+        with db.transaction() as conn:
+            add_tag(conn, 'Leaf')
+            leaf = objects.ensure_object(conn, 'Leaf')
+            for ref in ('new:', 'new:  '):
+                with self.subTest(ref=ref), self.assertRaises(ValueError):
+                    objects.apply_placement(conn, leaf, {'new_nodes': [
+                        {'ref': ref, 'name': 'Transient', 'one_liner': 'Description', 'scope_hint': 'Scope'},
+                    ]}, 'review')
+                self.assertIsNone(db.one("SELECT 1 FROM tags WHERE name='Transient'"))
 
     def test_existing_observation_rows_survive_reopen(self):
         from demo_superagent1 import objects

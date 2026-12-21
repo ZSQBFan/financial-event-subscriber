@@ -18,7 +18,7 @@ from demo_superagent1.config import (DEFAULT_MANIFEST, DEFAULT_MESSAGES, MODEL_S
 from demo_superagent1.db import Database
 from demo_superagent1.durable_pipeline import enqueue, run_pipeline, sqlite_delivery
 from demo_superagent1.model import ModelAdapter
-from demo_superagent1.objects import apply_placement, ensure_object
+from demo_superagent1.objects import apply_placement, ensure_object, load_object_index
 
 
 def normalize_message(item):
@@ -205,6 +205,15 @@ def replay(args, rows, normalized, summary):
         summary['message_statuses'] = dict(Counter(row['status'] for row in db.all('SELECT status FROM messages')))
         summary['formally_tagged'] = db.one('''SELECT count(DISTINCT mt.message_id)
             FROM message_tags mt JOIN object_nodes n ON n.tag_name=mt.tag_name''')[0]
+        paths = db.one('''SELECT count(*), coalesce(sum(node_count > 1), 0) FROM (
+            SELECT p.path_id, count(n.position) AS node_count
+            FROM message_tag_paths p LEFT JOIN message_tag_path_nodes n ON n.path_id=p.path_id
+            GROUP BY p.path_id)''')
+        objects = load_object_index(db)
+        summary.update(tag_path_count=paths[0], multi_node_tag_path_count=paths[1],
+                       isolated_object_count=sum(not obj['parents'] and not obj['has_children'] for obj in objects),
+                       intermediate_object_count=sum(bool(obj['parents']) and obj['has_children'] for obj in objects),
+                       object_edge_count=db.one('SELECT count(*) FROM object_edges')[0])
     summary['status'] = 'pipeline_errors' if failed else 'finished'
     write_summary(report, summary)
     return int(failed)

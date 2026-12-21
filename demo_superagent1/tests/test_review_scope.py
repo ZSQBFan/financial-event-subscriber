@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 from demo_superagent1.flow.review import ReviewCoordinator
 from demo_superagent1.model import ModelAdapter, ModelResult
+from demo_superagent1.tests.citation_fixture import fixture_citation, live_review_result
 from demo_superagent1.tests.review_tree_fixture import TreeCase
 from demo_superagent1.flow.worker import WorkerFormatError, validate_worker_decision
 
@@ -18,7 +19,7 @@ class ReviewScopeTests(TreeCase):
             'decision': 'approve', 'kind': 'object', 'tag_name': 'Blackwell', 'aliases': [],
             'one_liner': 'GPU', 'scope_hint': 'GPU', 'research_body': 'New GPU',
             'placement': {'parent_ids': [self.ids['NVIDIA']]},
-            'external_citations': [{'source_url': 'https://example.test/gpu', 'quote': 'GPU'}],
+            'external_citations': [fixture_citation('gpu', 'GPU')],
         }
 
         def reply(prompt, context, **kwargs):
@@ -26,7 +27,7 @@ class ReviewScopeTests(TreeCase):
             if tool:
                 self.assertIn('local_tool', kwargs)
                 tool(kwargs['local_tool'])
-            return ModelResult(self.decision, 'live', 'fixture', prompt, 0)
+            return live_review_result(self.decision, 'live', 'fixture', prompt, 0)
 
         with patch.object(self.model, 'request', side_effect=reply):
             self.review = self.coordinator.prepare_serial(self.claim)
@@ -74,7 +75,8 @@ class ReviewScopeTests(TreeCase):
         for ids in (['missing-root'], [self.ids['NVIDIA']]):
             with self.subTest(ids=ids), self.assertRaises(WorkerFormatError):
                 validate_worker_decision(self.db, self.review.snapshot.detail,
-                                         {**self.decision, 'used_root_ids': ids}, live=True)
+                                         {**self.decision, 'used_root_ids': ids}, live=True,
+                                         research=self.review.result.tool_calls)
 
     def test_malformed_placement_reaches_validation_without_guard_crash(self):
         self.prepare()
@@ -106,7 +108,7 @@ class ReviewScopeTests(TreeCase):
             conn.execute("UPDATE tags SET aliases_json=? WHERE name='Nuclear'", ('["Blackwell"]',))
         ticket = dict(self.db.one('SELECT * FROM tickets WHERE id=?', (self.claim.ticket_id,)))
         resumed = self.coordinator.claim(ticket)
-        response = ModelResult(self.decision, 'live', 'fixture', '', 0)
+        response = live_review_result(self.decision, 'live', 'fixture', '', 0)
         with patch.object(self.model, 'request', return_value=response) as requests:
             saved = self.coordinator.prepare_serial(resumed)
         self.assertIsNone(saved.checkpoint_id)
@@ -166,7 +168,7 @@ class ReviewScopeTests(TreeCase):
             else:
                 stages.append('initial')
                 payload = {'decision': 'reject', 'research_body': 'Proposal lacks an independent scope.'}
-            return ModelResult(payload, 'live', 'fixture', prompt, 0)
+            return live_review_result(payload, 'live', 'fixture', prompt, 0)
 
         with patch.object(model, 'request', side_effect=reply):
             outcome = coordinator.commit(claim, coordinator.prepare_serial(claim))

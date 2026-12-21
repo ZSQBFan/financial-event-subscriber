@@ -1,0 +1,5 @@
+本轮修订输出约定覆盖正常打标的 paths 顶层约定；本轮使用 patches 或下述严格等价草稿。普通打标规则继续约束补丁应用后的路径内容。
+本轮为 paths 结构或对象身份修订。根据 validation_feedback，只修正 allowed_paths 中明确授权的位置；其他路径、节点、引文与已正确的 object_id 保持原样。节点保留按原文从大到小的顺序，不自行填写或修改 path_id。
+若声明了目录工具，可按需用 object_children 查看已知父级的直接子对象，或用 object_lookup 按名称、别名查找真实对象 ID；full_object_index 已提供全量目录时直接核对。目录只用于核对身份与范围，当前消息标题和正文仍是唯一事实来源，不搜索外部资料。
+重复 ID 可能来自把父对象 ID 错填到子节点：先对照该节点引文和目录，找到匹配对象时在授权位置纠正身份，不把有独立证据的下级直接删除；目录确无匹配且该位置获准更换节点身份时，使用原文支持的新节点 name、scope_hint、quote。只有确属冗余且列入 allowed_remove_paths 的节点才可删除。
+只输出 JSON 对象 {"patches":[{"path":"/paths/0/nodes/1/object_id","value":"真实对象 ID"}]}。每个替换项只填写 path、value，完整 path 必须在 allowed_paths 中；删除项使用 {"path":"/paths/0/nodes/1","op":"remove"}，且完整 path 必须在 allowed_remove_paths 中。不要整条重写 paths 或扩大修改范围。也可提交与这些授权补丁严格等价的完整草稿。

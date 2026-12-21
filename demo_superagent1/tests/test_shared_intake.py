@@ -11,6 +11,19 @@ def result(payload=None, *, error=None):
 
 
 class SharedIntakeTests(unittest.TestCase):
+    def test_failed_transport_is_not_reconsidered_as_a_valid_empty_path(self):
+        from unittest.mock import patch
+        from demo_superagent1.model import ModelAdapter
+        from demo_superagent1.flow.intake import prepare_tagger
+
+        model = ModelAdapter('live')
+        with patch.object(model, 'tag', return_value=result(error='transport unavailable')), \
+                patch.object(model, 'reconsider_empty_tag') as reconsider:
+            work = prepare_tagger(model, {'id': 'failed', 'title': 'Copper'}, [])
+        self.assertEqual(len(work.attempts), 1)
+        self.assertEqual(work.attempts[0][2], ['transport unavailable'])
+        reconsider.assert_not_called()
+
     def test_malformed_response_enters_shared_regenerate_request_with_original_error(self):
         malformed = result(None, error='invalid model JSON: fixture parse error')
         repaired = result({'tags': [], 'proposals': []})

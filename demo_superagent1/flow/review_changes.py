@@ -51,21 +51,31 @@ def review_ticket(db, ticket_id):
 
 
 def inspection_targets(db, ticket_id, catalog):
-    """Resolve inspected tickets to their actual, currently usable final objects."""
+    """Resolve inspected tickets to usable terminal and approved path objects."""
     from .group_research import inspection_links
     linked = inspection_links(db, [ticket_id])[ticket_id]
-    objects = {row['name']: row for row in catalog if row['assignable']}
+    objects = {row['id']: row for row in catalog if row['assignable']}
     targets = {}
     for offset in range(0, len(linked), 400):
         ids = sorted(linked)[offset:offset + 400]
         marks = ','.join('?' for _ in ids)
-        rows = db.all(f'''SELECT d.ticket_id,d.id AS decision_id,d.action,d.tag_name,t.proposed_name
+        rows = db.all(f'''SELECT d.ticket_id,d.id AS decision_id,d.action,d.tag_name,t.proposed_name,n.id AS object_id
                          FROM worker_decisions d JOIN tickets t ON t.id=d.ticket_id
+                         JOIN object_nodes n ON n.tag_name=d.tag_name
                          WHERE t.status='completed' AND t.kind='object' AND t.id IN ({marks})
-                           AND d.action IN ('new','merge','attach') ORDER BY d.created_at,d.id''', ids)
+                           AND d.action IN ('new','merge','attach')
+                         UNION ALL
+                         SELECT d.ticket_id,d.id AS decision_id,d.action,n.tag_name,t.proposed_name,n.id AS object_id
+                         FROM worker_decisions d JOIN tickets t ON t.id=d.ticket_id
+                         JOIN message_tag_paths p ON p.decision_id=d.id
+                         JOIN message_tag_path_nodes pn ON pn.path_id=p.path_id
+                         JOIN object_nodes n ON n.id=pn.object_id
+                         WHERE t.status='completed' AND t.kind='object' AND t.id IN ({marks})
+                         ORDER BY decision_id,object_id''', [*ids, *ids])
         for row in rows:
-            if obj := objects.get(row['tag_name']):
-                targets[row['ticket_id']] = {**dict(row), 'object': dict(obj)}
+            if obj := objects.get(row['object_id']):
+                key = f"{row['ticket_id']}:{row['object_id']}"
+                targets[key] = {**dict(row), 'object': dict(obj)}
     return targets
 
 

@@ -7,10 +7,12 @@ from functools import partial
 
 from fes_shared.llm.repair import RepairSession
 
+from ..citation_audit import external_citation_errors
 from ..config import REPAIR_LIMIT
 from ..output_repair import format_error
 from ..quotes import find_quote
 from .ledger import _payload_fingerprint, _stored_worker_result, record_model
+from .review_changes import web_research
 from .worker import _missing_materials
 
 
@@ -91,7 +93,8 @@ def validate_resolution(reply, phase, messages, index, reserved_names):
         for field in ('one_liner', 'scope_hint'):
             if not _text(reply.get(field)):
                 errors[f'/{field}'] = '填写非空的定义或范围。'
-        if _missing_materials(reply.get('external_citations')):
+        citations = reply.get('external_citations', [])
+        if citations != [] and _missing_materials(citations):
             errors['/external_citations'] = '至少一条外引须同时提供资料链接与逐字引文。'
         if 'placement' in reply:
             valid_parents = {node['id'] for node in index}
@@ -105,7 +108,8 @@ def validate_resolution(reply, phase, messages, index, reserved_names):
     return errors
 
 
-def resolve_rejection(db, model, ticket, evidence, index, rejection, original_id, *, guard, resume, owner_guard=None):
+def resolve_rejection(db, model, ticket, evidence, index, rejection, original_id, *, guard, resume, owner_guard=None,
+                      research_trace=None):
     # Do not send the earlier prompts or unrelated evidence/research traces again.
     messages = {row['message_id']: row['message'] for row in evidence}
     reserved_names = {_norm(ticket['proposed_name'])}
@@ -115,9 +119,10 @@ def resolve_rejection(db, model, ticket, evidence, index, rejection, original_id
     context = {
         'ticket': {key: ticket[key] for key in ('id', 'proposed_name', 'kind')},
         'messages': [{**row['message'], 'id': row['message_id'], 'observed_tags': row.get('observed_tags', []),
-                      'proposal': {key: row.get('candidate', {}).get(key) for key in ('scope_hint', 'suggested_parent_ids')},
+                      'proposal': {key: row['candidate'][key] for key in ('scope_hint', 'suggested_parent_ids', 'path')
+                                   if key in row.get('candidate', {})},
                       'proposal_quote': row['quote']} for row in evidence],
-        'rejection': {key: rejection[key] for key in ('research_body', 'message_assessments', 'citations')
+        'rejection': {key: rejection[key] for key in ('research_body', 'message_assessments', 'citations', 'path_review')
                       if key in rejection},
         **(index.context() if hasattr(index, 'context') else {'full_tag_index': index}),
     }
@@ -125,15 +130,30 @@ def resolve_rejection(db, model, ticket, evidence, index, rejection, original_id
     def run_phase(phase, base):
         role = f'worker:{ticket["id"]}:replacement-{phase}'
         signature = _payload_fingerprint(base)
+
+        def validate(draft, calls, mode):
+            feedback = validate_resolution(draft, phase, messages, getattr(index, 'catalog', index), reserved_names)
+            if (mode == 'live' and phase == 'research' and isinstance(draft, dict) and draft.get('action') == 'new'
+                    and '/external_citations' not in feedback):
+                feedback.update(external_citation_errors(draft.get('external_citations', []), calls))
+            return feedback
+
+        def retain(calls):
+            if research_trace is not None:
+                research_trace[:] = web_research([*research_trace, *calls])
+
         saved = _stored_worker_result(db, role, original_id=original_id) if resume else None
         if saved and saved[2].get('context_fingerprint') == signature and not saved[1].error:
             previous = deepcopy(saved[1].payload)
-            if (not hasattr(index, 'restore') or index.restore(saved[2].get('catalog_reads'))) and not validate_resolution(
-                    previous, phase, messages, getattr(index, 'catalog', index), reserved_names):
+            calls = web_research(saved[1].tool_calls if saved[1].mode == 'live' else ())
+            if (not hasattr(index, 'restore') or index.restore(saved[2].get('catalog_reads'))) and not validate(
+                    previous, calls, saved[1].mode):
+                retain(calls)
                 return previous
         session = RepairSession(limit=REPAIR_LIMIT, result_key='action', full_response_only=True)
         request_context = {**base, 'validation_feedback': {}}
         previous_result = None
+        calls = []
         attempt = 1
         repair_audit = {}
         while True:
@@ -156,12 +176,15 @@ def resolve_rejection(db, model, ticket, evidence, index, rejection, original_id
                                                                 'context_fingerprint': signature, 'attempt': attempt,
                     'catalog_reads': index.metadata() if hasattr(index, 'metadata') else None})
             guard()
+            if result.mode == 'live':
+                calls = web_research([*calls, *(result.tool_calls or [])])
             step = session.advance(response=result)
             if step.status == 'validate':
                 draft = step.draft
-                feedback = validate_resolution(draft, phase, messages, getattr(index, 'catalog', index), reserved_names)
+                feedback = validate(draft, calls, result.mode)
                 step = session.advance(feedback=feedback)
                 if step.status == 'complete':
+                    retain(calls)
                     return draft
             if step.status == 'failed' and step.failure_kind == 'transport':
                 exhausted = (any(row.get('exhausted') for row in result.requests or []) or
@@ -176,6 +199,8 @@ def resolve_rejection(db, model, ticket, evidence, index, rejection, original_id
             previous_result = request.previous_result
             request_context = {**base, 'validation_feedback': request.feedback, 'repair_mode': request.mode,
                                'draft': request.draft, 'allowed_paths': request.allowed_paths}
+            if calls:
+                request_context['previous_research'] = calls
             attempt = request.attempt + 1
             repair_audit = request.metadata()
 

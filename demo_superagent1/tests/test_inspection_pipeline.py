@@ -12,6 +12,7 @@ from unittest.mock import patch
 from demo_superagent1.db import Database
 from demo_superagent1.durable_pipeline import enqueue, run_pipeline, sqlite_delivery
 from demo_superagent1.model import ModelAdapter
+from demo_superagent1.tests.citation_fixture import fixture_citation, mock_fetch_trace
 
 
 class InspectionPipelineTests(unittest.TestCase):
@@ -28,7 +29,7 @@ class InspectionPipelineTests(unittest.TestCase):
             return {'decision': 'approve', 'kind': 'object', 'tag_name': name, 'aliases': [],
                     'one_liner': name + ' definition', 'scope_hint': name + ' scope',
                     'research_body': name + ' research',
-                    'external_citations': [{'source_url': 'https://example.test/cooling', 'quote': name}]}
+                    'external_citations': [fixture_citation('cooling', name)]}
 
         def send(url, key, body, **kwargs):
             # Parse the actual wire user messages, including Router continuations.
@@ -87,7 +88,7 @@ class InspectionPipelineTests(unittest.TestCase):
                                      stage_overrides={stage: {'model': 'fixture-' + stage}
                                                       for stage in ('tagger', 'router', 'worker')})
                 with patch.dict(os.environ, {'LLM_API_KEY': 'fixture-key'}, clear=True), \
-                        patch.object(model, '_request_once', side_effect=send):
+                        patch.object(model, '_request_once', side_effect=send), mock_fetch_trace():
                     stats = run_pipeline(db, model, deliver, taggers=1, reviewers=2,
                                          batch_ordered=True, review_order='ready', poll_interval=.001)
                 self.assertEqual(stats['review_failed'], 0)

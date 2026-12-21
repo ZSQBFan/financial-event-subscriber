@@ -5,7 +5,9 @@ import json
 from typing import Any
 
 from ..db import Database, content_hash, now, stable_id
-from .ledger import _json, _payload_fingerprint, archive_session, set_stage, stage_row
+from ..paths import load_paths
+from .ledger import (_json, archive_session, handoff_payload_hash, handoff_result_fingerprint,
+                     set_stage, stage_row, validate_handoff_paths, validate_handoff_payload)
 from .tickets import _open_message_tickets, _proposal_key, _routed_evidence, ticket_review_state
 
 
@@ -25,6 +27,21 @@ def refresh_worker_handoff(db, mid):
         conn.execute('DELETE FROM handoff_refresh_queue WHERE message_id=?', (mid,))
 
 
+def _validate_message_paths(db: Database, mid: str) -> None:
+    paths = load_paths(db, mid)
+    tags = [dict(row) for row in db.all('SELECT * FROM message_tags WHERE message_id=?', (mid,))]
+    validate_handoff_paths({'tag_paths': paths, 'tags': tags})
+    message = db.one('SELECT title,body FROM messages WHERE id=?', (mid,))
+    for path in paths:
+        for node in path['nodes']:
+            current = db.one('''SELECT t.name,t.kind,t.status FROM object_nodes n
+                                JOIN tags t ON t.name=n.tag_name WHERE n.id=?''', (node['object_id'],))
+            if not current or tuple(current) != (node['name'], 'object', 'active'):
+                raise ValueError('tag path requires an active object reference')
+            if not any(node['quote'] in text for text in message):
+                raise ValueError('tag path evidence is absent from the original message')
+
+
 def _handoff_blocker(db: Database, mid: str) -> str | None:
     route = stage_row(db, mid, 'route')
     tagger = stage_row(db, mid, 'tagger')
@@ -32,7 +49,7 @@ def _handoff_blocker(db: Database, mid: str) -> str | None:
         return 'needs_review'
     proposals = json.loads(tagger['result_json']).get('proposals')
     evidence = _routed_evidence(db, mid)
-    covered = {(r['name'], r['kind'], r['quote']) for r in evidence if r['ticket_id'] is not None}
+    covered = {_proposal_key(dict(r)) for r in evidence if r['ticket_id'] is not None}
     if proposals is None or any(_proposal_key(p) not in covered for p in proposals):
         return 'needs_review'
     if any(r['ticket_id'] is None for r in evidence):
@@ -45,6 +62,10 @@ def _handoff_blocker(db: Database, mid: str) -> str | None:
         # The review failed terminally. Keep its audit record and release any approved tags.
         failed.remove('worker')
     if failed:
+        return 'needs_review'
+    try:
+        _validate_message_paths(db, mid)
+    except ValueError:
         return 'needs_review'
     return None
 
@@ -90,11 +111,12 @@ def _persist_handoff(db: Database, message: dict[str, Any]) -> dict[str, Any] | 
     input_fp = content_hash(message)
     manifest_ref = stable_id('manifest', mid)
     status = 'tagged' if tags else 'needs_review'
-    payload = {'message_id':mid,'schema_version':'1.1','manifest_ref':manifest_ref,'input_fingerprint':input_fp,
-               'tags':tags,'new_tag_proposals':proposals,'tag_attachments':attachments,'worker_decisions':decisions,
+    payload = {'message_id':mid,'schema_version':'1.2','manifest_ref':manifest_ref,'input_fingerprint':input_fp,
+               'tags':tags,'tag_paths':load_paths(db, mid),
+               'new_tag_proposals':proposals,'tag_attachments':attachments,'worker_decisions':decisions,
                'suspicions':[],'covered_evidence':evidence_ids,'covered_tag_revision':_json(sorted({t['tag_name'] for t in tags})),
                'unresolved':[],'failure_reason':None,'supersedes':None,'status':status}
-    result_fp = _payload_fingerprint(payload)
+    result_fp = handoff_result_fingerprint(payload)
     payload['result_fingerprint'] = result_fp
     delivery_status = 'ready' if tags else 'needs_review'
     if not tags:
@@ -107,11 +129,11 @@ def _persist_handoff(db: Database, message: dict[str, Any]) -> dict[str, Any] | 
             db.conn.execute('UPDATE messages SET status=? WHERE id=? AND status!=?', (status, mid, status))
             return old
     rev = previous['revision'] + 1 if previous else 1
-    payload_hash = _payload_fingerprint(payload)
-    payload['payload_hash'] = payload_hash
     payload['supersedes'] = previous['event_id'] if previous else None
-    payload['event_id'] = stable_id('event',mid,rev,payload_hash)
     payload['revision'] = rev
+    payload_hash = handoff_payload_hash(payload)
+    payload['payload_hash'] = payload_hash
+    payload['event_id'] = stable_id('event',mid,rev,payload_hash)
     db.conn.execute('''INSERT INTO handoffs(message_id,revision,event_id,payload_json,status,created_at,schema_version,manifest_ref,
                  input_fingerprint,result_fingerprint,payload_hash,covered_evidence_json,covered_tag_revision,
                  unresolved_json,failure_reason,supersedes) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
@@ -125,10 +147,23 @@ def _persist_handoff(db: Database, message: dict[str, Any]) -> dict[str, Any] | 
 
 
 def handoff_is_eligible(db, hand, payload):
-    return (hand['status'] == 'ready' and payload.get('status') == 'tagged' and bool(payload.get('tags'))
-            and payload.get('unresolved') == [] and not _handoff_blocker(db, hand['message_id'])
-            and db.one("SELECT 1 FROM message_tags mt JOIN tags t ON t.name=mt.tag_name AND t.status='active' WHERE mt.message_id=?",
-                       (hand['message_id'],)) is not None)
+    if (hand['status'] != 'ready' or payload.get('status') != 'tagged' or not payload.get('tags')
+            or payload.get('unresolved') != [] or _handoff_blocker(db, hand['message_id'])):
+        return False
+    try:
+        validate_handoff_payload(payload)
+    except ValueError:
+        return False
+    if (payload['message_id'] != hand['message_id'] or payload['event_id'] != hand['event_id']
+            or payload['revision'] != hand['revision']):
+        return False
+    if db.one('SELECT 1 FROM handoffs WHERE message_id=? AND revision>?',
+              (hand['message_id'], hand['revision'])):
+        return False
+    tags = [dict(row) for row in db.all('''SELECT mt.*,t.kind FROM message_tags mt JOIN tags t
+        ON t.name=mt.tag_name AND t.status='active' WHERE mt.message_id=? ORDER BY tag_name''',
+                                      (hand['message_id'],))]
+    return payload['tags'] == tags and payload['tag_paths'] == load_paths(db, hand['message_id'])
 
 
 def receive_handoff(db: Database, event_id: str) -> dict[str, Any]:
@@ -137,6 +172,7 @@ def receive_handoff(db: Database, event_id: str) -> dict[str, Any]:
         if not hand:
             raise KeyError(event_id)
         payload = json.loads(hand['payload_json'])
+        validate_handoff_payload(payload)
         if not handoff_is_eligible(db, hand, payload):
             raise ValueError('handoff is not ready')
         old = db.one('SELECT result FROM handoff_receipts WHERE event_id=?', (event_id,))

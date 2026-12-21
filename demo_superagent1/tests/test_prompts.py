@@ -19,6 +19,15 @@ class PromptTests(unittest.TestCase):
     def template(self, name, text):
         (self.template_dir / f'{name}.txt').write_text(text, encoding='utf-8')
 
+    def test_path_audit_has_distinct_prompt_version(self):
+        self.assertTrue(prompts.PROMPT_VERSION.startswith('tagging-paths-'), prompts.PROMPT_VERSION)
+
+    def test_rewrite_prompt_covers_excess_assessments(self):
+        text = (Path(prompts.__file__).parent / 'worker-rewrite-suffix.txt').read_text(encoding='utf-8')
+        self.assertIn('message_assessments', text)
+        self.assertIn('当前工单', text)
+        self.assertIn('完整审核 JSON', text)
+
     def test_router_and_user_prefix_reload_between_requests(self):
         routing = {'attach_candidate_ids': [], 'pending_query_results': []}
         self.template('router-prompt', '原路由说明\n')

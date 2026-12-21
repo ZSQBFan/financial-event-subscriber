@@ -6,6 +6,7 @@ import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from demo_superagent1.model import ModelAdapter, ModelResult
@@ -73,6 +74,54 @@ class RepairTransportTests(unittest.TestCase):
                 self.assertEqual(len(first.conversation['messages']), 2)
                 self.assertEqual(len(second.conversation['messages']), 4)
                 self.assertEqual(len(third.conversation['messages']), 6)
+
+    def test_adapter_option_filter_preserves_required_arguments_and_opt_in(self):
+        from demo_superagent1.flow.routing import _model_call
+        def legacy(*, draft):
+            return draft
+
+        def partial_adapter(*, draft, repair_kind, previous_result):
+            return draft, repair_kind, previous_result
+
+        args = dict(draft='original', previous_result='previous',
+                    optional_kwargs={'repair_kind': 'identity', 'allowed_remove_paths': []})
+        self.assertEqual(_model_call(legacy, **args)(), 'original')
+        self.assertEqual(_model_call(partial_adapter, **args)(), ('original', 'identity', 'previous'))
+        with self.assertRaises(TypeError):
+            _model_call(legacy, unexpected=True, **args)()
+
+    def test_parent_repair_only_reopens_current_catalogue_on_the_wire(self):
+        adapter = self.adapter('openai-chat')
+        ticket = {'kind': 'object', 'proposed_name': 'Copper'}
+        index = SimpleNamespace(context=lambda: {}, invoke=lambda *_: {})
+        for rewrite in (False, True):
+            with self.subTest(rewrite=rewrite), patch('urllib.request.urlopen', side_effect=[
+                    self.reply('openai-chat', '{}') for _ in range(3)]) as http:
+                first = adapter.request('stable', {})
+                second = adapter.repair_review(ticket, [], index, first,
+                    {'/placement/parent_ids': '请用 object_details 读取父级'}, draft={},
+                    rewrite=rewrite, previous_result=first)
+                adapter.repair_review(ticket, [], index, first, {'/kind': '格式错误'}, draft={},
+                                      previous_result=second)
+                body, plain = [json.loads(call.args[0].data) for call in http.call_args_list[1:]]
+                names = {t['function']['name'] for t in body.get('tools', [])}
+                self.assertIn('不是外部搜索', json.dumps(body['messages'][-1], ensure_ascii=False))
+                self.assertIn('object_details', names)
+                self.assertFalse(names & {'web_search', 'web_fetch', 'tag_history'})
+                self.assertNotIn('tools', plain)
+
+    def test_short_repair_does_not_register_an_unsent_full_catalogue(self):
+        adapter = self.adapter('openai-chat')
+        shown = []
+        index = SimpleNamespace(context=lambda: shown.append('full') or {},
+                                parent_context=lambda: {'suggested_parent_objects': [{'id': 'parent'}]})
+        previous = ModelResult({}, 'live', 'fixture-model', '', 0)
+        for rewrite in (False, True):
+            with self.subTest(rewrite=rewrite), patch.object(adapter, 'request') as request:
+                adapter.repair_review({'kind': 'object'}, [], index, previous, {'/kind': 'fix'},
+                                      draft={}, previous_result=previous, rewrite=rewrite)
+                self.assertEqual(shown, [])
+                self.assertEqual(request.call_args.args[1]['suggested_parent_objects'], [{'id': 'parent'}])
 
     def test_repair_entry_points_forward_previous_result(self):
         adapter = self.adapter('openai-chat')

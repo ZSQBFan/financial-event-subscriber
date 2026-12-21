@@ -8,6 +8,7 @@ from demo_superagent1.flow.intake import ingest_message
 from demo_superagent1.flow.review import review_batch
 from demo_superagent1.flow.review import ReviewCoordinator, WorkerFormatError, WorkerRewriteRequired
 from demo_superagent1.model import ModelAdapter, ModelResult
+from demo_superagent1.tests.citation_fixture import fixture_citation, live_review_result
 
 
 class SharedReviewTests(unittest.TestCase):
@@ -25,7 +26,7 @@ class SharedReviewTests(unittest.TestCase):
             'decision': 'approve', 'kind': 'object', 'aliases': [],
             'one_liner': 'Copper price spreads', 'scope_hint': 'Copper spreads',
             'research_body': 'A defined price relationship.',
-            'external_citations': [{'source_url': 'https://example.test/spread', 'quote': 'Copper spread'}],
+            'external_citations': [fixture_citation('spread', 'Copper spread')],
         }
 
     def review(self, responses):
@@ -35,7 +36,7 @@ class SharedReviewTests(unittest.TestCase):
 
     @staticmethod
     def result(payload, **kwargs):
-        return ModelResult(payload, 'live', 'fixture', '', 0, **kwargs)
+        return live_review_result(payload, 'live', 'fixture', '', 0, **kwargs)
 
     def test_regular_review_uses_shared_session_and_preserves_audit(self):
         from fes_shared.llm.repair import RepairSession

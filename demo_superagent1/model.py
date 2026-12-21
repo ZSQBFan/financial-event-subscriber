@@ -137,7 +137,8 @@ class ModelAdapter:
     def request(self, system: str, context: dict[str, Any], tools: list[dict] | None = None,
                 *, history_lookup: Callable | None = None,
                 local_tool: Callable | None = None, stage: str | None = None,
-                previous_result: ModelResult | None = None) -> ModelResult:
+                previous_result: ModelResult | None = None,
+                allow_continuation_tools: bool = False) -> ModelResult:
         prepared = self._prepared_routes.get(stage)
         if prepared is None:
             route = self._route_settings(stage)
@@ -169,8 +170,11 @@ class ModelAdapter:
                              association={name + '_id': context[name]['id'] for name in ('message', 'ticket')
                                           if isinstance(context.get(name), dict) and 'id' in context[name]})
         result = client.request(system, context, tools, history_lookup=history_lookup, local_tool=local_tool,
-                                stage=stage, previous_result=previous_result, route=route)
+                                stage=stage, previous_result=previous_result, route=route,
+                                allow_continuation_tools=allow_continuation_tools)
         result.params = result.params or {}
+        if stage == 'worker':
+            result.params['edge_contract'] = 1
         if self._audit_path:
             result.params['audit_ledger_path'] = self._audit_path
         result.params.update({'api': api, 'base_url': base, 'reasoning_effort': settings['reasoning_effort'],
@@ -278,33 +282,47 @@ class ModelAdapter:
 
     def reconsider_empty_tag(self, message, index):
         directory = DirectoryView(index)
-        feedback = {'': '上次通过校验的 tags 和 proposals 均为空。请重读标题和正文，按对象范围核对目录，再完整输出。'}
+        feedback = {'': '上次通过校验的 paths 为空。请重读标题和正文，按对象范围核对目录，再完整输出。'}
         prompt = tagger_prompt() + '\n\n' + load_prompt('tagger-reconsider-suffix')
         tools = DIRECTORY_TOOLS if self.taxonomy == 'hierarchical' else None
         return self.request(prompt, self._object_context(directory, message, feedback),
                             tools=tools, local_tool=directory.invoke, stage='tagger')
 
-    def repair_tag(self, message, index, original, feedback, *, draft, previous_result=None):
+    def repair_tag(self, message, index, original, feedback, *, draft, previous_result=None,
+                   repair_kind='fields', allowed_paths=None, allowed_remove_paths=()):
         if self.mode != 'live':
             return self.tag(message, index, list(feedback.values()))
-        prompt = tagger_prompt(include_output=draft is None) + '\n\n' + repair_prompt(draft=draft)
-        if draft is not None:
-            prompt += '\n' + load_prompt('tagger-field-repair-suffix')
-        context = self._object_context(DirectoryView(index), message, feedback)
+        directory_repair = repair_kind in ('structure', 'identity') and draft is not None
+        if directory_repair:
+            repair_instructions = load_prompt('tagger-structure-repair-suffix')
+        else:
+            repair_instructions = repair_prompt(draft=draft)
+            if draft is not None:
+                repair_instructions += '\n' + load_prompt('tagger-field-repair-suffix')
+        prompt = tagger_prompt(include_output=draft is None) + '\n\n' + repair_instructions
+        directory = DirectoryView(index)
+        context = self._object_context(directory, message, feedback)
         context.update(repair_mode='fields' if draft is not None else 'regenerate',
-                       allowed_paths=[path for path in feedback if path],
+                       allowed_paths=([path for path in feedback if path]
+                                      if allowed_paths is None else list(allowed_paths)),
                        draft=draft, original_response=original.raw if draft is None else None,
                        previous_directory_results=original.tool_calls or [])
+        if directory_repair:
+            context.update(repair_kind=repair_kind, allowed_remove_paths=list(allowed_remove_paths))
         if previous_result is not None:
             if isinstance(previous_result.conversation, dict):
-                prompt = repair_prompt(draft=draft)
-                if draft is not None:
-                    prompt += '\n' + load_prompt('tagger-field-repair-suffix')
-                context = {key: context[key] for key in (
-                    'validation_feedback', 'repair_mode', 'allowed_paths', 'draft')}
+                prompt = repair_instructions
+                keys = ('validation_feedback', 'repair_mode', 'allowed_paths', 'draft')
+                if directory_repair:
+                    keys += ('repair_kind', 'allowed_remove_paths')
+                context = {key: context[key] for key in keys}
             else:
                 # Older adapters rely on task facts supplied directly in context.
                 context.pop('original_response', None)
+        if directory_repair and self.taxonomy == 'hierarchical':
+            return self.request(prompt, context, tools=DIRECTORY_TOOLS, local_tool=directory.invoke,
+                                stage='tagger', previous_result=previous_result,
+                                allow_continuation_tools=True)
         return self.request(prompt, context, stage='tagger', previous_result=previous_result)
 
     def plan_proposal(self, proposal: dict[str, Any], message: dict[str, Any], routing: dict[str, Any],
@@ -347,7 +365,7 @@ class ModelAdapter:
                             stage='worker', previous_result=previous_result)
 
     def reconsider_review(self, ticket, evidence, continuation, history_lookup, local_tool, local_tools):
-        context = {'ticket': ticket, 'evidence': evidence, **continuation}
+        context = {'ticket': ticket, 'evidence': evidence, **continuation, **self._prefix_contract(evidence)}
         return self.request(worker_prompt(ticket) + '\n' + load_prompt('worker-reconsider-suffix'),
                             context, tools=[*web_tools.TOOL_SCHEMAS, HISTORY_TOOL, *local_tools],
                             history_lookup=history_lookup, local_tool=local_tool, stage='worker')
@@ -386,35 +404,84 @@ class ModelAdapter:
                             local_tool=getattr(index, 'invoke', None), stage='worker')
 
     @staticmethod
+    def _prefix_contract(evidence):
+        paths = [ev['candidate']['path'] for ev in evidence
+                 if isinstance(ev.get('candidate', {}).get('path'), dict)]
+        if not paths:
+            return {}
+        required = [{'path_id': path['path_id'], 'position': i, 'candidate_name': node['name']}
+                    for path in paths for i, node in enumerate(path['nodes'][:-1]) if not node.get('object_id')]
+        return {'required_path_review': required,
+                'path_review_instruction': '只为上表待解析前缀及发现明确冲突的已有前缀输出判决。'
+                '已提交有效正式 ID 和引文的前缀默认保留，不逐层重审；无须处理时省略 path_review。'
+                '末端只用顶层 decision 判定，建标定义写在顶层 one_liner 和 scope_hint。'}
+
+    @staticmethod
     def _review_context(ticket, evidence, index, feedback):
         directory = index.context() if hasattr(index, 'context') else {'full_tag_index': index}
-        return {'ticket': ticket, 'evidence': evidence, **directory, 'validation_feedback': feedback}
+        if ticket.get('kind') == 'object':
+            from .flow.reuse_context import comparison_candidates
+            visible = {row['id']: row for key in ('full_tag_index','root_objects','placement_objects')
+                       for row in directory.get(key, []) if isinstance(row, dict) and row.get('id')}
+            if candidates := comparison_candidates(evidence, visible.values()):
+                directory['title_alias_candidates'] = candidates
+        return {'ticket': ticket, 'evidence': evidence, **directory, 'validation_feedback': feedback,
+                **ModelAdapter._prefix_contract(evidence)}
 
     def repair_review(self, ticket, evidence, index, original: ModelResult, feedback, *, draft,
                        rewrite=False, previous_result=None) -> ModelResult:
+        repair_tools = (web_tools.TOOL_SCHEMAS if any(
+            path.startswith('/external_citations') for path in (feedback or {})) else None)
+        repair_local_tool = None
+        if (hasattr(index, 'invoke') and any(path.startswith('/placement/') and 'object_details' in str(message)
+                                             for path, message in (feedback or {}).items())):
+            from .flow.review_scope import CATALOG_TOOLS
+
+            repair_tools = [*(repair_tools or []), *CATALOG_TOOLS]
+            repair_local_tool = index.invoke
+
+        def submit(prompt, context):
+            if repair_local_tool is not None:
+                prompt += ('\n本轮补查本地目录不是外部搜索。先读 placement_objects；若缺少详情，请用 object_details 的 object_ids 数组传入反馈中的对象 ID，'
+                           '按返回的定义与范围复核包含关系。若原父级合理，保留该关系；不要仅为通过校验删除父级，'
+                           '也不要用文字声称已读取来代替调用。')
+            return self.request(prompt, context, tools=repair_tools, local_tool=repair_local_tool,
+                                stage='worker', previous_result=previous_result,
+                                allow_continuation_tools=bool(repair_tools))
+
+        def compact(context, keys):
+            for field in ('suggested_parent_objects', 'placement_objects'):
+                if context.get(field):
+                    keys = (*keys, field)
+            return {key: context[key] for key in keys}
+
+        # context() also records the full rows as shown. A short follow-up
+        # sends suggested parents only; don't credit the omitted catalogue.
+        if previous_result is not None and hasattr(index, 'parent_context'):
+            context = {'validation_feedback': feedback, **index.parent_context()}
+        else:
+            context = self._review_context(ticket, evidence, index, feedback)
         if rewrite:
             prompt = worker_prompt(ticket) + '\n\n' + load_prompt('worker-rewrite-suffix')
-            context = self._review_context(ticket, evidence, index, feedback)
             context.update(original_decision=draft, previous_research=original.tool_calls or [],
                            repair_mode='rewrite', allowed_fields=worker_fields(ticket['kind']))
             if self.mode == 'live':
                 if previous_result is not None:
-                    context = {key: context[key] for key in ('original_decision', 'repair_mode', 'allowed_fields', 'validation_feedback')}
-                return self.request(prompt, context, stage='worker', previous_result=previous_result)
+                    context = compact(context, ('original_decision', 'repair_mode', 'allowed_fields', 'validation_feedback'))
+                return submit(prompt, context)
             return self.review(ticket, evidence, index, feedback)
 
         prompt = worker_prompt(ticket, include_output=draft is None) + '\n\n' + repair_prompt(draft=draft)
         prompt += ' ' + load_prompt('worker-field-repair-suffix')
-        context = self._review_context(ticket, evidence, index, feedback)
         fields = [path for path in feedback if path]
         context.update(original_decision=draft if draft is not None else original.raw,
                        previous_research=original.tool_calls or [], repair_mode='fields' if draft is not None else 'regenerate',
                        repair_fields=fields, allowed_paths=fields)
         if self.mode == 'live':
             if previous_result is not None:
-                context = {key: context[key] for key in ('original_decision', 'repair_mode', 'repair_fields', 'allowed_paths', 'validation_feedback')}
+                context = compact(context, ('original_decision', 'repair_mode', 'repair_fields', 'allowed_paths', 'validation_feedback'))
                 context['original_decision'] = draft
-            return self.request(prompt, context, stage='worker', previous_result=previous_result)
+            return submit(prompt, context)
         return self.review(ticket, evidence, index, feedback)
 
     def supplement_review(self, ticket, evidence, index, decision, previous_research, missing_fields) -> ModelResult:
@@ -432,9 +499,10 @@ class ModelAdapter:
                 value = row.get(key, MISSING) if isinstance(row, dict) else MISSING
                 expected = '资料链接' if key == 'source_url' else '同一资料中的逐字引文'
                 location = path if isinstance(row, dict) else f'/external_citations/{i}'
-                feedback[location] = (f'收到 {describe_value(value)}，第 {i} 项缺{expected}，请提交含 source_url 和 quote 的同一资料。'
+                feedback[location] = (f'收到 {describe_value(value)}，第 {i} 项的{expected}尚未由本轮成功 web_fetch 正文核验。'
+                                      '请对该资料调用 web_fetch，并逐字提交同一 URL 的正文片段；搜索摘要或标题不算正文。'
                                       if isinstance(row, dict) else
-                                      f'收到 {describe_value(row)}，第 {i} 项需提交含 source_url 和 quote 的对象。')
+                                      f'收到 {describe_value(row)}，第 {i} 项需提交 source_url 与 quote，并由本轮成功 web_fetch 正文核验。')
         context = self._review_context(ticket, evidence, index, feedback)
         context.update(original_decision=decision, previous_research=previous_research, missing_fields=missing_fields)
         if self.mode == 'live':

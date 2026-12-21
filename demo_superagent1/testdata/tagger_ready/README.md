@@ -22,6 +22,7 @@ python3 -B -m unittest demo_superagent1.tests.test_ready_dataset -v
 - `tools` 按顺序运行目录查询，`parent_names` 在执行时转为真实对象 ID。空数组表示只读取一级目录。
 - `change` 支持范围文本更新、别名替换、新增对象与父级替换。`null` 表示目录保持稳定。`trace` 可故意省略或损坏模型轨迹，`taxonomy` 可选择全量目录模式。
 - `expected.tagger_calls` 包含准备阶段的第一次打标，值为 1 表示沿用，值为 2 表示提交前重打。`tags`、`proposal` 以及各祖先字段定义业务输出判据。
+- `expected.tags` 记录最终直挂。非根单点先验证待审、零直挂和未交付，再通过真实 Worker 判决入口复用该对象。根单点可直接交付。两者都检查文章路径只包含原文支持的节点。
 
 ## 覆盖
 
@@ -35,9 +36,9 @@ python3 -B -m unittest demo_superagent1.tests.test_ready_dataset -v
 | `children_hidden_same_tree` | 查询英伟达平台的一级子项后，更深叶更新 | 2 | GB200系统交付 |
 | `lookup_miss_changes_without_proposal` | 全局查询未命中变成别树别名命中 | 2 | 已有GB200系统交付 |
 | `lookup_other_tree_hidden_descendant` | 实际查询过的另一棵树深层更新 | 2 | GB200系统交付 |
-| `lookup_miss_to_cross_tree_alias` | 新提案查询未命中变成已有别名 | 2 | 复用机架电源，零新工单 |
-| `proposal_cross_tree_exact_name` | 别树新增同名对象 | 2 | 复用浸没式电源，零新工单 |
-| `proposal_cross_tree_alias_without_lookup` | 提案名称成为别树已有对象别名 | 2 | 复用机架电源，零新工单 |
+| `lookup_miss_to_cross_tree_alias` | 新提案查询未命中变成已有别名 | 2 | 审核后复用机架电源 |
+| `proposal_cross_tree_exact_name` | 别树新增同名对象 | 2 | 审核后复用浸没式电源 |
+| `proposal_cross_tree_alias_without_lookup` | 提案名称成为别树已有对象别名 | 2 | 审核后复用机架电源 |
 | `parent_move` | 冷板移除算力硬件父路径 | 2 | 液冷祖先召回，算力祖先不召回 |
 | `multiple_parent_other_root_change` | 多父对象的另一条根树深叶更新 | 2 | 两条祖先路径都召回一次 |
 | `full_taxonomy_fallback` | 全量目录模式下别树更新 | 2 | GB200系统交付 |

@@ -1,7 +1,7 @@
 """Load editable prompt text and compose shared templates for SA1."""
 from pathlib import Path
 
-PROMPT_VERSION = 'tagging-followable-20261205'
+PROMPT_VERSION = 'tagging-paths-20261221-semantic-v7'
 _PROMPT_DIR = Path(__file__).parent
 
 

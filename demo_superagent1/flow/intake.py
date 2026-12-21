@@ -12,6 +12,7 @@ from ..config import REPAIR_LIMIT, tagger_concurrency
 from ..db import Database, content_hash, now, stable_id
 from ..model import ModelAdapter
 from ..object_tagging import gate_objects
+from ..tagger_repair import repair_permissions, update_visible_ids
 from ..objects import load_object_index
 from fes_shared.llm.repair import RepairSession
 from . import chains
@@ -37,7 +38,8 @@ def _tagger_attempts(model, message, index):
     for result, gated, warnings, repair in _validate_tagger_attempts(model, message, index, original, REPAIR_LIMIT):
         yield result, gated, warnings, repair
         repairs += repair is not None
-    if (model.mode == 'live' and gated == {'tags': [], 'proposals': []}
+    if (model.mode == 'live' and gated is not None and not gated.get('tags') and not gated.get('proposals')
+            and not gated.get('paths')
             and not warnings and not result.error):
         reconsidered = model.reconsider_empty_tag(message, index)
         attempts = _validate_tagger_attempts(model, message, index, reconsidered, REPAIR_LIMIT - repairs)
@@ -49,17 +51,13 @@ def _tagger_attempts(model, message, index):
 
 def _validate_tagger_attempts(model, message, index, original, budget):
     visible_ids = {obj['id'] for obj in index if not obj['parents'] or model.taxonomy == 'hierarchical-full'}
-    for call in original.tool_calls or []:
-        result = call.get('result', {})
-        key = {'object_children': 'children', 'object_lookup': 'matches'}.get(call.get('name'))
-        if key and isinstance(result, dict):
-            for entries in result.get(key, {}).values():
-                visible_ids.update(entry['id'] for entry in entries)
-    session = RepairSession(limit=budget, result_key=('tags', 'proposals'))
+    update_visible_ids(visible_ids, original, index)
+    session = RepairSession(limit=budget, result_key=('tags', 'proposals', 'paths'))
     result = original
     step = session.advance(response=result)
     attempt = 0
     repair = None
+    repair_kind = 'fields'
     while True:
         response_yielded = False
         if step.status == 'failed':
@@ -68,20 +66,31 @@ def _validate_tagger_attempts(model, message, index, original, budget):
         if step.status == 'validate':
             draft = step.draft
             violations = {}
+            issues = {}
             checked_ids = visible_ids if original.mode == 'live' and (attempt or original.requests is not None) else None
-            gated, warnings = gate_objects(message, draft, index, feedback=violations, visible_ids=checked_ids)
+            gated, warnings = gate_objects(message, draft, index, feedback=violations, visible_ids=checked_ids,
+                                          repair_issues=issues)
             patch_error = step.previous_error
             if patch_error:
                 feedback = {**violations, '': patch_error}
                 yield result, None, [patch_error, *warnings], repair
             elif violations:
                 feedback = violations
+                if session.attempt >= session.limit:
+                    isolated, diagnostics = _isolate_tagger_paths(message, draft, index, violations,
+                                                                  visible_ids=checked_ids)
+                    if diagnostics:
+                        repair = {**(repair or {}), 'path_isolation': diagnostics}
+                    yield result, isolated, warnings, repair
+                    return
                 yield result, None, warnings, repair
             else:
                 yield result, gated, warnings, repair
                 return
             response_yielded = True
-            step = session.advance(feedback=feedback)
+            repair_kind, allowed_paths, remove_paths = repair_permissions(feedback, issues)
+            step = session.advance(feedback=feedback, allowed_paths=allowed_paths,
+                                   allowed_remove_paths=remove_paths)
             if step.status == 'failed':
                 return
 
@@ -96,11 +105,21 @@ def _validate_tagger_attempts(model, message, index, original, budget):
             'fields': request.allowed_paths,
             'allowed_remove_paths': request.allowed_remove_paths,
             'previous_error': request.previous_error,
+            'repair_kind': repair_kind,
         }
+        options = dict(repair_kind=repair_kind, allowed_paths=request.allowed_paths,
+                       allowed_remove_paths=request.allowed_remove_paths)
         result = _model_call(model.repair_tag, message, index, original, request.feedback,
-                             draft=request.draft, previous_result=request.previous_result)()
+                             draft=request.draft, previous_result=request.previous_result,
+                             optional_kwargs=options)()
+        update_visible_ids(visible_ids, result, index)
         attempt = request.attempt
         step = session.advance(response=result)
+
+
+def _isolate_tagger_paths(message, draft, index, feedback, *, visible_ids=None):
+    from .path_isolation import isolate_tagger_paths
+    return isolate_tagger_paths(message, draft, index, feedback, visible_ids=visible_ids)
 
 
 def prepare_tagger(model, message, index):
@@ -173,6 +192,8 @@ def ingest_message(db: Database, message: dict[str, Any], model: ModelAdapter, *
 
 
 def intake_steps(db, message, model, *, prepared=None, tagger_only=False):
+    from ..output_repair import format_error as _format_error
+
     if hasattr(model, 'bind_audit'):
         model.bind_audit(db.path)
     message = dict(message); message.setdefault('revision', 1); mid = message['id']
@@ -197,8 +218,9 @@ def intake_steps(db, message, model, *, prepared=None, tagger_only=False):
     gated, errors = None, []
     if tag_stage and tag_stage['status'] == 'completed' and tag_stage.get('result_json'):
         gated = json.loads(tag_stage['result_json'])
-        gated = {key: [{field: value for field, value in row.items() if field != 'observations'}
-                       for row in gated[key]] for key in ('tags', 'proposals')}
+        gated = {key: ([{field: value for field, value in row.items() if field != 'observations'}
+                        for row in value] if key in ('tags', 'proposals') else value)
+                 for key, value in gated.items()}
     else:
         set_stage(db, mid, 'tagger', 'running', input_fingerprint=input_fp)
         version = _payload_fingerprint(index)
@@ -213,13 +235,16 @@ def intake_steps(db, message, model, *, prepared=None, tagger_only=False):
         for attempt, (result, gated, errors, repair) in enumerate(attempts, 1):
             record_model(db, f'superagent-1:{mid}:attempt-{attempt}', result, repair=repair)
             audit(db, mid, 'gate', {'attempt': attempt}, {'output': gated, 'errors': errors})
+            if (repair or {}).get('path_isolation'):
+                audit(db, mid, 'tagger_path_isolation', {'attempt': attempt}, repair['path_isolation'])
         if result.error and (not _format_error(result.error) or
                              (repair or {}).get('mode') == 'regenerate'):
             db.conn.execute("UPDATE messages SET status='failed' WHERE id=?", (mid,)); db.conn.commit()
             set_stage(db, mid, 'tagger', 'failed', input_fingerprint=input_fp, error=result.error)
             archive_session(db, mid)
             return {'message_id': mid, 'status': 'model_failed', 'error': result.error}
-        if not gated or (not gated['tags'] and not gated['proposals'] and errors):
+        if not gated or (not gated.get('tags') and not gated.get('proposals')
+                         and not gated.get('paths') and errors):
             db.conn.execute("UPDATE messages SET status='needs_review' WHERE id=?",(mid,)); db.conn.commit()
             set_stage(db, mid, 'tagger', 'failed', input_fingerprint=input_fp, result=gated or {}, error='; '.join(errors))
             archive_session(db, mid)
@@ -229,9 +254,19 @@ def intake_steps(db, message, model, *, prepared=None, tagger_only=False):
         set_stage(db, mid, 'manifest', 'completed', input_fingerprint=input_fp,
                   result={'manifest_ref': stable_id('manifest', mid),
                           'proposal_count': len(gated['proposals'])}, commit=False)
+        from ..paths import save_path
+        path_object_ids = {node['object_id'] for path in gated.get('paths', [])
+                           for node in path['nodes']}
+        for path in gated.get('paths', []):
+            save_path(conn, mid, path, source='superagent-1')
         for item in gated['tags']:
-            conn.execute('INSERT OR IGNORE INTO message_tags(message_id,tag_name,source,why,quote) VALUES(?,?,?,?,?)',
-                         (mid,item['name'],'superagent-1',item.get('why',''),item['quote']))
+            if item['object_id'] in path_object_ids:
+                continue
+            save_path(conn, mid, {
+                'why': item.get('why') or 'Article evidence for this object.',
+                'nodes': [{'object_id': item['object_id'], 'name': item['name'],
+                           'quote': item['quote']}],
+            }, source='superagent-1')
         if (stage_row(db, mid, 'route') or {}).get('status') != 'completed':
             set_stage(db, mid, 'route', 'pending', input_fingerprint=input_fp, commit=False)
             if gated['proposals'] and tagger_only:

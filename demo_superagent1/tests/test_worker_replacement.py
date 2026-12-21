@@ -7,7 +7,9 @@ from demo_superagent1.flow.intake import ingest_message
 from demo_superagent1.flow.review import review_batch
 from demo_superagent1.model import ModelAdapter, ModelResult
 from demo_superagent1.objects import ensure_object
+from demo_superagent1.paths import save_path
 from demo_superagent1.prompts import load_prompt, worker_prompt
+from demo_superagent1.tests.citation_fixture import fixture_citation, live_review_result
 
 
 class ProposedTag(ModelAdapter):
@@ -37,17 +39,17 @@ class WorkerReplacementTests(unittest.TestCase):
         with self.db.transaction() as conn:
             conn.execute('INSERT INTO tags VALUES(?,?,?,?,?,?,?,?,?)',
                          ('CDU', 'object', '[]', 'CDU', 'CDU equipment and tests', 'active', 'fixture', 'now', None))
-            ensure_object(conn, 'CDU')
+            identity = ensure_object(conn, 'CDU')
             if linked:
-                conn.execute('INSERT INTO message_tags VALUES(?,?,?,?,?,?,?)',
-                             ('sample', 'CDU', 'tagger', 'fixture', 'CDU', None, None))
+                save_path(conn, 'sample', {'why': 'fixture', 'nodes': [
+                    {'object_id': identity, 'name': 'CDU', 'quote': 'CDU'}]}, source='superagent-1')
 
     def review(self, *payloads):
         def reply(prompt, context, **kwargs):
             i = len(self.calls)
             self.calls.append((prompt, context, kwargs))
             self.assertLess(i, len(payloads), f'Unexpected model stage: {kwargs}')
-            return ModelResult(payloads[i], 'live', 'fixture', prompt, 0)
+            return live_review_result(payloads[i], 'live', 'fixture', prompt, 0)
         with patch.object(self.model, 'request', side_effect=reply):
             outcome, = review_batch(self.db, self.model, concurrency=1)
         return outcome
@@ -78,7 +80,7 @@ class WorkerReplacementTests(unittest.TestCase):
         new = {'action': 'new', 'tag_name': 'CDU equipment testing', 'one_liner': 'Repeatable tests of CDU equipment.',
                'scope_hint': 'Includes CDU equipment test submissions; excludes performance claims without measured results.',
                'reason': 'Equipment test submissions are trackable across multiple reports.',
-               'external_citations': [{'source_url': 'https://example.test/cdu', 'quote': 'CDU testing framework'}],
+               'external_citations': [fixture_citation('cdu', 'CDU testing framework')],
                'message_assessments': [self.applies]}
         self.review(self.reject, lookup, new)
         self.assert_stages('lookup', 'research')
@@ -88,6 +90,17 @@ class WorkerReplacementTests(unittest.TestCase):
         self.assertEqual(self.db.one('SELECT tag_name FROM message_tags')[0], 'CDU equipment testing')
         self.assertEqual(self.db.one('SELECT count(*) FROM external_citations')[0], 1)
         self.assertEqual(self.db.one('SELECT count(*) FROM object_nodes')[0], 1)
+
+    def test_replacement_creation_can_use_message_and_catalog_without_external_citations(self):
+        lookup = {'action': 'research', 'reason': 'No existing object covers equipment testing.'}
+        new = {'action': 'new', 'tag_name': 'CDU equipment testing',
+               'one_liner': 'Repeatable tests of CDU equipment.',
+               'scope_hint': 'Includes CDU equipment test submissions.',
+               'reason': 'The current message and directory support this bounded object.',
+               'external_citations': [], 'message_assessments': [self.applies]}
+        self.review(self.reject, lookup, new)
+        self.assertEqual(self.decision()['rejection_resolution']['action'], 'new')
+        self.assertEqual(self.db.one('SELECT count(*) FROM external_citations')[0], 0)
 
     def test_resume_reuses_lookup_and_starts_at_research(self):
         resumed = {'action': 'none', 'reason': 'Research found no clearly bounded alternative.',
@@ -120,6 +133,30 @@ class WorkerReplacementTests(unittest.TestCase):
         self.assertEqual(self.db.one('SELECT status FROM tickets')[0], 'completed')
         self.assertEqual(self.db.one('SELECT count(*) FROM message_tags')[0], 0)
         self.assertEqual(self.db.one('SELECT status FROM handoffs')[0], 'needs_review')
+
+    def test_replacement_lookup_and_research_see_source_path_and_approved_prefix(self):
+        self.seed()
+        identity = self.db.one('SELECT id FROM object_nodes')[0]
+        path = {'path_id': 'path_docket', 'why': 'equipment testing', 'nodes': [
+            {'name': 'CDU', 'object_id': identity, 'quote': 'CDU'},
+            {'name': 'CDU test docket', 'quote': 'CDU test'}]}
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE tag_proposals SET raw_json=json_set(raw_json,'$.path',json(?))",
+                         (json.dumps(path),))
+            conn.execute("UPDATE stage_ledger SET result_json=json_set(result_json,'$.proposals[0].path',json(?)) WHERE stage='tagger'",
+                         (json.dumps(path),))
+        reviews = [{'path_id': 'path_docket', 'position': 0, 'action': 'reuse',
+                    'object_id': identity, 'reason': 'CDU is explicitly discussed.'}]
+        self.review({**self.reject, 'path_review': reviews},
+                    {'action': 'research', 'reason': 'Check if a testing series exists.'},
+                    {'action': 'none', 'reason': 'Keep just the approved equipment prefix.',
+                     'message_assessments': [self.none]})
+        self.assert_stages('lookup', 'research')
+        for _, context, _ in self.calls[1:]:
+            self.assertEqual(context['messages'][0]['proposal']['path'], path)
+            self.assertEqual(context['rejection']['path_review'], reviews)
+        self.assertEqual([r[0] for r in self.db.all('SELECT tag_name FROM message_tags')], ['CDU'])
+        self.assertEqual(self.db.one('SELECT status FROM handoffs')[0], 'ready')
 
     def test_other_active_tag_allows_plain_reject_after_lookup(self):
         self.seed(linked=True)

@@ -113,12 +113,16 @@ class ModelClient:
 
     def request(self, system: str, context: dict[str, Any], tools=None, *,
                 history_lookup=None, local_tool=None, stage=None, previous_result=None,
-                prompt_prefix=None, route=None, transport=None, attempt_slot=None) -> ModelResult:
+                prompt_prefix=None, route=None, transport=None, attempt_slot=None,
+                allow_continuation_tools=False) -> ModelResult:
         """Run a complete request-local conversation and return normalized output.
 
         Business-specific prompt text, route settings, and tool execution are injected
         by the caller. This method owns protocol body construction, retries, tool turns,
         JSON extraction, usage aggregation, and conversation snapshots.
+
+        Continuations disable tools by default. Opting in uses only ``tools``
+        explicitly supplied for this request, never tools from a prior result.
         """
         from .conversation import assistant_items, begin_conversation, close_tool_pairs, visible_messages
 
@@ -180,7 +184,7 @@ class ModelClient:
         try:
             conversation = begin_conversation(api, system, user, context, previous_result)
             system, messages = conversation['system'], conversation['messages']
-            if previous_result is not None:
+            if previous_result is not None and not allow_continuation_tools:
                 tools = None
             allowed = {tool['function']['name'] for tool in tools or []}
             url, body, headers = self._build_request(api, base_url, model, system, messages, tools, route)

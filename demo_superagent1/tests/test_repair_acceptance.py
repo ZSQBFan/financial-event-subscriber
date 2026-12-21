@@ -10,6 +10,7 @@ from unittest.mock import patch
 from demo_superagent1.db import Database, now
 from demo_superagent1.model import ModelAdapter, ModelResult
 from demo_superagent1.pipeline import ingest_message, prepare_tagger, review_pending
+from demo_superagent1.tests.citation_fixture import fixture_citation, mock_fetch_trace
 from fes_shared.tests.wire import ConversationAssertions, PROTOCOLS, WireReplies
 
 
@@ -165,14 +166,14 @@ class SA1RepairAcceptanceTests(ConversationAssertions, unittest.TestCase):
     def test_worker_three_protocols_keep_A_B_answers_and_their_feedback(self):
         a = {'decision': 'approve', 'research_body': 'CDU delivery definition.', 'aliases': [],
              'one_liner': 'Lead time of CDUs', 'scope_hint': 'CDU deliveries',
-             'external_citations': [{'source_url': 'https://example.test/definition', 'quote': 'Delivery lead time'}]}
+             'external_citations': [fixture_citation('definition', 'Delivery lead time')]}
         b = {'patches': [{'path': '/kind', 'value': 'object', 'op': 'add'}]}
         c = {'patches': [{'path': '/kind', 'value': 'object'}]}
         for api in PROTOCOLS:
             with self.subTest(api=api):
                 self.fresh_worker_database(api)
                 wire = WireReplies(api, [a, b, c])
-                with patch('urllib.request.urlopen', side_effect=wire):
+                with patch('urllib.request.urlopen', side_effect=wire), mock_fetch_trace():
                     result = review_pending(self.db, self.model(api))
                 self.assert_continuous_wire(wire, error_a='/kind', error_b='/patches/0/op')
                 self.assertEqual('new', result[0]['action'])
@@ -181,10 +182,10 @@ class SA1RepairAcceptanceTests(ConversationAssertions, unittest.TestCase):
         self.seed_ticket()
         a = {'decision': 'approve', 'research_body': 'Preserve this researched definition.', 'aliases': [],
              'one_liner': 'Lead time of CDUs', 'scope_hint': 'CDU deliveries',
-             'external_citations': [{'source_url': 'https://example.test/definition', 'quote': 'Delivery lead time'}]}
+             'external_citations': [fixture_citation('definition', 'Delivery lead time')]}
         fixed = {**deepcopy(a), 'kind': 'object'}
         wire = WireReplies('openai-chat', [a, fixed, fixed, fixed])
-        with patch('urllib.request.urlopen', side_effect=wire):
+        with patch('urllib.request.urlopen', side_effect=wire), mock_fetch_trace():
             result = review_pending(self.db, self.model())
         self.assertEqual('new', result[0]['action'])
         self.assertEqual(2, len(wire.bodies))
@@ -195,12 +196,12 @@ class SA1RepairAcceptanceTests(ConversationAssertions, unittest.TestCase):
         self.seed_ticket()
         a = {'decision': 'approve', 'research_body': 'Preserve this researched definition.', 'aliases': [],
              'one_liner': 'Lead time of CDUs', 'scope_hint': 'CDU deliveries',
-             'external_citations': [{'source_url': 'https://example.test/definition', 'quote': 'Delivery lead time'}]}
+             'external_citations': [fixture_citation('definition', 'Delivery lead time')]}
         deleted = {**deepcopy(a), 'kind': 'object'}
         del deleted['research_body']
         fixed = {**deepcopy(a), 'kind': 'object'}
         wire = WireReplies('openai-chat', [a, deleted, fixed, fixed])
-        with patch('urllib.request.urlopen', side_effect=wire):
+        with patch('urllib.request.urlopen', side_effect=wire), mock_fetch_trace():
             result = review_pending(self.db, self.model())
         self.assertIn('/research_body', json.dumps(wire.bodies[2], ensure_ascii=False))
         self.assertRegex(json.dumps(wire.bodies[2], ensure_ascii=False), '删除|delet')
@@ -211,11 +212,11 @@ class SA1RepairAcceptanceTests(ConversationAssertions, unittest.TestCase):
         self.seed_ticket()
         a = {'decision': 'approve', 'research_body': 'Preserve this researched definition.', 'aliases': [],
              'one_liner': 'Lead time of CDUs', 'scope_hint': 'CDU deliveries',
-             'external_citations': [{'source_url': 'https://example.test/definition', 'quote': 'Delivery lead time'}]}
+             'external_citations': [fixture_citation('definition', 'Delivery lead time')]}
         outside = {**deepcopy(a), 'kind': 'object', 'research_body': 'unreported overwrite'}
         fixed = {**deepcopy(a), 'kind': 'object'}
         wire = WireReplies('openai-chat', [a, outside, fixed, fixed])
-        with patch('urllib.request.urlopen', side_effect=wire):
+        with patch('urllib.request.urlopen', side_effect=wire), mock_fetch_trace():
             result = review_pending(self.db, self.model())
         self.assertEqual(3, len(wire.bodies))
         self.assertIn('/research_body', json.dumps(wire.bodies[2], ensure_ascii=False))

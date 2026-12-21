@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from fes_shared.llm.repair import RepairSession
 
+from ..citation_audit import external_citation_errors
 from ..config import REPAIR_LIMIT, review_concurrency, review_retries
 from ..db import Database, now
 from ..model import ModelAdapter, ModelResult
@@ -52,6 +53,36 @@ def _resolution_decision(decision, resolution):
             'decision': 'approve', 'kind': 'object', 'aliases': [], 'research_body': resolution['reason']}
 
 
+def _requires_structural_worker_rewrite(decision, evidence, feedback):
+    if any('前缀' in msg and '末端' in msg and '同一对象' in msg for msg in feedback.values()):
+        return True
+    if any({'edge_reviews', 'withdrawn_edges', 'path_adjustments'} & set(path.split('/')) for path in feedback):
+        return True
+    if any('/placement/new_nodes/' in path or '/placement/reparent/' in path
+           or path.endswith(('/change', '/merge_to_existing', '/placement/parent_ids'))
+           for path in feedback):
+        return True
+    rows = decision.get('path_review') if isinstance(decision, dict) else None
+    path_feedback = [(path, message) for path, message in feedback.items()
+                     if 'path_review' in path.split('/')]
+    if path_feedback and any(path == '/path_review' or path.endswith(('/position', '/action', '/object_id'))
+                             or any(marker in message for marker in ('未定义字段', '移除冲突字段'))
+                             for path, message in path_feedback):
+        return True
+    if isinstance(rows, list) and path_feedback:
+        expected = sum(len(ev.get('candidate', {}).get('path', {}).get('nodes', [])[:-1])
+                       for ev in evidence)
+        if len(rows) > expected:
+            return True
+    assessments = decision.get('message_assessments') if isinstance(decision, dict) else None
+    if not isinstance(assessments, list):
+        return False
+    if not any(path.endswith('/message_assessments') for path in feedback):
+        return False
+    message_ids = {row['message_id'] for row in evidence if isinstance(row.get('message_id'), str)}
+    return len(assessments) > len(message_ids)
+
+
 def _review_tickets(db, model, tickets, *, prepared, write_guard, incremental=False, new_canonical_names=(),
                     owner_guard=None, rejection_resolution=None):
     output = []
@@ -67,18 +98,29 @@ def _review_tickets(db, model, tickets, *, prepared, write_guard, incremental=Fa
         repair_id = repair_mode = supplement_id = None
         repair_fields = []
         review_research = web_research(original.tool_calls)
+        from .edge_review import EdgeHistory, edge_errors
+        proposed_edges = EdgeHistory(catalog=getattr(index, 'catalog', ()))
+        require_edges = bool((original.params or {}).get('edge_contract'))
 
         def apply_candidate(decision, model_result=None):
             if _uses_new_name_without_merge(decision, ticket['proposed_name'], new_canonical_names):
                 raise WorkerRewriteRequired('审核期间出现同名标签，请明确核对范围后选择合并、改名或否决。')
 
             guard_candidate = decision
+            replacement_research = []
+            if model_result is not None:
+                model_result = replace(model_result, tool_calls=review_research)
 
             def checked_write():
                 try:
                     write_guard(guard_candidate)
+                    if (model_result is not None and model_result.mode == 'live'
+                            and isinstance(index, ScopedReviewIndex)):
+                        index.validate_new_parent_scope(guard_candidate, ticket['proposed_name'], all_edges=require_edges)
                 except StaleReview as conflict:
-                    conflict.candidate = replace(original, payload=decision, error=None, tool_calls=review_research)
+                    conflict.candidate = replace(
+                        original, payload=decision, error=None,
+                        tool_calls=web_research([*review_research, *replacement_research]))
                     conflict.candidate_id = rid
                     conflict.rejection_resolution = resolution
                     raise
@@ -88,10 +130,11 @@ def _review_tickets(db, model, tickets, *, prepared, write_guard, incremental=Fa
             if (model_result is not None and model_result.mode == 'live' and ticket['kind'] == 'object'
                     and isinstance(decision, dict) and decision.get('decision') == 'reject'):
                 validate_worker_decision(db, ticket, _binary_assessments(decision), live=True,
-                                         evidence=detail['evidence'])
+                                         evidence=detail['evidence'], research=review_research)
                 if resolution is None:
                     resolution = yield from resolve_rejection(db, model, ticket, detail['evidence'], index, decision, rid,
-                                                    guard=checked_write, resume=resume, owner_guard=owner_guard)
+                                                     guard=checked_write, resume=resume, owner_guard=owner_guard,
+                                                     research_trace=replacement_research)
                 if resolution.get('action') in ('existing', 'new'):
                     guard_candidate = _resolution_decision(decision, resolution)
                 elif 'used_root_ids' in resolution:
@@ -108,7 +151,7 @@ def _review_tickets(db, model, tickets, *, prepared, write_guard, incremental=Fa
                     if not in_transaction:
                         db.conn.commit()
             return apply_worker_decision(db, tid, decision, model_result=model_result, write_guard=checked_write,
-                                         rejection_resolution=resolution)
+                                          rejection_resolution=resolution, replacement_research=replacement_research)
 
         def apply(result):
             if result.error:
@@ -125,7 +168,8 @@ def _review_tickets(db, model, tickets, *, prepared, write_guard, incremental=Fa
                         _check_worker_output_fields(result.payload, ticket['kind'])
                     except WorkerRewriteRequired as rewrite:
                         try:
-                            validate_worker_decision(db, ticket, result.payload, live=True, evidence=detail['evidence'])
+                             validate_worker_decision(db, ticket, result.payload, live=True,
+                                                      evidence=detail['evidence'], research=review_research)
                         except WorkerFormatError as issues:
                             feedback = {**rewrite.feedback, **issues.feedback}
                             raise WorkerRewriteRequired('；'.join(feedback.values()), feedback) from issues
@@ -140,11 +184,8 @@ def _review_tickets(db, model, tickets, *, prepared, write_guard, incremental=Fa
                         (not saved[1].error or _format_error(saved[1].error))):
                     supplement_id, supplemented, _ = saved
                 else:
-                    previous_research = [*(original.tool_calls or [])]
-                    if result is not original:
-                        previous_research.extend(result.tool_calls or [])
                     supplemented = yield partial(model.supplement_review, dict(ticket), detail['evidence'], index,
-                                                 result.payload, previous_research, exc.fields)
+                                                  result.payload, list(review_research), exc.fields)
                     if owner_guard:
                         owner_guard()
                     supplement_id = record_model(db, role + ':citation-supplement', supplemented, repair={
@@ -154,12 +195,17 @@ def _review_tickets(db, model, tickets, *, prepared, write_guard, incremental=Fa
                 review_research.extend(web_research(supplemented.tool_calls))
                 if supplemented.error and not _format_error(supplemented.error):
                     raise ValueError(supplemented.error)
-                revised = _merge_materials(result.payload, supplemented.payload or {})
+                revised = _merge_materials(result.payload, supplemented.payload or {}, research=review_research)
                 if missing := _missing_materials(revised.get('external_citations')):
-                    rejected = {**revised, 'decision': 'reject',
+                    rejected = {**revised, 'decision': 'reject', 'external_citations': [],
                                 'research_body': revised['research_body'] + '\n\n补充后仍缺少：' + '、'.join(missing),
                                 'material_rejection': {'missing_fields': missing, 'original_decision': result.payload['decision']}}
                     return (yield from apply_candidate(rejected, result))
+                if citation_errors := external_citation_errors(revised.get('external_citations'), review_research):
+                    raise WorkerFormatError('；'.join(citation_errors.values()), citation_errors)
+                # Feedback paths refer to the merged draft, not to the pre-supplement
+                # response. Keep raw replies separate in model_runs.
+                session.draft = revised
                 return (yield from apply_candidate(revised, result))
 
         try:
@@ -176,6 +222,22 @@ def _review_tickets(db, model, tickets, *, prepared, write_guard, incremental=Fa
                         if step.previous_error:
                             raise WorkerFormatError(step.previous_error, session.feedback)
                         candidate = replace(session.previous_result, payload=step.draft, error=None)
+                        if ticket['kind'] == 'object' and isinstance(step.draft, dict):
+                            issues = proposed_edges.check(step.draft, ticket['proposed_name'])
+                            if require_edges:
+                                issues.update(edge_errors(step.draft, require=True))
+                                if isinstance(index, ScopedReviewIndex):
+                                    try:
+                                        index.validate_new_parent_scope(step.draft, ticket['proposed_name'], all_edges=True)
+                                    except WorkerFormatError as exc:
+                                        issues.update(exc.feedback)
+                            if issues:
+                                try:
+                                    validate_worker_decision(db, ticket, step.draft, live=candidate.mode == 'live',
+                                                             evidence=detail['evidence'], research=review_research)
+                                except WorkerFormatError as other:
+                                    issues.update(other.feedback)
+                                raise WorkerRewriteRequired('；'.join(issues.values()), issues)
                         result_item = yield from apply_or_supplement(candidate)
                     except WorkerFormatError as exc:
                         if incremental:
@@ -184,7 +246,10 @@ def _review_tickets(db, model, tickets, *, prepared, write_guard, incremental=Fa
                         db.conn.execute('UPDATE model_runs SET error=COALESCE(error,?) WHERE id=?',
                                         ('worker validation: ' + str(exc), rid))
                         db.conn.commit()
-                        step = session.advance(feedback=exc.feedback, rewrite=isinstance(exc, WorkerRewriteRequired))
+                        structural_rewrite = _requires_structural_worker_rewrite(step.draft, detail['evidence'],
+                                                                                 exc.feedback)
+                        step = session.advance(feedback=exc.feedback,
+                                               rewrite=isinstance(exc, WorkerRewriteRequired) or structural_rewrite)
                     else:
                         session.advance(feedback={})
                         break
@@ -200,9 +265,18 @@ def _review_tickets(db, model, tickets, *, prepared, write_guard, incremental=Fa
                         (not saved[1].error or _format_error(saved[1].error))):
                     repair_id, repaired, _ = saved
                 else:
+                    previous_result = request.previous_result
+                    repair_source = original
+                    if rid == supplement_id:
+                        # The earlier Worker conversation does not contain the separate
+                        # supplement exchange; send the retained trace with the merged draft.
+                        previous_result = None
+                        repair_source = replace(original, tool_calls=review_research)
+                    if isinstance(index, ScopedReviewIndex):
+                        index.include_placement(request.draft, ticket['proposed_name'])
                     repaired = yield partial(model.repair_review, dict(ticket), detail['evidence'], index,
-                                              original, request.feedback, draft=request.draft,
-                                              rewrite=repair_mode == 'rewrite', previous_result=request.previous_result)
+                                               repair_source, request.feedback, draft=request.draft,
+                                               rewrite=repair_mode == 'rewrite', previous_result=previous_result)
                     if owner_guard:
                         owner_guard()
                     repair_id = record_model(db, role + ':format-repair', repaired, repair=repair_audit)
@@ -355,7 +429,7 @@ def _observations_match(db, tid, history, related_tickets):
             and all(review_ticket(db, other) == result for other, result in related_tickets))
 
 
-def _check_continuation_fields(draft, reader, snapshot):
+def _check_continuation_fields(draft, reader, snapshot, research):
     action, reason = draft.get('action', MISSING), draft.get('reason', MISSING)
     decision = draft.get('decision', MISSING)
     valid_action = action in ('keep', 'revise', 'full_review')
@@ -385,7 +459,7 @@ def _check_continuation_fields(draft, reader, snapshot):
             rewrite = True
         try:
             validate_worker_decision(reader, snapshot.detail, _binary_assessments(decision), live=True,
-                                     evidence=snapshot.detail['evidence'])
+                                      evidence=snapshot.detail['evidence'], research=research)
         except WorkerKindConflict as exc:
             raise InvalidContinuation(str(exc)) from exc
         except WorkerFormatError as exc:
@@ -514,7 +588,9 @@ class ReviewCoordinator:
 
         def full_review(research, audit, continuation=None):
             result = self.model.full_re_review(ticket, detail['evidence'], index, feedback, lookup, research,
-                                               audit.get('visible_new_canonical_names', audit['new_canonical_names']))
+                                                audit.get('visible_new_canonical_names', audit['new_canonical_names']))
+            if research and result.mode == 'live':
+                result = replace(result, tool_calls=[*(result.tool_calls or []), *research])
             return Review(snapshot, history, result, related_tickets, continuation=continuation, audit=audit)
 
         if fallback is not None:
@@ -606,7 +682,8 @@ class ReviewCoordinator:
                                        for row in rounds]
         context = {'previous_decision': effective_previous.result.payload, 'previous_research': research, 'changes': changes,
                    'related_ticket_ids': sorted(related_ids), 'validation_feedback': feedback,
-                    'new_canonical_names': audit['visible_new_canonical_names']}
+                     'new_canonical_names': audit['visible_new_canonical_names'],
+                   **(index.parent_context() if isinstance(index, ScopedReviewIndex) else {})}
         if previous.rejection_resolution is not None:
             context['original_rejection'] = previous.result.payload
         local_tools = ([*CATALOG_TOOLS, *[row for row in REVIEW_TOOLS if row['function']['name'] != 'review_catalog']]
@@ -616,6 +693,7 @@ class ReviewCoordinator:
         sources = web_research([*research, *(reply.tool_calls or [])])
         repair_context = {**context, 'previous_research': sources}
         draft, repairs, failure = self._repair_continuation(reader, snapshot, summary, repair_context, reply)
+        sources = repair_context['previous_research']
         audit['repair_count'] = len(repairs)
         resolution = None
         try:
@@ -655,10 +733,14 @@ class ReviewCoordinator:
                        incremental=True, continuation_repairs=repairs, rejection_resolution=resolution)
 
     def _repair_continuation(self, reader, snapshot, summary, context, original):
+        context['previous_research'] = web_research([*context.get('previous_research', ()),
+                                                     *(original.tool_calls or [])])
         session = RepairSession(limit=REPAIR_LIMIT, result_key='action', sticky_rewrite=False,
                                 apply_response=lambda draft, response, paths, **_: (
                                     _apply_continuation_patches(draft, response, paths)))
         repairs = []
+        from .edge_review import EdgeHistory, edge_errors
+        previous_edges = EdgeHistory(context.get('previous_decision'))
         step = session.advance(response=original)
         while True:
             if step.status == 'failed':
@@ -667,12 +749,22 @@ class ReviewCoordinator:
             if step.status == 'validate':
                 feedback, rewrite = {}, False
                 try:
-                    _check_continuation_fields(step.draft, reader, snapshot)
+                    if step.draft.get('action') == 'revise' and isinstance(step.draft.get('decision'), dict):
+                        change = step.draft['decision']
+                        problems = previous_edges.check(change)
+                        if (original.params or {}).get('edge_contract'):
+                            problems.update(edge_errors(change, require=True))
+                        if problems:
+                            raise WorkerRewriteRequired('；'.join(problems.values()),
+                                {'/decision' + key: value for key, value in problems.items()})
+                    _check_continuation_fields(step.draft, reader, snapshot, context['previous_research'])
                 except InvalidContinuation as exc:
                     return None, tuple(repairs), str(exc)
                 except WorkerFormatError as exc:
                     feedback = exc.feedback
-                    rewrite = isinstance(exc, WorkerRewriteRequired)
+                    structural_rewrite = _requires_structural_worker_rewrite(
+                        step.draft.get('decision'), snapshot.detail['evidence'], feedback)
+                    rewrite = isinstance(exc, WorkerRewriteRequired) or structural_rewrite
                 step = session.advance(feedback=feedback, rewrite=rewrite)
                 if step.status == 'complete':
                     return step.draft, tuple(repairs), None
@@ -683,6 +775,7 @@ class ReviewCoordinator:
                                                       request.feedback, draft=request.draft, mode=request.mode,
                                                       previous_result=request.previous_result)
             repairs.append((response, request.metadata()))
+            context['previous_research'] = web_research([*context['previous_research'], *(response.tool_calls or [])])
             step = session.advance(response=response)
 
     def prepare_serial(self, claim: Claim, previous: Review | None = None, *, fallback: Review | None = None) -> Review:

@@ -32,10 +32,14 @@ def _group_research(db, ticket):
         prior = dict(row)
         prior['decision'] = json.loads(prior.pop('decision_json') or '{}')
         prior['sources'] = _research_sources(db, row['id'])
-        prior['evidence'] = [dict(ev) for ev in db.all(
-            """SELECT e.message_id,e.proposal_id,p.proposed_name,p.kind,e.quote
+        prior['evidence'] = []
+        for ev in db.all(
+            """SELECT e.message_id,e.proposal_id,p.proposed_name,p.kind,e.quote,p.raw_json AS proposal_json
                FROM ticket_evidence e JOIN tag_proposals p ON p.id=e.proposal_id
-               WHERE e.ticket_id=? ORDER BY e.created_at,e.message_id,e.proposal_id""", (row['id'],))]
+               WHERE e.ticket_id=? ORDER BY e.created_at,e.message_id,e.proposal_id""", (row['id'],)):
+            evidence = dict(ev)
+            evidence['candidate'] = json.loads(evidence.pop('proposal_json') or '{}')
+            prior['evidence'].append(evidence)
         rounds.append(prior)
     return {'group': group, 'prior_rounds': rounds}
 
@@ -45,14 +49,18 @@ def ticket_detail(db: Database, tid: str) -> dict[str, Any]:
     if not ticket:
         return _proposal_detail(db, tid)
     evidence = []
-    for ev in db.all('SELECT e.*,m.raw_json,p.proposed_name,p.kind FROM ticket_evidence e JOIN messages m ON m.id=e.message_id JOIN tag_proposals p ON p.id=e.proposal_id WHERE ticket_id=? ORDER BY e.created_at,e.message_id,e.proposal_id', (tid,)):
+    for ev in db.all('SELECT e.*,m.raw_json,p.proposed_name,p.kind,p.raw_json AS proposal_json FROM ticket_evidence e JOIN messages m ON m.id=e.message_id JOIN tag_proposals p ON p.id=e.proposal_id WHERE ticket_id=? ORDER BY e.created_at,e.message_id,e.proposal_id', (tid,)):
         row = dict(ev)
         row['message'] = json.loads(row.pop('raw_json'))
+        candidate = json.loads(row.pop('proposal_json') or '{}')
         if row['kind'] == 'object':
-            stage = stage_row(db, row['message_id'], 'tagger') or {}
-            candidates = json.loads(stage.get('result_json') or '{}').get('proposals', [])
-            key = (row['proposed_name'], row['kind'], row['quote'])
-            candidate = next((item for item in candidates if _proposal_key(item) == key), {})
+            if not candidate:
+                from .chains import _proposal_id
+
+                stage = stage_row(db, row['message_id'], 'tagger') or {}
+                candidates = json.loads(stage.get('result_json') or '{}').get('proposals', [])
+                candidate = next((item for item in candidates
+                                  if _proposal_id(row['message_id'], item) == row['proposal_id']), {})
             row['candidate'] = {field: value for field, value in candidate.items() if field != 'observations'}
         evidence.append(row)
     ticket = dict(ticket)
@@ -72,8 +80,16 @@ def ticket_outline(db: Database, tid: str) -> dict[str, Any]:
             'seq': proposal.get('seq'), 'chain_id': proposal.get('chain_id'),
             'chain_position': proposal.get('chain_position'), 'eligible': proposal['eligible'],
             'review_status': 'not_created',
+            **({'path': item['path']} if item.get('path') else {}),
         }
-    return {k: ticket[k] for k in ('id','status','kind','proposed_name','title','question','last_activity_at')}
+    outline = {k: ticket[k] for k in ('id','status','kind','proposed_name','title','question','last_activity_at')}
+    proposal = db.one('''SELECT p.raw_json FROM ticket_evidence e
+        JOIN tag_proposals p ON p.id=e.proposal_id WHERE e.ticket_id=?
+        ORDER BY e.created_at,e.proposal_id LIMIT 1''', (tid,))
+    path = json.loads(proposal['raw_json'] or '{}').get('path') if proposal else None
+    if path:
+        outline['path'] = path
+    return outline
 
 
 def _proposal_route(db, tid):
@@ -132,16 +148,26 @@ def _open_message_tickets(db: Database, mid: str) -> list:
                      WHERE e.message_id=? AND t.status IN ('queued','running') ORDER BY t.id""", (mid,))
 
 
-def _proposal_key(proposal: dict[str, Any]) -> tuple[str, str, str]:
-    return proposal['name'], proposal['kind'], proposal['quote']
+def _proposal_key(proposal: dict[str, Any]) -> tuple[str, str, str, str | None]:
+    path = proposal.get('path') or {}
+    return proposal['name'], proposal['kind'], proposal['quote'], path.get('path_id') or proposal.get('path_id')
 
 
 def _routed_evidence(db: Database, mid: str) -> list:
-    return db.all('''SELECT p.proposed_name AS name,p.kind,e.quote,t.id AS ticket_id,t.status AS ticket_status
+    result = []
+    for row in db.all('''SELECT p.proposed_name AS name,p.kind,e.quote,e.proposal_id,
+                     p.raw_json AS proposal_json,t.id AS ticket_id,t.status AS ticket_status
                      FROM ticket_evidence e
                      LEFT JOIN tag_proposals p ON p.id=e.proposal_id
                      LEFT JOIN tickets t ON t.id=e.ticket_id
-                     WHERE e.message_id=? ORDER BY e.ticket_id,e.proposal_id''', (mid,))
+                     WHERE e.message_id=? ORDER BY e.ticket_id,e.proposal_id''', (mid,)):
+        item = dict(row)
+        candidate = json.loads(item.pop('proposal_json') or '{}')
+        item['path'] = candidate.get('path')
+        item['path_id'] = (item['path'] or {}).get('path_id')
+        item['scope_hint'] = candidate.get('scope_hint')
+        result.append(item)
+    return result
 
 
 def list_tags(db: Database) -> list[dict[str, Any]]:

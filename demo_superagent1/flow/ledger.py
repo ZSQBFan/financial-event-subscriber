@@ -82,6 +82,71 @@ def _payload_fingerprint(payload: dict[str, Any]) -> str:
     return hashlib.sha256(_json(payload).encode()).hexdigest()
 
 
+def validate_handoff_paths(payload: dict[str, Any]) -> None:
+    """Check the article's own paths, independently of the current directory."""
+    paths = payload.get('tag_paths')
+    if not isinstance(paths, list):
+        raise ValueError('tag_paths must be a list')
+    path_ids, names = set(), set()
+    names_by_id, ids_by_name = {}, {}
+    for path in paths:
+        if not isinstance(path, dict) or not isinstance(path.get('path_id'), str) or not path['path_id']:
+            raise ValueError('invalid tag path ID')
+        if path['path_id'] in path_ids:
+            raise ValueError('duplicate tag path ID')
+        path_ids.add(path['path_id'])
+        if not isinstance(path.get('why'), str) or not path['why'].strip():
+            raise ValueError('tag path requires a reason')
+        nodes = path.get('nodes')
+        if not isinstance(nodes, list) or not nodes:
+            raise ValueError('tag path requires nodes')
+        seen = set()
+        for node in nodes:
+            if not isinstance(node, dict) or any(
+                    not isinstance(node.get(key), str) or not node[key].strip()
+                    for key in ('object_id', 'name', 'quote')):
+                raise ValueError('invalid tag path node reference or evidence')
+            if node['object_id'] in seen:
+                raise ValueError('duplicate tag path node')
+            seen.add(node['object_id'])
+            if (names_by_id.setdefault(node['object_id'], node['name']) != node['name']
+                    or ids_by_name.setdefault(node['name'], node['object_id']) != node['object_id']):
+                raise ValueError('inconsistent tag path object reference identity')
+            names.add(node['name'])
+    tags = payload.get('tags')
+    if not isinstance(tags, list) or any(not isinstance(tag, dict)
+                                        or not isinstance(tag.get('tag_name'), str)
+                                        or not tag['tag_name'].strip() for tag in tags):
+        raise ValueError('invalid direct tags')
+    if len({tag['tag_name'] for tag in tags}) != len(tags):
+        raise ValueError('duplicate direct tags')
+    if names != {tag['tag_name'] for tag in tags}:
+        raise ValueError('tag path nodes differ from direct tags')
+
+
+def handoff_result_fingerprint(payload: dict[str, Any]) -> str:
+    metadata = {'event_id', 'revision', 'payload_hash', 'supersedes', 'result_fingerprint'}
+    return _payload_fingerprint({key: value for key, value in payload.items() if key not in metadata})
+
+
+def handoff_payload_hash(payload: dict[str, Any]) -> str:
+    return _payload_fingerprint({key: value for key, value in payload.items()
+                                 if key not in {'payload_hash', 'event_id'}})
+
+
+def validate_handoff_payload(payload: dict[str, Any]) -> None:
+    validate_handoff_paths(payload)
+    if payload.get('schema_version') != '1.2':
+        raise ValueError('unsupported handoff schema version')
+    if payload.get('result_fingerprint') != handoff_result_fingerprint(payload):
+        raise ValueError('handoff result fingerprint mismatch')
+    if payload.get('payload_hash') != handoff_payload_hash(payload):
+        raise ValueError('handoff payload hash mismatch')
+    if payload.get('event_id') != stable_id('event', payload.get('message_id'),
+                                             payload.get('revision'), payload['payload_hash']):
+        raise ValueError('handoff event ID mismatch')
+
+
 def _stored_worker_result(db: Database, role: str, *, original_id: str | None = None, repair_attempt=None):
     for row in db.all('SELECT * FROM model_runs WHERE role=? ORDER BY created_at DESC', (role,)):
         response = json.loads(row['response_json'] or '{}')

@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from demo_superagent1.db import Database, now
 from demo_superagent1.model import ModelAdapter, ModelResult
+from demo_superagent1.tests.citation_fixture import fixture_citation, live_review_result
 from demo_superagent1.pipeline import ingest_message, review_pending
 
 
@@ -47,12 +48,16 @@ class ObjectPipelineTests(unittest.TestCase):
                 'object_children', {'parent_ids': [accelerators]})['children'][accelerators]])
             self.assertEqual(['Blackwell'], [tag['name'] for tag in lookup(
                 'object_lookup', {'queries': ['blackwell']})['matches']['blackwell']])
-            return ModelResult({'tags': [{'object_id': accelerators, 'quote': 'NVIDIA accelerators'}]},
+            return ModelResult({'paths': [{'why': 'Demand for NVIDIA accelerators', 'nodes': [
+                {'object_id': nvidia, 'quote': 'NVIDIA'},
+                {'object_id': accelerators, 'quote': 'NVIDIA accelerators'}]}]},
                                'live', 'fixture', prompt, 0)
 
         with patch.object(model, 'request', side_effect=reply):
             ingest_message(self.db, message, model)
-        self.assertEqual(['NVIDIA accelerators'], [row[0] for row in self.db.all('SELECT tag_name FROM message_tags')])
+        self.assertEqual(['NVIDIA', 'NVIDIA accelerators'],
+                         [row[0] for row in self.db.all('SELECT tag_name FROM message_tags ORDER BY tag_name')])
+        self.assertEqual(self.db.one('SELECT count(*) FROM tickets')[0], 0)
 
     def test_tagger_regenerates_then_patches_object_id_in_original_context(self):
         copper = self.seed('Copper')
@@ -297,7 +302,7 @@ class ObjectPipelineTests(unittest.TestCase):
         replies = iter([
             {'decision': 'approve', 'research_body': 'CDU lead time describes deliveries.', 'aliases': [],
              'one_liner': 'Lead time of CDUs', 'scope_hint': 'CDU deliveries',
-             'external_citations': [{'source_url': 'https://example.test/definition', 'quote': 'Delivery lead time'}]},
+             'external_citations': [fixture_citation('definition', 'Delivery lead time')]},
             {'patches': [{'path': '/kind', 'value': None}]},
             {'patches': [{'path': '/kind', 'value': 'object', 'op': 'add'}]},
             {'patches': [{'path': '/kind', 'value': 'object'}]},
@@ -305,7 +310,7 @@ class ObjectPipelineTests(unittest.TestCase):
 
         def reply(prompt, context, **options):
             contexts.append(context)
-            return ModelResult(next(replies), 'live', 'fixture', prompt, 0)
+            return live_review_result(next(replies), 'live', 'fixture', prompt, 0)
 
         with patch.object(model, 'request', side_effect=reply):
             result = review_pending(self.db, model)
@@ -327,7 +332,7 @@ class ObjectPipelineTests(unittest.TestCase):
                 'aliases': [], 'one_liner': 'The shelter index',
                 'scope_hint': 'Tracks CPI shelter',
                 'citations': [{'message_id': 'rewrite', 'quote': message['title']}],
-                'external_citations': [{'source_url': 'https://example.test/cpi', 'quote': message['body']}]}
+                'external_citations': [fixture_citation('cpi', 'The CPI shelter index excludes home sale prices.')]}
         original = {**full, 'extra_note': 'excludes home sale prices'}
         fixed = {**full, 'scope_hint': 'Tracks CPI shelter; excludes home sale prices'}
         contexts = []
@@ -337,7 +342,7 @@ class ObjectPipelineTests(unittest.TestCase):
             if len(contexts) > 1:
                 self.assertFalse(self.db.all('SELECT * FROM worker_decisions'))
             payload = [original, {'patches': [{'path': '/extra_note', 'value': None}]}, fixed][len(contexts) - 1]
-            return ModelResult(payload, 'live', 'fixture', prompt, 0)
+            return live_review_result(payload, 'live', 'fixture', prompt, 0)
 
         with patch.object(model, 'request', side_effect=reply):
             result = review_pending(self.db, model, concurrency=1)
@@ -369,7 +374,9 @@ class ObjectPipelineTests(unittest.TestCase):
                                         'observations': [{'status': 'widened', 'quote': message['body']}]}]},
                              'fake', 'fixture', '', 0)
         with patch.object(model, 'tag', return_value=result):
-            ingest_message(self.db, message, model)
+            intake = ingest_message(self.db, message, model)
+        self.assertEqual(intake['status'], 'waiting_review')
+        review_pending(self.db, model)
         text = StringIO()
         argv = ['sa1', '--db', str(self.directory / 'source.sqlite'), 'object-history', parent, '--include-descendants']
         with redirect_stdout(text), patch('sys.argv', argv):
@@ -379,7 +386,7 @@ class ObjectPipelineTests(unittest.TestCase):
         self.assertEqual([(row['id'], row['body']) for row in history['messages']], [('spread', message['body'])])
         self.assertIsNone(self.db.one("SELECT name FROM sqlite_master WHERE name='object_observations'"))
         checkpoint = self.db.one("SELECT result_json FROM stage_ledger WHERE message_id='spread' AND stage='tagger'")[0]
-        self.assertNotIn('observations', json.loads(checkpoint)['tags'][0])
+        self.assertNotIn('observations', json.loads(checkpoint)['proposals'][0]['path']['nodes'][0])
 
     def test_hierarchical_prompts_and_directory_tools_only_index_objects(self):
         from demo_superagent1.prompts import tagger_prompt, worker_prompt
@@ -433,7 +440,7 @@ class ObjectPipelineTests(unittest.TestCase):
         identity = self.db.one('SELECT id FROM object_nodes WHERE tag_name=?', ('CDU lead time',))[0]
         self.assertEqual([row['body'] for row in query_messages(self.db, identity)], [source['body']])
 
-    def test_durable_review_regroups_and_keeps_direct_evidence(self):
+    def test_durable_review_adds_assignable_parent_and_keeps_direct_evidence(self):
         from demo_superagent1.durable_pipeline import enqueue, run_pipeline, sqlite_delivery
         from demo_superagent1.objects import load_object_index, query_messages
         from demo_superagent1.pipeline import apply_worker_decision
@@ -451,9 +458,14 @@ class ObjectPipelineTests(unittest.TestCase):
 
             def review(self, ticket, evidence, index, feedback=None, history_lookup=None):
                 result = super().review(ticket, evidence, index, feedback, history_lookup)
+                if ticket['proposed_name'] == 'Blackwell':
+                    result.payload.update(tag_name='Blackwell', aliases=[])
+                    return result
                 result.payload['placement'] = {
                     'parent_ids': ['new:dc'],
-                    'new_nodes': [{'ref': 'new:dc', 'name': 'Data center products', 'parent_ids': [nvidia]}],
+                    'new_nodes': [{'ref': 'new:dc', 'name': 'Data center products',
+                                   'one_liner': 'NVIDIA data center product portfolio',
+                                   'scope_hint': 'NVIDIA products for data center workloads', 'parent_ids': [nvidia]}],
                     'reparent': [{'child_id': blackwell, 'remove_parent_ids': [nvidia], 'add_parent_ids': ['new:dc']}],
                 }
                 return result
@@ -469,11 +481,19 @@ class ObjectPipelineTests(unittest.TestCase):
         stats = run_pipeline(self.db, model, deliver, taggers=1, reviewers=1, batch_ordered=True)
         self.assertEqual(1, stats['delivered'])
         self.assertEqual(['Blackwell', 'NVIDIA ARM CPU'], sorted(tag['tag_name'] for tag in deliveries[0]['tags']))
-        ticket = self.db.one('SELECT id, decision_json FROM tickets')
-        self.assertTrue(apply_worker_decision(self.db, ticket['id'], json.loads(ticket['decision_json']))['idempotent'])
+        tickets = self.db.all('SELECT id, proposed_name, status, decision_json FROM tickets')
+        self.assertEqual({'Blackwell', 'NVIDIA ARM CPU'}, {ticket['proposed_name'] for ticket in tickets})
+        for ticket in tickets:
+            self.assertEqual('completed', ticket['status'])
+            decision = json.loads(ticket['decision_json'])
+            if ticket['proposed_name'] == 'Blackwell':
+                self.assertNotIn('placement', decision)
+            self.assertTrue(apply_worker_decision(self.db, ticket['id'], decision)['idempotent'])
         index = {row['name']: row for row in load_object_index(self.db)}
         group = index['Data center products']
-        self.assertFalse(group['assignable'])
+        self.assertTrue(group['assignable'])
+        self.assertEqual(1, self.db.one("SELECT count(*) FROM tags WHERE name='Data center products' AND kind='object'")[0])
+        self.assertEqual([], query_messages(self.db, group['id']))
         self.assertEqual(index['Blackwell']['id'], blackwell)
         self.assertEqual(index['Blackwell']['parents'], [group['id']])
         self.assertEqual(index['NVIDIA ARM CPU']['parents'], [group['id']])

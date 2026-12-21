@@ -132,13 +132,13 @@ Router 每个提案首次选择后最多修正三次，读取摘要、详情和 
 
 两种顺序都要求同一非空研究组或证据消息有交集的工单依次审核。每次派单重新核对在途工单的归属，直到结案才释放占用。`ready` 先让长时间被跳过的合格候选获得优先权，再依次选择与在途工单无详情关联的异树候选、未知树候选、同树候选，最后选择有详情关联的候选。同树或详情关联只作软避让，有合格工单就继续派发，不为避让空等，也不另加同树或关联并发上限。FIFO 领取、提交顺序及冻结批次的路由屏障保持原规则。
 
-Tagger 优先复用适用的已有对象。新提案可以建议本轮可见、范围明确包含它的最近直接父级，包括导航分组。缺省或空数组允许提出顶层对象。建议不产生挂标或目录边，最终位置由 Worker 审核。
+Tagger 从原文支持的最大业务对象向下组织一条或多条有序路径。每个节点都保留引文，全部获批节点构成消息的直接标签。完整命中已有根到目标的连续路径可直通。缺根、跳级、非根单点和含新节点的路径交给 Worker 逐级审核。Worker 单独确认全局目录的包含关系，可以补上级、回挂旧子树。原文中相邻的节点不自动连边，目录补层也不改变原文路径。各层都是可直接挂标的普通对象。详见[路径与目录规格](sa1-tag-paths.md)。
 
 派单时沿当前目录的全部父路径求根。没有有效父级时，只用本条消息中来源为 `superagent-1` 的直接挂标，以及同组已批准或修改后批准的最终对象。两类线索按对象 ID 去重，每个对象为每个可达根投一票。票数相同则比较树中有效可挂标对象的去重数量，仍相同则按根 ID 升序选取。没有有效票时保持未知。
 
 对象 Worker 默认收到相关树的完整对象、所有顶层节点的业务信息及其他根的一层轻量子节点索引。可用 `review_catalog` 查精确名称、别名或 ID，`object_lookup` 按片段查找，`object_children` 读直接下级，`object_details` 读详情。判决的 `used_root_ids` 记录实际用于比较或排除的根。展示根本身不会使所有后代都成为审核依赖。
 
-提交时复核工单归属、消息证据、研究组、已读历史、相关树及实际判决目标。目录查询包含空结果，查空后出现匹配别名也会触发续审。改层或多父对象沿新旧路径检查。确认无关的另一棵树新增、改定义或增加无关别名可沿用原判。Tagger 仍按全目录检查快照。
+提交时复核工单归属、消息证据、研究组、已读历史、相关树及实际判决目标。目录查询包含空结果，查空后出现匹配别名也会触发续审。改层或多父对象沿新旧路径检查。确认无关的另一棵树新增、改定义或增加无关别名可沿用原判。Tagger 在层级实跑中复核根目录、查询结果与路径依赖，轨迹不足时重新打标。
 
 详情关联工单若已先结案，Worker 初审会收到其最终落地且当前可挂标的对象，按最终对象而非原提案名比较。若当前判决将新建对象，建标前发现关联工单的并发结果发生变化，即使双方属于不同树，也将变化并入已有增量复核。Worker 可用 `keep` 并说明两个对象为何保持独立，或显式修订为复用已有对象；程序不自动合并，也不增加相似度判断。仅有关联记录且产生可用最终对象时才有这道补查，未读取详情的疑似同义提案仍可能漏判。
 
@@ -152,11 +152,15 @@ Tagger 优先复用适用的已有对象。新提案可以建议本轮可见、�
 
 ```bash
 python3 -B -m demo_superagent1.cli --db "$run_dir/replay/sa1.sqlite" objects
+python3 -B -m demo_superagent1.cli --db "$run_dir/replay/sa1.sqlite" message-paths "$message_id"
+python3 -B -m demo_superagent1.cli --db "$run_dir/replay/sa1.sqlite" path-history "$industry_id" "$product_id" --start
 python3 -B -m demo_superagent1.cli --db "$run_dir/replay/sa1.sqlite" object-history "$object_id" --include-descendants
 python3 -B -m demo_superagent1.cli --db "$run_dir/replay/sa1.sqlite" export "$run_dir/handoffs.jsonl"
 ```
 
-`objects --lookup NAME` 查对象，`objects --children OBJECT_ID` 查直接下级。`object-history` 默认只查直接挂标，加 `--include-descendants` 汇总后代并按消息去重。要继续处理已有库的队列，用 `pipeline --sink-db "$run_dir/replay/sink.sqlite"`，加 `--retry-failed` 重试失败项。恢复分层运行时沿用原来的 `--mode`、`--taxonomy` 和模型环境。已有平面检查点和待审工单可在当前版本接续。需要让旧消息从头按平面规则打标时，使用 [历史归档](sa1-legacy-archive.md)。有冻结批次要求的对照运行应使用独立新目录从原清单回放。
+`objects --lookup NAME` 查对象，`objects --children OBJECT_ID` 查直接下级。`object-history` 默认只查直接挂标，加 `--include-descendants` 汇总后代并按消息去重。`message-paths` 读取文章链和引文。`path-history` 要求所有给定 ID 按顺序出现在同一条链中，允许中间还有其他对象，加 `--start` 要求从首个给定 ID 开始。交付协议 `1.2` 的 `tag_paths` 保留各条链，`tags` 保留去重并集。
+
+本轮开发版使用新库。旧库缺少原文路径时，请从原清单重放到新目录。平面版复现见[历史归档](sa1-legacy-archive.md)。要继续处理本版已有库的队列，用 `pipeline --sink-db "$run_dir/replay/sink.sqlite"`，加 `--retry-failed` 重试失败项。恢复时沿用原来的 `--mode`、`--taxonomy` 和模型环境。
 
 打开已有数据库时自动创建 `ticket_inspections` 及索引，保留原有工单和判决，不回填历史详情读取记录。
 

@@ -26,7 +26,7 @@ from . import intake
 from .intake import (finish_intake, intake_steps, needs_tagger, prepare_tagger,
                       prepared_is_current)
 from .model_wait import PendingModelWork, TaggerCall, run_inline
-from .ledger import set_stage, stage_row
+from .ledger import set_stage, stage_row, validate_handoff_payload
 from .group_research import inspection_links, review_identities
 from .review import ReviewCoordinator
 from .review_dispatch import ReviewQueue, select_review
@@ -79,6 +79,9 @@ class _CountingBoundedSemaphore(BoundedSemaphore):
 
 def sqlite_delivery(path: str | Path, payload: dict) -> dict:
     """Commit the sink's effect and deduplication key in one transaction."""
+    validate_handoff_payload(payload)
+    if payload.get('status') != 'tagged' or not payload['tags'] or payload.get('unresolved') != []:
+        raise ValueError('handoff is not ready')
     event_id = payload['event_id']
     body = json.dumps(payload, ensure_ascii=False, sort_keys=True)
     conn = sqlite3.connect(path)
