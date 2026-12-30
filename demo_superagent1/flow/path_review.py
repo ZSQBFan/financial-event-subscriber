@@ -1,14 +1,65 @@
 """Review article path nodes independently of the persistent directory graph."""
 from __future__ import annotations
 
+import json
+
 from ..db import now
 from ..objects import apply_placement, ensure_object
+from ..output_repair import MISSING, describe_value
 from ..quotes import find_quote
 
 
 def evidence_paths(evidence):
     return [(ev, ev.get('candidate', {}).get('path')) for ev in evidence
             if isinstance(ev.get('candidate', {}).get('path'), dict)]
+
+
+def article_structure_errors(db, evidence, decision):
+    """Validate article path coverage without applying catalog or edge rules.
+
+    This is intentionally smaller than ``validate_path_review``: raw AW output
+    still contains provisional refs, while the full path validator runs after
+    CW definitions have been materialized by the Final Gate.
+    """
+    from .article_adjustments import adjustment_errors
+
+    errors = adjustment_errors(evidence_paths(evidence), decision, normalize=False)
+    expected = {}
+    for ev, path in evidence_paths(evidence):
+        pid, nodes = path.get('path_id'), path.get('nodes')
+        if not isinstance(pid, str) or not isinstance(nodes, list) or not nodes:
+            continue
+        for position, node in enumerate(nodes[:-1]):
+            if isinstance(node, dict):
+                expected[(pid, position)] = (ev, node)
+
+    rows = decision.get('path_review', [])
+    reviewed = {(row.get('path_id'), row.get('position')) for row in rows
+                if isinstance(row, dict)} if isinstance(rows, list) else set()
+    terminal_names = set()
+    if decision.get('decision') == 'approve':
+        terminal_names.add(decision.get('tag_name'))
+    elif decision.get('decision') == 'approve_with_changes':
+        terminal_names.add(decision.get('merge_to_existing' if decision.get('change') == 'merge_to_existing'
+                                       else 'tag_name'))
+    for key, (ev, node) in expected.items():
+        if key in reviewed:
+            continue
+        object_id = node.get('object_id')
+        if not isinstance(object_id, str) or not object_id.strip():
+            errors['/path_review'] = (
+                f'path_review 缺少待解析前缀 {[key]!r}；有效正式前缀默认保留，末端由主判决审核。')
+            continue
+        row = db.one('''SELECT t.name FROM object_nodes n JOIN tags t ON t.name=n.tag_name
+                        WHERE n.id=? AND t.kind='object' AND t.status='active' ''', (object_id,))
+        if row is not None and row[0] in terminal_names and ev['message_id'] not in {
+                item.get('message_id') for item in decision.get('message_assessments', [])
+                if isinstance(item, dict) and item.get('applicability') in ('does_not_apply', 'unresolved')
+        }:
+            errors['/path_review'] = (
+                f'默认保留前缀 {[key]!r} 与末端指向同一对象。请核对末端判决；'
+                '确需删除重复前缀时，以 reject 行给出 source、quote 和 reason。')
+    return errors
 
 
 def _active_object(conn, identity):
@@ -19,7 +70,7 @@ def _active_object(conn, identity):
         "WHERE n.id=? AND t.kind='object' AND t.status='active'", (identity,)).fetchone()
 
 
-def validate_path_review(db, evidence, decision, *, normalize=False):
+def validate_path_review(db, evidence, decision, *, normalize=False, catalog_refs=()):
     """Return pointer-addressed defects; prefix actions never imply directory edges."""
     from .article_adjustments import adjustment_errors
     errors = adjustment_errors(evidence_paths(evidence), decision, normalize=normalize)
@@ -42,8 +93,8 @@ def validate_path_review(db, evidence, decision, *, normalize=False):
     rows = decision.get('path_review', [])
     if not isinstance(rows, list):
         return {**errors, '/path_review': 'path_review 须为数组。'}
-    seen, refs, prefix_names = set(), set(), set()
-    action_fields = {'object_id', 'name', 'one_liner', 'scope_hint', 'ref', 'source', 'quote'}
+    seen, refs, prefix_names = set(), set(catalog_refs), set()
+    action_fields = {'object_id', 'name', 'one_liner', 'scope_hint', 'aliases', 'ref', 'source', 'quote'}
     for index, row in enumerate(rows):
         base = f'/path_review/{index}'
         if not isinstance(row, dict):
@@ -71,8 +122,9 @@ def validate_path_review(db, evidence, decision, *, normalize=False):
             action == 'new' or (action == 'reuse' and not same_identity)))
         if not same_identity or 'reason' in row:
             if not isinstance(row.get('reason'), str) or not row['reason'].strip():
-                errors[f'{base}/reason'] = '请给出非空审核理由。'
-        allowed = {'reuse': {'object_id'}, 'new': {'name', 'one_liner', 'scope_hint', 'ref'}}
+                errors[f'{base}/reason'] = (f'{base}/reason 收到 {describe_value(row.get("reason", MISSING))}。'
+                                           '请给出非空审核理由。')
+        allowed = {'reuse': {'object_id'}, 'new': {'name', 'one_liner', 'scope_hint', 'aliases', 'ref'}}
         permitted = allowed.get(action, set()) if isinstance(action, str) else set()
         if removes_original:
             permitted |= {'source', 'quote'}
@@ -81,9 +133,11 @@ def validate_path_review(db, evidence, decision, *, normalize=False):
         if removes_original and key in expected:
             ev, _ = expected[key]
             if row.get('source') != ev['message_id']:
-                errors[f'{base}/source'] = f'删除或替换路径节点须引用本路径所属的消息 ID {ev["message_id"]!r}。'
+                errors[f'{base}/source'] = (f'{base}/source 收到 {describe_value(row.get("source", MISSING))}。'
+                                           f'删除或替换路径节点须引用本路径所属的消息 ID {ev["message_id"]!r}。')
             if not (quote := find_quote(ev['message'], row.get('quote'))):
-                errors[f'{base}/quote'] = '请从本路径所属消息的标题或正文连续摘录能支持本项冲突理由的逐字引文。'
+                errors[f'{base}/quote'] = (f'{base}/quote 收到 {describe_value(row.get("quote", MISSING))}。'
+                                          '请从本路径所属消息的标题或正文连续摘录能支持本项冲突理由的逐字引文。')
             elif normalize:
                 row['quote'] = quote
         if action == 'reuse':
@@ -113,6 +167,20 @@ def validate_path_review(db, evidence, decision, *, normalize=False):
             for field in ('name', 'one_liner', 'scope_hint'):
                 if not isinstance(row.get(field), str) or not row[field].strip():
                     errors[f'{base}/{field}'] = '新建前缀须给出非空名称、定义与范围。'
+            aliases = row.get('aliases', [])
+            if not isinstance(aliases, list):
+                errors[f'{base}/aliases'] = '新建前缀别名须为字符串数组。'
+            else:
+                seen_aliases = set()
+                for alias_index, alias in enumerate(aliases):
+                    alias_path = f'{base}/aliases/{alias_index}'
+                    if not isinstance(alias, str) or not alias.strip():
+                        errors[alias_path] = '新建前缀别名须为非空字符串。'
+                        continue
+                    normalized = alias.strip().casefold()
+                    if normalized == row.get('name', '').strip().casefold() or normalized in seen_aliases:
+                        errors[alias_path] = '别名不得与规范名或同组别名重复。'
+                    seen_aliases.add(normalized)
         if 'ref' in row:
             ref = row['ref']
             if action != 'new' or not isinstance(ref, str) or not ref.startswith('new:') or ref == 'new:' or ref in refs:
@@ -247,19 +315,49 @@ def path_changes(decision):
         for row in (rows if isinstance(rows, list) else []) if isinstance(row, dict))
 
 
-def apply_path_review(conn, evidence, decision, decision_id, target_name, applicable):
+def _coalesce_positions(group, positions, position_refs, bindings, terminal, formal_positions):
+    """Fold only identities independently verified by CW in this output chain."""
+    by_identity = {}
+    for position in group:
+        by_identity.setdefault(positions[position]['object_id'], []).append(position)
+    omit = set()
+    for identity, duplicates in by_identity.items():
+        if len(duplicates) < 2:
+            continue
+        refs = {position_refs.get(position) for position in duplicates}
+        canonical = {bindings.get(ref, ref) for ref in refs}
+        formal = all(formal_positions.get(p) == identity for p in duplicates)
+        provisional = (None not in refs and len(refs) == len(duplicates) and len(canonical) == 1
+                       and refs.intersection(bindings))
+        if not formal and not provisional:
+            raise ValueError('/path_review 审核后同一路径出现重复对象，请合并重复层或驳回该级。')
+        keep = terminal if terminal in duplicates else duplicates[0]
+        omit.update(position for position in duplicates if position != keep)
+    return [positions[position] for position in group if position not in omit]
+
+
+def apply_path_review(conn, evidence, decision, decision_id, target_name, applicable, *, catalog_refs=None,
+                      coalesced_refs=None, terminal_ref=None, formal_positions=None):
     """Write reviewed objects, explicit placement and article paths in the caller transaction."""
     from ..paths import save_path
 
     reviews = {(row['path_id'], row['position']): row for row in decision.get('path_review', [])}
-    refs, resolved, created = {}, {}, {}
+    refs, resolved, created = dict(catalog_refs or {}), {}, {}
+    bindings = coalesced_refs or {}
+    shared = set(bindings) | set(bindings.values())
     for key, row in reviews.items():
         if row['action'] == 'reject':
             continue
         if row['action'] == 'new':
             name = row['name']
             metadata = (row['one_liner'], row['scope_hint'])
-            if name in created:
+            wire_ref = row.get('ref')
+            canonical = bindings.get(wire_ref, wire_ref) if wire_ref in shared else None
+            if canonical in refs:
+                identity = refs[canonical]
+                if (stored := _active_object(conn, identity)) is None or stored[0] != name:
+                    raise ValueError('/path_review 本组临时复用的对象定义已变化。')
+            elif name in created:
                 identity, previous = created[name]
                 if previous != metadata:
                     raise ValueError(f'/path_review 同名新前缀 {name!r} 的定义或范围冲突。')
@@ -269,11 +367,15 @@ def apply_path_review(conn, evidence, decision, decision_id, target_name, applic
                 raise ValueError(f'/path_review 新建名称 {name!r} 已存在或命中别名，请核对范围并改为显式复用。')
             else:
                 conn.execute('INSERT INTO tags VALUES(?,?,?,?,?,?,?,?,?)',
-                             (name, 'object', '[]', row['one_liner'], row['scope_hint'], 'active', 'worker', now(),
+                             (name, 'object', json.dumps(row.get('aliases', []), ensure_ascii=False,
+                                                         separators=(',', ':')),
+                              row['one_liner'], row['scope_hint'], 'active', 'worker', now(),
                               next(ev['proposal_id'] for ev, path in evidence_paths(evidence) if path['path_id'] == key[0])))
                 identity = ensure_object(conn, name)
                 conn.execute('UPDATE object_nodes SET created_by_decision_id=? WHERE id=?', (decision_id, identity))
                 created[name] = identity, metadata
+            if canonical is not None:
+                refs[canonical] = identity
         else:
             identity = row['object_id']
             stored = _active_object(conn, identity)
@@ -283,6 +385,9 @@ def apply_path_review(conn, evidence, decision, decision_id, target_name, applic
         resolved[key] = {'object_id': identity, 'name': name}
         if row.get('ref'):
             refs[row['ref']] = identity
+    for source, target in bindings.items():
+        if target in refs:
+            refs[source] = refs[target]
     for _, original in evidence_paths(evidence):
         for position, node in enumerate(original['nodes'][:-1]):
             key = original['path_id'], position
@@ -306,16 +411,20 @@ def apply_path_review(conn, evidence, decision, decision_id, target_name, applic
     for ev in evidence:
         original = ev.get('candidate', {}).get('path')
         positions = {}
+        position_refs = {}
+        last = None
         if original:
             for position, node in enumerate(original['nodes'][:-1]):
                 if approved := resolved.get((original['path_id'], position)):
                     positions[position] = {**approved, 'quote': node['quote']}
+                    position_refs[position] = reviews.get((original['path_id'], position), {}).get('ref')
         if target_name and ev['message_id'] in applicable:
             assessment = next((row for row in decision.get('message_assessments', [])
                                if row['message_id'] == ev['message_id']), {})
             last = len(original['nodes']) - 1 if original else 0
             positions[last] = {'object_id': ensure_object(conn, target_name), 'name': target_name,
                                'quote': assessment.get('quote', ev['quote'])}
+            position_refs[last] = terminal_ref
         edit = adjustments.get(original['path_id']) if original else None
         if edit:
             for offset, extra in enumerate(edit.get('extra_nodes', [])):
@@ -336,9 +445,7 @@ def apply_path_review(conn, evidence, decision, decision_id, target_name, applic
             raise ValueError('/path_adjustments 实际批准位置发生变化，请重新审核。')
         groups = edit['paths'] if edit else [list(positions)] if positions else []
         for group in groups:
-            nodes = [positions[pos] for pos in group]
-            if len({node['object_id'] for node in nodes}) != len(nodes):
-                raise ValueError('/path_review 审核后同一路径出现重复对象，请合并重复层或驳回该级。')
+            nodes = _coalesce_positions(group, positions, position_refs, bindings, last, formal_positions or {})
             path = {'why': original['why'] if original else decision['research_body'], 'nodes': nodes}
             if edit:
                 from ..db import stable_id

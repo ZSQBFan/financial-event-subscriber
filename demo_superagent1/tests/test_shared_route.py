@@ -8,7 +8,8 @@ from unittest.mock import patch
 from demo_superagent1.config import REPAIR_LIMIT
 from demo_superagent1.db import Database
 from demo_superagent1.model import ModelAdapter, ModelResult
-from demo_superagent1.pipeline import ingest_message
+from demo_superagent1.tests.review_tree_fixture import seed_legacy_ticket
+from demo_superagent1.tests.test_router_links import route_legacy_checkpoint
 
 
 class SharedRouteTests(unittest.TestCase):
@@ -23,11 +24,13 @@ class SharedRouteTests(unittest.TestCase):
         }
 
     def seed_ticket(self):
-        model = ModelAdapter('fake')
-        with patch.object(model, 'tag', return_value=ModelResult(
-                {'proposals': [self.proposal]}, 'fake', 'fixture', '', 0)):
-            ingest_message(self.db, {'id': 'seed', 'title': self.proposal['quote']}, model)
-        return self.db.one('SELECT id FROM tickets')['id']
+        return seed_legacy_ticket(self.db, {'id': 'seed', 'title': self.proposal['quote']},
+                                  self.proposal)['id']
+
+    def route(self, mid, plan):
+        with patch.object(self.model, 'plan_proposal', side_effect=plan):
+            return route_legacy_checkpoint(self.db, mid, self.proposal['quote'],
+                                           [self.proposal], self.model)
 
     def test_ticket_inspection_does_not_consume_repair_attempt(self):
         ticket_id = self.seed_ticket()
@@ -47,10 +50,7 @@ class SharedRouteTests(unittest.TestCase):
             model_results.append(result)
             return result
 
-        with patch.object(self.model, 'tag', return_value=ModelResult(
-                {'proposals': [self.proposal]}, 'live', 'fixture', '', 0)), \
-             patch.object(self.model, 'plan_proposal', side_effect=plan_proposal):
-            ingest_message(self.db, {'id': 'inspection', 'title': self.proposal['quote']}, self.model)
+        self.route('inspection', plan_proposal)
 
         self.assertEqual(3, len(contexts))
         self.assertEqual(1, contexts[2]['attempt'])
@@ -75,10 +75,7 @@ class SharedRouteTests(unittest.TestCase):
             calls.append((context, previous_result))
             return malformed
 
-        with patch.object(self.model, 'tag', return_value=ModelResult(
-                {'proposals': [self.proposal]}, 'live', 'fixture', '', 0)), \
-             patch.object(self.model, 'plan_proposal', side_effect=plan_proposal):
-            outcome = ingest_message(self.db, {'id': 'malformed-route', 'title': self.proposal['quote']}, self.model)
+        outcome = self.route('malformed-route', plan_proposal)
 
         self.assertEqual(1 + REPAIR_LIMIT, len(calls))
         self.assertEqual('route_failed', outcome['status'])
@@ -106,10 +103,7 @@ class SharedRouteTests(unittest.TestCase):
                                  ('2000-01-01T00:00:00+00:00', ticket_id))
             return ModelResult(result, 'live', 'fixture', '', 0)
 
-        with patch.object(self.model, 'tag', return_value=ModelResult(
-                {'proposals': [self.proposal]}, 'live', 'fixture', '', 0)), \
-             patch.object(self.model, 'plan_proposal', side_effect=plan_proposal):
-            outcome = ingest_message(self.db, {'id': 'stale-candidate', 'title': self.proposal['quote']}, self.model)
+        outcome = self.route('stale-candidate', plan_proposal)
 
         self.assertEqual('waiting_review', outcome['status'])
         self.assertEqual(2, len(contexts))

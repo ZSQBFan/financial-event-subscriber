@@ -9,23 +9,24 @@ EMPTY = {'tags': [], 'proposals': []}
 
 
 class PendingTaggerTests(unittest.TestCase):
-    def test_double_empty_reconsiders_once_with_directory_tools(self):
+    def test_valid_empty_paths_do_not_request_the_same_decision_twice(self):
         model = ModelAdapter('live', taxonomy='hierarchical')
         message = {'id': 'm1', 'title': 'Chip availability', 'body': ''}
-        with patch.object(model, 'request', return_value=ModelResult(EMPTY, 'live', 'fixture', '', 0)) as request:
+        with patch.object(model, 'request', return_value=ModelResult({'paths': []}, 'live', 'fixture', '', 0)) as request:
             attempts = prepare_tagger(model, message, []).attempts
-        self.assertEqual(2, request.call_count)
+        self.assertEqual(1, request.call_count)
         self.assertTrue(request.call_args.kwargs['tools'])
-        self.assertEqual('reconsider_empty', attempts[-1][3]['mode'])
-        self.assertEqual(EMPTY, attempts[-1][1])
+        self.assertIsNone(attempts[-1][3])
+        self.assertEqual([], attempts[-1][1]['paths'])
 
-    def test_reconsideration_validates_and_repairs_recovered_candidate(self):
+    def test_broken_json_regenerates_then_repairs_recovered_candidate(self):
         model = ModelAdapter('live', taxonomy='hierarchical')
         message = {'id': 'm1', 'title': 'Trial', 'body': 'An unnamed sponsor expanded the trial.'}
-        responses = [EMPTY, {'proposals': [{'name': 'Clinical trials', 'scope_hint': 'Clinical trials',
+        responses = [None, {'proposals': [{'name': 'Clinical trials', 'scope_hint': 'Clinical trials',
                                            'quote': 'sponsor the trial'}]},
                      {'patches': [{'path': '/proposals/0/quote', 'value': 'An unnamed sponsor'}]}]
-        with patch.object(model, 'request', side_effect=[ModelResult(payload, 'live', 'fixture', '', 0)
+        with patch.object(model, 'request', side_effect=[ModelResult(payload, 'live', 'fixture', '', 0,
+                                                        error=None if payload else 'invalid model JSON: truncated')
                                                         for payload in responses]) as request:
             attempts = prepare_tagger(model, message, []).attempts
         self.assertEqual(3, request.call_count)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import sqlite3
 import threading
 import unittest
 from contextlib import closing
@@ -11,13 +12,16 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from demo_superagent1 import pipeline
-from demo_superagent1.config import REPAIR_LIMIT
-from demo_superagent1.flow import intake, routing, worker
+from demo_superagent1.flow import intake, scheduler
+from demo_superagent1.flow.dual_scheduler import DualTicketStore
 from demo_superagent1.flow.review import ReviewCoordinator
 from demo_superagent1.db import Database
 from demo_superagent1.durable_pipeline import coordinator_lock, enqueue, run_pipeline, sqlite_delivery
 from demo_superagent1.model import ModelAdapter, ModelResult
-from demo_superagent1.tests.citation_fixture import fixture_citation, fixture_fetches, live_review_result
+from demo_superagent1.paths import load_paths
+from demo_superagent1.tests.citation_fixture import fixture_citation
+from demo_superagent1.tests.paths_acceptance_fixture import approve_article, existing, path
+from demo_superagent1.tests.test_chain_acceptance import ConfirmingModel, result
 from demo_superagent1.objects import apply_placement, ensure_object
 
 
@@ -36,6 +40,24 @@ class ObjectFixtureModel(ModelAdapter):
             result.payload['proposals'] = [{'name': name, 'quote': name, 'scope_hint': name}]
         return result
 
+    def review_aw(self, ticket, message, context, previous_result=None):
+        return self.reply(approve_article(message))
+
+    def review_cw(self, ticket, request, message, context, previous_result=None):
+        name = request['name']
+        return self.reply(dict(decision='create', object_ref=request['object_ref'], name=name,
+                               one_liner=name, scope_hint=name,
+                               reason='The source identifies a distinct object.'))
+
+    def plan_proposal(self, *args, **kwargs):
+        raise AssertionError('object work must not enter the legacy Router')
+
+    def review(self, *args, **kwargs):
+        raise AssertionError('object work must not enter the legacy Worker')
+
+    def reply(self, payload):
+        return ModelResult(payload, 'fake', self.model, 'durable fixture', 0)
+
 
 class DurablePipelineTests(unittest.TestCase):
     def setUp(self):
@@ -53,20 +75,34 @@ class DurablePipelineTests(unittest.TestCase):
                          (name, 'object', '[]', name, name, 'active', 'fixture', 'now', None))
             return ensure_object(conn, name)
 
-    def test_running_router_does_not_hold_up_ready_delivery(self):
+    def queue_ready(self, *messages):
+        """Produce real AW/FinalGate handoffs; stop only the outbox sender."""
+        for message in messages:
+            enqueue(self.db, message)
+        with patch.object(scheduler.Pipeline, '_schedule_delivery', return_value=False):
+            report = run_pipeline(self.db, ObjectFixtureModel(), partial(sqlite_delivery, self.sink), poll_interval=.001)
+        self.assertEqual((report['dual_ticket_failed_rows'], report['delivery_attempts']), (0, 0), report)
+        for message in messages:
+            self.assertEqual(tuple(self.db.one('''SELECT h.status,d.status FROM handoffs h
+                JOIN handoff_delivery d ON d.event_id=h.event_id WHERE h.message_id=?''', (message['id'],))),
+                             ('ready', 'queued'))
+
+    def seed_ready_pair(self):
         self.seed('Seed')
-        for mid in ('ready-first', 'ready-second'):
-            pipeline.ingest_message(self.db, {'id': mid, 'title': 'Seed'}, ObjectFixtureModel())
+        self.queue_ready(*({'id': mid, 'title': 'Seed'} for mid in ('ready-first', 'ready-second')))
+
+    def test_running_router_does_not_hold_up_ready_delivery(self):
+        self.seed_ready_pair()
         enqueue(self.db, self.first)
         routing = threading.Event()
         delivered = threading.Event()
 
         class Router(ObjectFixtureModel):
-            def plan_proposal(self, proposal, message, context):
+            def plan_cw_research(self, request, message, context, *, local_tool):
                 routing.set()
                 if not delivered.wait(2):
                     raise AssertionError('second ready delivery waited for the Router response')
-                return super().plan_proposal(proposal, message, context)
+                return super().plan_cw_research(request, message, context, local_tool=local_tool)
 
         def deliver(payload):
             receipt = sqlite_delivery(self.sink, payload)
@@ -78,10 +114,13 @@ class DurablePipelineTests(unittest.TestCase):
             return receipt
 
         stats = run_pipeline(self.db, Router(), deliver, poll_interval=0.01)
-        self.assertEqual(stats['delivered'], 3)
+        self.assertEqual((stats['delivered'], stats['dual_ticket_failed_rows']), (3, 0), stats)
+        self.assertEqual(self.db.one("SELECT state FROM dual_tickets WHERE worker_role='CW'")[0],
+                         'PROVISIONAL_SNAPSHOT')
 
     def test_batch_drains_router_before_review_and_keeps_tagger_running(self):
-        for message in (self.first, self.second):
+        target = self.seed('Canonical scope')
+        for message in (self.first, {**self.second, 'title': 'Other', 'body': 'Other'}):
             enqueue(self.db, message)
         router_started = threading.Event()
         later_tagging = threading.Event()
@@ -96,30 +135,38 @@ class DurablePipelineTests(unittest.TestCase):
                     later_tagging.set()
                 return super().tag(message, index, feedback)
 
-            def plan_proposal(self, proposal, message, context):
+            def plan_cw_research(self, request, message, context, *, local_tool):
                 if message['id'] == 'first':
                     router_started.set()
                     if not later_tagging.wait(5):
                         raise AssertionError('Tagger was idle while Router waited')
-                return super().plan_proposal(proposal, message, context)
+                    return self.reply({'action': 'new'})
+                candidate, = context['group_candidate_ids']
+                return self.reply({'action': 'group', 'ticket_id': candidate})
 
-            def review(self, ticket, evidence, index, feedback=None, history_lookup=None):
-                with closing(Database(path)) as reader:
+            def review_cw(self, ticket, request, message, context, previous_result=None):
+                with Database.review_reader(path) as reader:
                     outer.assertEqual(reader.one("SELECT count(*) FROM pipeline_inbox WHERE status='completed'")[0], 2)
-                return super().review(ticket, evidence, index, feedback, history_lookup)
+                    outer.assertEqual(reader.one("SELECT count(*) FROM dual_tickets WHERE worker_role='CW' "
+                                                 "AND route_json IS NOT NULL")[0], 2)
+                return self.reply(dict(decision='merge', object_ref=request['object_ref'], target_id=target,
+                                       reason='The source refers to the canonical object.'))
 
         result = run_pipeline(self.db, Model(), partial(sqlite_delivery, self.sink),
                               taggers=1, reviewers=2, batch_ordered=True, poll_interval=0.01)
-        self.assertEqual(result['delivered'], 2)
-        self.assertEqual(result['re_reviews'], 0)
-        self.assertEqual(self.db.one('SELECT count(DISTINCT group_id) FROM tickets')[0], 1)
+        rows = self.db.all("SELECT ticket_id,route_json,result_json FROM dual_tickets WHERE worker_role='CW' ORDER BY rowid")
+        self.assertEqual(result['delivered'], 2, [dict(row) for row in rows])
+        self.assertTrue(router_started.is_set() and later_tagging.is_set())
+        self.assertEqual(result['dual_ticket_failed_rows'], 0)
+        head, member = rows
+        route = json.loads(member['route_json'])
+        self.assertEqual((route['action'], route['ticket_id']), ('group', head['ticket_id']))
 
     def test_watch_waits_for_all_proposals_before_reviewing_message(self):
         message = {**self.first, 'body': 'Novel and Other'}
+        self.seed_ready_pair()
+        identities = {name: self.seed(f'Canonical {name}') for name in ('Novel', 'Other')}
         enqueue(self.db, message)
-        self.seed('Seed')
-        for mid in ('ready-first', 'ready-second'):
-            pipeline.ingest_message(self.db, {'id': mid, 'title': 'Seed'}, ObjectFixtureModel())
         second_route = threading.Event()
         delivered = threading.Event()
         outer = self
@@ -131,35 +178,44 @@ class DurablePipelineTests(unittest.TestCase):
                 result.payload['proposals'].append({'name': 'Other', 'quote': 'Other', 'scope_hint': 'Other'})
                 return result
 
-            def plan_proposal(self, proposal, message, context):
-                if proposal['name'] == 'Other':
+            def plan_cw_research(self, request, message, context, *, local_tool):
+                if request['name'] == 'Other':
                     second_route.set()
                     if not delivered.wait(5):
                         raise AssertionError('coordinator did not advance delivery')
-                return super().plan_proposal(proposal, message, context)
+                return super().plan_cw_research(request, message, context, local_tool=local_tool)
 
-            def review(self, ticket, evidence, index, feedback=None, history_lookup=None):
-                with closing(Database(path)) as reader:
+            def review_cw(self, ticket, request, message, context, previous_result=None):
+                return self.reply(dict(decision='merge', object_ref=request['object_ref'],
+                                       target_id=identities[request['name']], reason='Resolve to its scoped object.'))
+
+            def review_aw(self, ticket, message, context, previous_result=None):
+                with Database.review_reader(path) as reader:
                     outer.assertEqual(reader.one("SELECT status FROM pipeline_inbox WHERE message_id='first'")[0],
                                       'completed')
-                return super().review(ticket, evidence, index, feedback, history_lookup)
+                dependency, = context['provisional_catalog_snapshot']['dependencies']
+                outer.assertEqual(dependency['request']['path_id'], ticket.path_id)
+                outer.assertEqual(dependency['request']['name'], context['path']['nodes'][0]['name'])
+                return super().review_aw(ticket, message, context, previous_result)
 
         def deliver(payload):
             receipt = sqlite_delivery(self.sink, payload)
             if payload['message_id'] == 'ready-first':
                 outer.assertTrue(second_route.wait(5))
             if payload['message_id'] == 'ready-second':
+                with Database.review_reader(path) as reader:
+                    outer.assertIsNone(reader.one("SELECT 1 FROM handoffs WHERE message_id='first' AND status='ready'"))
                 delivered.set()
             return receipt
 
         result = run_pipeline(self.db, Model(), deliver, taggers=1, reviewers=1, poll_interval=0.01)
-        self.assertEqual(result['reviews'], 2)
+        self.assertEqual(self.db.one("SELECT count(*) FROM dual_tickets WHERE message_id='first' "
+                                     "AND worker_role='AW' AND state='COMMITTED'")[0], 2, result)
         self.assertEqual(result['delivered'], 3)
+        self.assertCountEqual([row['nodes'][0]['quote'] for row in load_paths(self.db, 'first')], ['Novel', 'Other'])
 
     def test_retag_allows_coordinator_to_start_another_delivery(self):
-        self.seed('Seed')
-        for mid in ('ready-first', 'ready-second'):
-            pipeline.ingest_message(self.db, {'id': mid, 'title': 'Seed'}, ObjectFixtureModel())
+        self.seed_ready_pair()
         enqueue(self.db, self.first)
         retagging = threading.Event()
         delivered = threading.Event()
@@ -189,36 +245,31 @@ class DurablePipelineTests(unittest.TestCase):
         stats = run_pipeline(self.db, Retagger(), deliver, taggers=1, poll_interval=0.01)
         self.assertEqual(stats['delivered'], 3)
         self.assertTrue(retagging.is_set())
+        self.assertEqual(tuple(self.db.one("SELECT ticket_type,state FROM dual_tickets WHERE message_id='first'")),
+                         ('TAGGER_AW', 'COMMITTED'))
         self.assertEqual(self.db.one('SELECT count(*) FROM tickets')[0], 0)
 
     def test_worker_re_review_allows_coordinator_to_start_another_delivery(self):
-        seed_id = self.seed('Seed')
-        fixture = ObjectFixtureModel()
-        for mid in ('ready-first', 'ready-second'):
-            pipeline.ingest_message(self.db, {'id': mid, 'title': 'Seed'}, fixture)
-        pipeline.ingest_message(self.db, self.first, fixture)
-        pipeline.ingest_message(self.db, {'id': 'other', 'title': 'Different', 'body': 'Different'}, fixture)
-        snapshots = threading.Barrier(2)
-        seen, seen_lock = set(), threading.Lock()
-        rereviewing = threading.Event()
-        delivered = threading.Event()
+        self.seed_ready_pair()
+        target = self.seed('Canonical')
+        review_calls = []
+        rereviewing, delivered = threading.Event(), threading.Event()
+        source = self.path
 
         class Reviewer(ObjectFixtureModel):
-            def review(self, ticket, evidence, index, feedback=None, history_lookup=None):
-                with seen_lock:
-                    repeat = ticket['id'] in seen
-                    seen.add(ticket['id'])
-                if repeat:
+            def review_cw(self, ticket, request, message, context, previous_result=None):
+                review_calls.append(context.context())
+                if len(review_calls) == 1:
+                    # Invalidate a dependency while the model is in flight,
+                    # without replacing the coordinator's real commit logic.
+                    with DatabaseConnection(source) as external, external.transaction(immediate=True) as conn:
+                        conn.execute("UPDATE tags SET scope_hint='Changed canonical scope' WHERE name='Canonical'")
+                else:
                     rereviewing.set()
                     if not delivered.wait(2):
-                        raise AssertionError('Worker re-review blocked the next delivery')
-                else:
-                    # Both snapshots precede either commit; either completion
-                    # order must force exactly the other Worker to re-review.
-                    snapshots.wait(2)
-                result = super().review(ticket, evidence, index, feedback, history_lookup)
-                result.payload['placement'] = {'parent_ids': [seed_id]}
-                return result
+                        raise AssertionError('CW re-review blocked the next delivery')
+                return self.reply(dict(decision='merge', object_ref=request['object_ref'], target_id=target,
+                                       reason='Current evidence identifies the canonical definition.'))
 
         def deliver(payload):
             receipt = sqlite_delivery(self.sink, payload)
@@ -228,43 +279,45 @@ class DurablePipelineTests(unittest.TestCase):
                 delivered.set()
             return receipt
 
-        stats = run_pipeline(self.db, Reviewer(), deliver, reviewers=2, poll_interval=0.01)
+        enqueue(self.db, self.first)
+        stats = run_pipeline(self.db, Reviewer(), deliver, reviewers=2, poll_interval=.001)
+        self.assertEqual(len(review_calls), 2, (stats, [dict(row) for row in self.db.all(
+            "SELECT state,result_json FROM dual_tickets WHERE message_id='first'")]))
         self.assertTrue(rereviewing.is_set())
-        self.assertEqual(stats['re_reviews'], 1)
-        self.assertEqual(stats['delivered'], 4)
+        self.assertNotEqual(review_calls[0]['catalog_fingerprint'], review_calls[1]['catalog_fingerprint'])
+        self.assertEqual(stats['delivered'], 3)
 
     def test_unrelated_catalog_change_keeps_previous_worker_decision(self):
-        pipeline.ingest_message(self.db, self.first, ObjectFixtureModel())
         self.seed('Unchanged object')
-        model = ModelAdapter('live')
-        reviewer = ReviewCoordinator(self.db, model)
-        claim = reviewer.claim(reviewer.candidates()[0])
-        original = {
-            'decision': 'approve', 'tag_name': 'Novel', 'kind': 'object', 'aliases': [],
-            'one_liner': 'Original definition', 'scope_hint': 'Original scope',
-            'research_body': 'Original research',
-            'external_citations': [fixture_citation('novel', 'Novel')],
-        }
-        contexts = []
+        outer = self
+        decisions = []
 
-        def reply(prompt, context, tools=None, **options):
-            contexts.append(context)
-            response = original if len(contexts) == 1 else {'action': 'keep', 'reason': 'Independent object'}
-            return live_review_result(response, 'live', 'fixture', prompt, 0)
+        class Model(ObjectFixtureModel):
+            def review_cw(self, ticket, request, message, context, previous_result=None):
+                review = super().review_cw(ticket, request, message, context, previous_result)
+                decisions.append(review.payload)
+                if len(decisions) == 1:
+                    outer.add_catalog_object_while_running('Unrelated addition')
+                return review
 
-        with patch.object(model, 'request', side_effect=reply):
-            review = reviewer.prepare_serial(claim)
-            self.seed('Unrelated addition')
-            outcome = reviewer.commit(claim, review)
-
-        self.assertEqual(outcome['re_reviews'], 0)
-        self.assertEqual(len(contexts), 1)
-        self.assertTrue(outcome['catalog_addition_reused'])
-        self.assertEqual(json.loads(self.db.one('SELECT decision_json FROM tickets')[0]), original)
+        enqueue(self.db, self.first)
+        report = run_pipeline(self.db, Model(), partial(sqlite_delivery, self.sink), poll_interval=.001)
+        self.assertEqual(len(decisions), 1, report)
+        self.assertEqual((report['dual_ticket_failed_rows'], report['delivered']), (0, 1), report)
+        saved = json.loads(self.db.one("SELECT result_json FROM dual_tickets WHERE worker_role='AW'")[0])
+        self.assertEqual(saved['cw_outputs'], decisions)
         self.assertEqual(tuple(self.db.one('SELECT tag_name,quote FROM message_tags')), ('Novel', 'Novel'))
 
+    def add_catalog_object_while_running(self, name, parents=()):
+        with DatabaseConnection(self.path) as external, external.transaction(immediate=True) as conn:
+            conn.execute('INSERT INTO tags VALUES (?,?,?,?,?,?,?,?,?)',
+                         (name, 'object', '[]', name, name, 'active', 'fixture', 'now', None))
+            identity = ensure_object(conn, name)
+            if parents:
+                apply_placement(conn, identity, {'parent_ids': list(parents)}, 'fixture')
+            return identity
+
     def test_catalog_addition_checks_every_parent_path_and_existing_target(self):
-        model = ModelAdapter('live')
         root = self.seed('Shared root')
         other = self.seed('Separate root')
         left = self.seed('Left branch')
@@ -273,23 +326,25 @@ class DurablePipelineTests(unittest.TestCase):
         with self.db.transaction() as conn:
             for child, parents in ((left, [root]), (right, [other, root]), (target, [left])):
                 apply_placement(conn, child, {'parent_ids': parents}, 'fixture')
-        pipeline.ingest_message(self.db, self.first, ObjectFixtureModel())
-        reviewer = ReviewCoordinator(self.db, model)
-        claim = reviewer.claim(reviewer.candidates()[0])
-        decision = {**self.worker_approval(), 'decision': 'approve_with_changes',
-                    'change': 'merge_to_existing', 'merge_to_existing': 'Existing target'}
-        replies = [live_review_result(decision, 'live', 'fixture', '', 0),
-                   ModelResult({'action': 'keep', 'reason': 'Distinct scopes'}, 'live', 'fixture', '', 0)]
-        with patch.object(model, 'request', side_effect=replies) as request:
-            review = reviewer.prepare_serial(claim)
-            child = self.seed('New descendant')
-            with self.db.transaction() as conn:
-                apply_placement(conn, child, {'parent_ids': [right]}, 'fixture')
-            outcome = reviewer.commit(claim, review)
-        self.assertEqual(outcome['action'], 'merge')
-        self.assertEqual(outcome['re_reviews'], 1)
-        self.assertFalse(outcome['catalog_addition_reused'])
-        self.assertEqual(request.call_count, 2)
+
+        contexts = []
+        outer = self
+
+        class Model(ObjectFixtureModel):
+            def review_cw(self, ticket, request, message, context, previous_result=None):
+                contexts.append(context.context())
+                if len(contexts) == 1:
+                    outer.add_catalog_object_while_running('New descendant', [right])
+                return self.reply(dict(decision='merge', object_ref=request['object_ref'], target_id=target,
+                                       reason='Confirm equivalent scope against every affected root.'))
+
+        enqueue(self.db, self.first)
+        report = run_pipeline(self.db, Model(), partial(sqlite_delivery, self.sink), poll_interval=.001)
+        self.assertEqual(len(contexts), 2, report)
+        self.assertNotIn('New descendant', {row['name'] for row in contexts[0]['object_index']})
+        self.assertIn('New descendant', {row['name'] for row in contexts[1]['object_index']})
+        self.assertEqual((report['dual_ticket_failed_rows'], report['delivered']), (0, 1), report)
+        self.assertEqual(load_paths(self.db, 'first')[0]['nodes'][0]['object_id'], target)
 
     def test_tagger_http_slot_released_for_tool_wait_while_window_stays_full(self):
         tool_started = threading.Event()
@@ -336,344 +391,356 @@ class DurablePipelineTests(unittest.TestCase):
         self.assertEqual(stats['delivered'], 3)
         self.assertLess(served.index('second'), len(served) - 1 - served[::-1].index('first'))
 
-    def test_continuation_repairs_empty_revision_without_full_review(self):
-        original = self.worker_approval()
-        reason = 'The change is unrelated to the prior decision'
-        draft = {'action': 'revise', 'reason': reason, 'decision': None}
-        for response in ({'patches': [{'path': '/action', 'value': 'keep'}]}, {'action': 'keep', 'reason': reason}):
-            with self.subTest(response=response):
-                contexts, outcome, rows = self.run_continuation_repair([(draft, None), (response, None)])
-                self.assertEqual(outcome['action'], 'new')
-                self.assertEqual(len(contexts), 3)
-                correction = contexts[-1]
-                self.assertEqual(correction['repair_mode'], 'fields')
-                self.assertEqual(correction['draft'], draft)
-                # Repairs receive the immediately preceding ModelResult.  The
-                # original decision remains in that result's conversation for
-                # live transports and is not duplicated into the repair user
-                # context.
-                self.assertEqual(correction['_previous_result'].payload, draft)
-                self.assertCountEqual(correction['allowed_paths'], ['/decision', '/action'])
-                self.assertIn('收到 null', correction['validation_feedback']['/decision'])
-                self.assertNotIn('full_tag_index', correction)
-                saved = next(row for row in rows if row['role'].endswith(':incremental-repair'))
-                audit = json.loads(saved['response_json'])['repair']
-                self.assertEqual(audit['attempt'], 1)
-                self.assertTrue(audit['original_model_run_id'])
-                self.assertEqual(saved['usage_json'], '{"total_tokens": 10}')
+    def test_continuation_uses_original_aw_and_cw_result_after_restart(self):
+        identity = self.seed('Novel')
+        paths = {'first': [path(existing(identity, 'Novel'))]}
+        continuations = []
 
-    def test_continuation_regenerates_then_repairs_only_invalid_nested_fields(self):
-        original = self.worker_approval()
-        draft = {'action': 'revise', 'reason': 'Update wording', 'decision': {**original, 'kind': None}}
-        contexts, outcome, rows = self.run_continuation_repair([
-            (None, 'invalid model JSON: missing comma'), (draft, None),
-            ({'patches': [{'path': '/decision/research_body', 'value': 'Unrelated replacement'}]}, None),
-            ({'patches': [{'path': '/decision/kind', 'value': 'object'}]}, None),
-        ])
-        regenerate, first_patch, retry_patch = contexts[2:]
-        self.assertEqual(regenerate['repair_mode'], 'regenerate')
-        self.assertIn('missing comma', regenerate['validation_feedback'][''])
-        self.assertIsNone(regenerate['draft'])
-        self.assertEqual(first_patch['allowed_paths'], ['/decision/kind'])
-        self.assertEqual(retry_patch['draft'], draft)
-        self.assertEqual(retry_patch['allowed_paths'], ['/decision/kind'])
-        self.assertIn('/patches/0/path', retry_patch['validation_feedback'][''])
-        self.assertTrue(all('full_tag_index' not in context for context in contexts[1:]))
-        checkpoint = json.loads(rows[-1]['response_json'])
-        self.assertEqual(checkpoint['payload'], original)
-        self.assertEqual(len(checkpoint['repair']['continuation']['repair_model_run_ids']), REPAIR_LIMIT)
-        self.assertEqual(outcome['action'], 'new')
+        class Model(ConfirmingModel):
+            def review_aw(self, ticket, message, context, previous_result=None):
+                if previous_result is not None:
+                    continuations.append((ticket.ticket_id, previous_result.payload, context))
+                    if len(continuations) == 1:
+                        raise Interrupted
+                return super().review_aw(ticket, message, context, previous_result)
 
-    def test_continuation_repair_budget_falls_back_to_full_review(self):
-        original = self.worker_approval()
-        invalid = {'action': 'revise', 'reason': 'No revised decision', 'decision': None}
-        bad_patch = {'patches': [{'path': '/decision', 'value': None}]}
-        contexts, outcome, rows = self.run_continuation_repair(
-            [(invalid, None), *[(bad_patch, None)] * REPAIR_LIMIT, (original, None)])
-        self.assertEqual(len(contexts), REPAIR_LIMIT + 3)
-        self.assertTrue(all('full_tag_index' not in context for context in contexts[1:-1]))
-        self.assertIn('full_tag_index', contexts[-1])
-        checkpoint = json.loads(rows[-1]['response_json'])['repair']
-        self.assertIn('repair budget exhausted', checkpoint['continuation']['fallback_reason'])
-        self.assertEqual(len(checkpoint['continuation']['repair_model_run_ids']), REPAIR_LIMIT)
-        self.assertEqual(outcome['action'], 'new')
+        model = Model(paths, needs_child=lambda *_: True)
+        deliver = partial(sqlite_delivery, self.sink)
+        enqueue(self.db, self.first)
+        with self.assertRaises(Interrupted):
+            run_pipeline(self.db, model, deliver, poll_interval=.001)
+        before = self.db.one("SELECT ticket_id,state,continuation_json FROM dual_tickets WHERE worker_role='AW'")
+        self.assertEqual(before['state'], 'RUNNING_AW')
+        self.assertEqual(load_paths(self.db, 'first'), [])
+        checkpoint = json.loads(before['continuation_json'])
+        self.assertTrue(checkpoint['previous_aw_model_run_id'])
+        self.reopen_source()
+        with patch.object(model, 'tag', wraps=model.tag) as tagger, \
+                patch.object(model, 'review_cw', wraps=model.review_cw) as cw:
+            report = run_pipeline(self.db, model, deliver, poll_interval=.001)
+        self.assertEqual((report['dual_ticket_failed_rows'], report['delivered']), (0, 1), report)
+        tagger.assert_not_called()
+        cw.assert_not_called()
+        self.assertEqual(len(continuations), 2)
+        self.assertEqual(continuations[0], continuations[1])
+        aw = json.loads(self.db.one("SELECT result_json FROM dual_tickets WHERE worker_role='AW'")[0])
+        self.assertEqual(aw['model_run_ids']['aw'][0], checkpoint['previous_aw_model_run_id'])
+        self.assertEqual(len(aw['model_run_ids']['aw']), 2)
+        self.assertEqual(len(aw['model_run_ids']['cw']), 1)
 
-    def test_continuation_rewrites_unknown_fields_with_original_draft(self):
-        draft = {'action': 'keep', 'reason': '', 'extra_note': 'The new object is unrelated to Novel'}
-        corrected = {'action': 'keep', 'reason': draft['extra_note']}
-        contexts, outcome, rows = self.run_continuation_repair([(draft, None), (corrected, None)])
-        repair = contexts[2]
-        self.assertEqual(repair['repair_mode'], 'rewrite')
-        self.assertEqual(repair['draft'], draft)
-        self.assertIn('The new object is unrelated to Novel', repair['validation_feedback']['/extra_note'])
-        self.assertNotIn('full_tag_index', repair)
-        self.assertEqual(outcome['action'], 'new')
-
-    def run_continuation_repair(self, responses):
-        with DatabaseConnection(':memory:') as db:
-            pipeline.ingest_message(db, self.first, ObjectFixtureModel())
-            model = ModelAdapter('live')
-            reviewer = ReviewCoordinator(db, model)
-            claim = reviewer.claim(reviewer.candidates()[0])
-            with db.transaction() as conn:
-                conn.execute('INSERT INTO tags VALUES (?,?,?,?,?,?,?,?,?)',
-                             ('Existing', 'object', '[]', '', '', 'active', 'fixture', 'now', None))
-                ensure_object(conn, 'Existing')
-            original = self.worker_approval()
-            replies = iter([(original, None), *responses])
-            contexts = []
-
-            def reply(prompt, context, **options):
-                captured = dict(context)
-                captured['_previous_result'] = options.get('previous_result')
-                contexts.append(captured)
-                if len(contexts) == 1:
-                    options['local_tool']('review_catalog', {'queries': ['Existing']})
-                payload, error = next(replies)
-                return live_review_result(payload, 'live', 'fixture', prompt, 0, usage={'total_tokens': 10}, error=error)
-
-            with patch.object(model, 'request', side_effect=reply):
-                review = reviewer.prepare_serial(claim)
+    def test_continuation_malformed_json_and_nested_fields_fail_closed(self):
+        for name, invalid, expected, expected_aw_runs in (
+            ('json', result(error='invalid model JSON: missing comma'), 'missing comma', 4),
+            ('field', result({'decision': 'approve', 'message_assessments': [
+                {'message_id': 'first', 'applicability': 'applies', 'reason': None}]}),
+             '/message_assessments/0/reason', 3),
+        ):
+            with self.subTest(name=name), closing(Database(self.path.with_name(f'{name}.sqlite'))) as db:
                 with db.transaction() as conn:
-                    conn.execute("UPDATE tags SET scope_hint='Changed' WHERE name='Existing'")
-                outcome = reviewer.commit(claim, review)
-            rows = db.all("SELECT * FROM model_runs WHERE role LIKE 'worker:%' ORDER BY rowid")
-            return contexts, outcome, rows
+                    conn.execute('INSERT INTO tags VALUES (?,?,?,?,?,?,?,?,?)',
+                                 ('Novel', 'object', '[]', 'Novel', 'Novel', 'active', 'fixture', 'now', None))
+                    identity = ensure_object(conn, 'Novel')
+
+                class Model(ConfirmingModel):
+                    def review_aw(self, ticket, message, context, previous_result=None):
+                        if previous_result is not None:
+                            return invalid
+                        return super().review_aw(ticket, message, context, previous_result)
+
+                model = Model({'first': [path(existing(identity, 'Novel'))]}, needs_child=lambda *_: True)
+                enqueue(db, self.first)
+                report = run_pipeline(db, model, partial(sqlite_delivery, self.sink), poll_interval=.001)
+                self.assertEqual((report['dual_ticket_failed_rows'], report['delivered']), (1, 0), report)
+                aw = db.one("SELECT state,result_json FROM dual_tickets WHERE worker_role='AW'")
+                self.assertEqual(aw['state'], 'FAILED')
+                self.assertIn(expected, json.loads(aw['result_json'])['error'])
+                self.assertEqual(db.one("SELECT count(*) FROM model_runs WHERE role LIKE 'dual-aw:%'")[0],
+                                 expected_aw_runs)
+                self.assertEqual(db.one("SELECT state FROM dual_tickets WHERE worker_role='CW'")[0],
+                                 'PROVISIONAL_SNAPSHOT')
+                self.assertEqual(load_paths(db, 'first'), [])
+
+    def test_continuation_transport_budget_does_not_fall_back_to_unscoped_aw(self):
+        identity = self.seed('Novel')
+        calls = []
+        live = ModelAdapter('live', model='fixture', api='openai-responses', base_url='https://model.example.test/v1')
+
+        class Model(ConfirmingModel):
+            def review_aw(self, ticket, message, context, previous_result=None):
+                calls.append((ticket.ticket_id, previous_result is not None))
+                if previous_result is not None:
+                    return live.request('Resume AW', {'message': message, 'context': context}, stage='worker')
+                return super().review_aw(ticket, message, context, previous_result)
+
+        class InterruptedResponse(io.BytesIO):
+            headers = {'Content-Type': 'text/event-stream'}
+
+        event = {'type': 'response.failed', 'response': {'status': 'failed', 'error': {
+            'code': 'upstream_stream_incomplete', 'message': 'continuation transport interrupted'}}}
+        stream = f'data: {json.dumps(event)}\n\n'.encode()
+        enqueue(self.db, self.first)
+        model = Model({'first': [path(existing(identity, 'Novel'))]}, needs_child=lambda *_: True)
+        with patch.dict('os.environ', {'LLM_API_KEY': 'fixture-key'}), \
+                patch('urllib.request.urlopen', side_effect=lambda *a, **k: InterruptedResponse(stream)) as http:
+            report = run_pipeline(self.db, model, partial(sqlite_delivery, self.sink), poll_interval=.001)
+        self.assertEqual(http.call_count, 4)
+        self.assertEqual([continued for _, continued in calls], [False, True])
+        self.assertEqual(len({tid for tid, _ in calls}), 1)
+        self.assertEqual((report['dual_ticket_failed_rows'], report['delivered']), (1, 0), report)
+        self.assertEqual(load_paths(self.db, 'first'), [])
+
+    def test_continuation_rejects_catalog_writes_and_retains_original_draft_in_audit(self):
+        identity = self.seed('Novel')
+        illegal = {'decision': 'approve', 'placement': {'parent_ids': [identity]}}
+        continuations = []
+
+        class Model(ConfirmingModel):
+            def review_aw(self, ticket, message, context, previous_result=None):
+                if previous_result is not None:
+                    continuations.append((previous_result.payload, context))
+                    return result(illegal)
+                return super().review_aw(ticket, message, context, previous_result)
+
+        enqueue(self.db, self.first)
+        model = Model({'first': [path(existing(identity, 'Novel'))]}, needs_child=lambda *_: True)
+        report = run_pipeline(self.db, model, partial(sqlite_delivery, self.sink), poll_interval=.001)
+        self.assertEqual((report['dual_ticket_failed_rows'], report['delivered']), (1, 0), report)
+        self.assertEqual(len(continuations), 2)
+        (original, scoped), = continuations[:1]
+        self.assertNotIn('placement', original)
+        self.assertNotIn('full_tag_index', scoped)
+        request, = original['catalog_requests']
+        self.assertEqual(request['quote'], 'Novel')
+        for _, repair_context in continuations[1:]:
+            self.assertEqual(repair_context['repair_mode'], 'aw_validation')
+            self.assertIn('/placement', repair_context['validation_feedback'])
+        failed = json.loads(self.db.one("SELECT result_json FROM dual_tickets WHERE worker_role='AW'")[0])
+        self.assertIn('/placement', failed['error'])
+        runs = [json.loads(row['response_json'])['payload'] for row in self.db.all(
+            "SELECT response_json FROM model_runs WHERE role LIKE 'dual-aw:%' ORDER BY rowid")]
+        self.assertEqual(runs, [original, illegal, illegal])
+        latest = self.db.one("SELECT response_json,error FROM model_runs WHERE role LIKE 'dual-aw:%' "
+                             "ORDER BY rowid DESC LIMIT 1")
+        self.assertTrue(json.loads(latest['response_json'])['validation_failure']['repeated'])
+        self.assertIn('/placement', latest['error'])
+        self.assertEqual(self.db.one('SELECT count(*) FROM object_edges')[0], 0)
+        self.assertEqual(load_paths(self.db, 'first'), [])
 
     def test_same_name_creation_requires_explicit_merge(self):
-        pipeline.ingest_message(self.db, self.first, ObjectFixtureModel())
-        model = ModelAdapter('live')
-        reviewer = ReviewCoordinator(self.db, model)
-        claim = reviewer.claim(reviewer.candidates()[0])
-        original = self.worker_approval()
-        revised = {**original, 'decision': 'approve_with_changes', 'change': 'merge_to_existing',
-                   'merge_to_existing': 'Novel', 'research_body': 'Confirmed equivalent scope'}
-        contexts = []
+        identity = self.seed('Canonical')
 
-        def reply(prompt, context, **options):
-            contexts.append(context)
-            if len(contexts) == 2:
-                self.assertEqual(options['local_tool']('review_catalog', {'queries': ['novel']})
-                                 ['matches']['novel'][0]['scope_hint'], 'Novel')
-                outcome = {'action': 'revise', 'decision': original, 'reason': 'Reused draft'}
-            elif len(contexts) == 3:
-                self.assertEqual(context['new_canonical_names'], ['Novel'])
-                outcome = original
-            else:
-                outcome = original if len(contexts) == 1 else revised
-            return live_review_result(outcome, 'live', 'fixture', prompt, 0)
+        class Model(ObjectFixtureModel):
+            def review_cw(self, ticket, request, message, context, previous_result=None):
+                if message['id'] == 'first':
+                    draft = super().review_cw(ticket, request, message, context, previous_result)
+                    draft.payload['name'] = 'Canonical'
+                    return draft
+                return self.reply(dict(decision='merge', object_ref=request['object_ref'], target_id=identity,
+                                       reason='Explicitly resolve the source name to the canonical object.'))
 
-        with patch.object(model, 'request', side_effect=reply):
-            review = reviewer.prepare_serial(claim)
-            self.seed('Novel')
-            outcome = reviewer.commit(claim, review)
+        model = Model()
+        deliver = partial(sqlite_delivery, self.sink)
+        enqueue(self.db, self.first)
+        before = run_pipeline(self.db, model, deliver, poll_interval=.001)
+        self.assertEqual((before['dual_ticket_failed_rows'], before['delivered']), (1, 0), before)
+        failed = json.loads(self.db.one("SELECT result_json FROM dual_tickets WHERE worker_role='AW'")[0])
+        self.assertIn('created object name or alias conflicts with', failed['error'])
+        self.assertIn('Canonical', failed['error'])
+        self.assertEqual(load_paths(self.db, 'first'), [])
+        enqueue(self.db, self.second)
+        after = run_pipeline(self.db, model, deliver, poll_interval=.001)
+        self.assertEqual(after['delivered'], 1, after)
+        self.assertEqual(self.db.one('SELECT count(*) FROM object_nodes')[0], 1)
+        saved = json.loads(self.db.one("SELECT result_json FROM dual_tickets WHERE state='COMMITTED'")[0])
+        self.assertEqual(saved['decision']['change'], 'merge_to_existing')
+        self.assertEqual(load_paths(self.db, 'second')[0]['nodes'][0]['object_id'], identity)
 
-        self.assertEqual(outcome['action'], 'merge')
-        self.assertEqual(len(contexts), 4)
-        self.assertIn('full_tag_index', contexts[2])
-        self.assertEqual(self.db.one('SELECT count(*) FROM worker_decisions')[0], 1)
+    def test_cw_external_citations_are_rejected_without_publishing(self):
+        citation = fixture_citation('novel', 'Novel')
+        for case, supplied in (('valid-quote', citation), ('invalid-quote', {**citation, 'quote': None})):
+            with self.subTest(case=case), closing(Database(self.path.with_name(f'{case}.sqlite'))) as db:
+                class Model(ObjectFixtureModel):
+                    def review_cw(self, ticket, request, message, context, previous_result=None, *, validation_feedback=None):
+                        if previous_result is not None and '/external_citations' not in validation_feedback:
+                            raise AssertionError('missing CW repair feedback')
+                        draft = super().review_cw(ticket, request, message, context, previous_result)
+                        draft.payload['external_citations'] = [supplied]
+                        return draft
 
-    def test_conflict_after_citation_supplement_reuses_merged_candidate(self):
-        pipeline.ingest_message(self.db, self.first, ObjectFixtureModel())
-        self.db.conn.execute('PRAGMA journal_mode=WAL')
-        model = ModelAdapter('live')
-        reviewer = ReviewCoordinator(self.db, model)
-        claim = reviewer.claim(reviewer.candidates()[0])
-        original = self.worker_approval()
-        citations = original['external_citations']
-        contexts = []
+                enqueue(db, self.first)
+                sink = self.sink.with_name(f'{case}-sink.sqlite')
+                with patch.object(scheduler, 'sqlite_delivery', wraps=sqlite_delivery) as deliver:
+                    report = run_pipeline(db, Model(), partial(deliver, sink), poll_interval=.001)
+                deliver.assert_not_called()
+                self.assertEqual((report['dual_ticket_failed_rows'], report['delivery_attempts'], report['delivered']),
+                                 (2, 0, 0), report)
+                aw, = db.all("SELECT state,result_json FROM dual_tickets WHERE worker_role='AW'")
+                self.assertEqual(aw['state'], 'FAILED')
+                error = json.loads(aw['result_json'])['error']
+                self.assertIn('DualWorkerContractError: /external_citations: Field is not allowed here.', error)
+                cw, = db.all("SELECT ticket_id,state FROM dual_tickets WHERE worker_role='CW'")
+                self.assertEqual(cw['state'], 'FAILED')
+                self.assertFalse(db.all("SELECT id FROM model_runs WHERE role LIKE 'dual-aw:%'"))
+                audits = db.all('SELECT response_json FROM model_runs WHERE role=?',
+                                (f"dual-cw-worker:{cw['ticket_id']}",))
+                self.assertEqual(len(audits), 2)
+                for audit in audits:
+                    self.assertEqual(json.loads(audit['response_json'])['payload']['external_citations'], [supplied])
+                self.assertIsNone(db.one("SELECT 1 FROM dual_tickets WHERE state='COMMITTED'"))
+                for table in ('object_nodes', 'message_tag_paths', 'message_tags', 'external_citations',
+                              'handoffs', 'handoff_delivery'):
+                    self.assertIsNone(db.one(f'SELECT 1 FROM {table}'), table)
+                self.assertFalse(sink.exists())
 
-        def reply(prompt, context, **options):
-            contexts.append(context)
-            if len(contexts) == 1:
-                # Keep the citation claim nonempty but omit a successful fetch trace so
-                # the review enters the citation supplement path.
-                return ModelResult({**original, 'external_citations': citations}, 'live', 'fixture', prompt, 0)
-            elif len(contexts) == 2:
-                self.seed('Alias addition')
-                with self.db.transaction() as conn:
-                    conn.execute('UPDATE tags SET aliases_json=? WHERE name=?', ('["Novel"]', 'Alias addition'))
-                result = {'external_citations': citations}
-            else:
-                result = {'action': 'keep', 'reason': 'Independent object'}
-            return live_review_result(result, 'live', 'fixture', prompt, 0)
+    def test_resumed_aw_reuses_prior_cw_research_when_adding_a_second_request(self):
+        identity = self.seed('Novel')
+        alternate = self.seed('Alternative canonical')
+        traces = []
+        aw_contexts = []
 
-        with patch.object(model, 'request', side_effect=reply):
-            outcome = reviewer.commit(claim, reviewer.prepare_serial(claim))
+        class Model(ConfirmingModel):
+            def review_aw(self, ticket, message, context, previous_result=None):
+                aw_contexts.append((context, previous_result))
+                resumed = context.get('provisional_catalog_snapshot')
+                if resumed is not None and len(resumed['dependencies']) == 1:
+                    prior = resumed['dependencies'][0]['request']
+                    return result({**approve_article(message), 'catalog_requests': [
+                        {**prior, 'object_ref': 'new:second-research', 'target_ref': alternate}]})
+                return super().review_aw(ticket, message, context, previous_result)
 
-        self.assertEqual(outcome['re_reviews'], 1)
-        self.assertEqual(len(contexts), 3)
-        self.assertEqual(contexts[2]['previous_decision'], original)
-        self.assertEqual(self.db.one('SELECT count(*) FROM external_citations')[0], 1)
-        rows = self.db.all("SELECT id,role,response_json FROM model_runs WHERE role LIKE 'worker:%'")
-        supplement = next(row for row in rows if row['role'].endswith(':citation-supplement'))
-        continuation = next(row for row in rows if row['role'].endswith(':incremental-review'))
-        self.assertEqual(json.loads(continuation['response_json'])['repair']['previous_model_run_id'], supplement['id'])
+        def router(request, message, context, tool):
+            candidates = context['attach_candidate_ids']
+            return result({'action': 'attach', 'ticket_id': candidates[0]} if candidates else {'action': 'new'})
 
-    def test_full_review_reuses_research_from_incremental_attempt(self):
-        pipeline.ingest_message(self.db, self.first, ObjectFixtureModel())
-        model = ModelAdapter('live')
-        reviewer = ReviewCoordinator(self.db, model)
-        claim = reviewer.claim(reviewer.candidates()[0])
-        research = {'name': 'web_search', 'arguments': {'query': 'Novel'}, 'result': {'results': ['Novel']}}
-        self.seed('Existing')
-        contexts = []
+        def cw(ticket, request, message, context):
+            trace = context.invoke('get_cw_related_message_chain', {'ticket_id': ticket.ticket_id})
+            traces.append(trace)
+            return ConfirmingModel.reuse(ticket, request, message, context)
 
-        def reply(prompt, context, **options):
-            contexts.append(context)
-            if len(contexts) == 2:
-                return ModelResult({'action': 'full_review', 'reason': 'Need full context'}, 'live', 'fixture', prompt,
-                                   0, tool_calls=[research])
-            if len(contexts) == 1:
-                options['local_tool']('review_catalog', {'queries': ['Existing']})
-            return live_review_result(self.worker_approval(), 'live', 'fixture', prompt, 0)
+        enqueue(self.db, self.first)
+        model = Model({'first': [path(existing(identity, 'Novel'))]}, needs_child=lambda *_: True, router=router, cw=cw)
+        report = run_pipeline(self.db, model, partial(sqlite_delivery, self.sink), poll_interval=.001)
+        self.assertEqual((report['dual_ticket_failed_rows'], report['delivered']), (0, 1), report)
+        self.assertEqual(len(aw_contexts), 3)
+        self.assertIsNone(aw_contexts[0][1])
+        first, = aw_contexts[1][0]['provisional_catalog_snapshot']['dependencies']
+        both = aw_contexts[2][0]['provisional_catalog_snapshot']['dependencies']
+        self.assertEqual(both[0], first)
+        self.assertEqual(len(both), 2)
+        self.assertEqual(len(traces[0]['tickets']), 1)
+        self.assertEqual({row['ticket_id'] for row in traces[1]['tickets']}, {row['ticket_id'] for row in both})
+        self.assertEqual([row['quote'] for row in traces[1]['tickets']], ['Novel', 'Novel'])
+        self.assertEqual(self.db.one("SELECT count(*) FROM model_runs WHERE role LIKE 'dual-cw-worker:%'")[0], 2)
+        self.assertEqual(load_paths(self.db, 'first')[0]['nodes'][0]['object_id'], identity)
 
-        with patch.object(model, 'request', side_effect=reply):
-            review = reviewer.prepare_serial(claim)
-            with self.db.transaction() as conn:
-                conn.execute("UPDATE tags SET scope_hint='Changed' WHERE name='Existing'")
-            outcome = reviewer.commit(claim, review)
+    def test_related_cw_evidence_is_read_only_after_persisted_route_is_bound(self):
+        identity = self.seed('Novel')
+        target = None
+        observed = []
+        source = self.path
 
-        self.assertEqual(outcome['action'], 'new')
-        self.assertEqual(len(contexts), 3)
-        self.assertEqual(contexts[2]['previous_research'], [*fixture_fetches(self.worker_approval()), research])
+        def router(request, message, context, tool):
+            if message['id'] == 'first':
+                return result({'action': 'new'})
+            preview, = tool('search_cw_tickets', {'queries': [target]})['matches'][target]
+            self.assertEqual(preview['ticket_id'], target)
+            self.assertNotIn('message', preview)
+            return result({'action': 'group', 'ticket_id': target})
 
-    def test_changed_related_ticket_is_read_again_before_commit(self):
-        fixture = ObjectFixtureModel()
-        pipeline.ingest_message(self.db, self.first, fixture)
-        pipeline.ingest_message(self.db, {'id': 'other', 'title': 'Rival'}, fixture)
-        self.db.conn.execute('PRAGMA journal_mode=WAL')
-        model = ModelAdapter('live')
-        reviewer = ReviewCoordinator(self.db, model)
-        tickets = {ticket['proposed_name']: ticket for ticket in reviewer.candidates()}
-        claim = reviewer.claim(tickets['Novel'])
-        related = tickets['Rival']['id']
-        merge = {**self.worker_approval(), 'decision': 'approve_with_changes', 'change': 'merge_to_existing',
-                 'merge_to_existing': 'Novel'}
-        contexts = []
+        def cw(ticket, request, message, context):
+            if message['id'] == 'second':
+                with Database.review_reader(source) as reader:
+                    row = reader.one('SELECT route_json FROM dual_tickets WHERE ticket_id=?', (ticket.ticket_id,))
+                    route = json.loads(row['route_json'])
+                    self.assertEqual((route['action'], route['ticket_id']), ('group', target))
+                    self.assertIsNotNone(reader.one('SELECT id FROM model_runs WHERE id=?', (route['model_run_id'],)))
+                prior = context.invoke('get_cw_ticket_evidence', {'ticket_id': target})
+                observed.append(prior)
+                self.assertEqual((prior['message']['id'], prior['quote']), ('first', 'Novel'))
+                unrelated = context.invoke('get_cw_ticket_evidence', {'ticket_id': ticket.parent_ticket_id})
+                self.assertIn('error', unrelated)
+            return ConfirmingModel.reuse(ticket, request, message, context)
 
-        def reply(prompt, context, **options):
-            contexts.append(context)
-            if len(contexts) == 1:
-                return live_review_result(self.worker_approval(), 'live', 'fixture', prompt, 0)
-            self.assertEqual(context['related_ticket_ids'], [related])
-            found = options['local_tool']('review_ticket', {'ticket_id': related})
-            if len(contexts) == 2:
-                self.assertEqual(found['research_body'], 'Original research')
-                self.assertEqual(found['sources'][0]['quote'], 'Novel')
-                with self.db.transaction() as conn:
-                    conn.execute('UPDATE external_citations SET verified=1 WHERE ticket_id=?', (related,))
-            else:
-                self.assertEqual(context['changes']['changed_related_ticket_ids'], [related])
-                self.assertEqual(found['sources'][0]['verified'], 1)
-            return live_review_result({'action': 'revise', 'decision': merge, 'reason': 'Confirmed equivalent scope'},
-                               'live', 'fixture', prompt, 0)
+        paths = {row['id']: [path(existing(identity, 'Novel'))] for row in (self.first, self.second)}
+        model = ConfirmingModel(paths, needs_child=lambda *_: True, router=router, cw=cw)
+        deliver = partial(sqlite_delivery, self.sink)
+        enqueue(self.db, self.first)
+        self.assertEqual(run_pipeline(self.db, model, deliver, poll_interval=.001)['delivered'], 1)
+        target = self.db.one("SELECT ticket_id FROM dual_tickets WHERE worker_role='CW'")[0]
+        enqueue(self.db, self.second)
+        report = run_pipeline(self.db, model, deliver, poll_interval=.001)
+        self.assertEqual((report['dual_ticket_failed_rows'], report['delivered']), (0, 1), report)
+        self.assertEqual(len(observed), 1)
+        self.assertNotEqual(load_paths(self.db, 'first')[0]['path_id'], load_paths(self.db, 'second')[0]['path_id'])
 
-        with patch.object(model, 'request', side_effect=reply):
-            review = reviewer.prepare_serial(claim)
-            worker.apply_worker_decision(self.db, related, self.worker_approval())
-            outcome = reviewer.commit(claim, review)
+    def test_catalog_continuation_reports_parent_edges_without_rewriting_tag_history(self):
+        identity = self.seed('Novel')
+        parent = self.seed('Parent')
+        snapshots = []
+        deliver = partial(sqlite_delivery, self.sink)
+        enqueue(self.db, self.first)
+        self.assertEqual(run_pipeline(self.db, ObjectFixtureModel(), deliver, poll_interval=.001)['delivered'], 1)
+        before = load_paths(self.db, 'first')
+        initial_event = self.db.one("SELECT payload_json FROM handoffs WHERE message_id='first'")[0]
 
-        self.assertEqual(outcome['action'], 'merge')
-        self.assertEqual(outcome['re_reviews'], 2)
-        self.assertEqual(len(contexts), 3)
-        self.assertEqual(self.db.one('SELECT count(*) FROM worker_decisions WHERE ticket_id=?', (claim.ticket_id,))[0], 1)
+        class Model(ConfirmingModel):
+            def confirm(self, ticket, message, context):
+                if 'provisional_catalog_snapshot' in context:
+                    return approve_article(message)
+                return {**approve_article(message), 'catalog_requests': [dict(
+                    operation='add_parent', object_ref=identity, parent_ref=parent, message_id=message['id'],
+                    path_id=ticket.path_id, source=message['id'], quote='Novel', reason='Review the parent edge.')]}
 
-    def test_re_review_reports_parent_edges_and_changed_tag_history(self):
-        fixture = ObjectFixtureModel()
-        pipeline.ingest_message(self.db, self.first, fixture)
-        pipeline.ingest_message(self.db, {'id': 'other', 'title': 'Rival'}, fixture)
-        parent_id = self.seed('Parent')
-        child_id = self.seed('Existing child')
-        model = ModelAdapter('live')
-        reviewer = ReviewCoordinator(self.db, model)
-        tickets = {ticket['proposed_name']: ticket for ticket in reviewer.candidates()}
-        claim = reviewer.claim(tickets['Novel'])
-        related = tickets['Rival']['id']
-        original = self.worker_approval()
-        contexts = []
+        def cw(ticket, request, message, context):
+            snapshots.append(context.context())
+            return dict(decision='reuse', object_ref=identity, object_id=identity, reason='Place the existing object.',
+                        placement={'parent_ids': [parent]}, edge_reviews=[dict(
+                            child_id='target', parent_id=parent, reason='The parent scope covers the child taxonomy.',
+                            relation_type='composition', fully_covered=True, exclusion_conflict=False)])
 
-        def reply(prompt, context, **options):
-            contexts.append(context)
-            if len(contexts) == 1:
-                self.assertEqual(options['history_lookup'](['Parent'])['total'], 0)
-                options['local_tool']('review_catalog', {'queries': ['Parent', 'Existing child']})
-                outcome = original
-            else:
-                changes = context['changes']
-                child = next(item for item in changes['catalog'] if item['after']['id'] == child_id)
-                self.assertEqual(child['before']['parents'], [])
-                self.assertEqual(child['after']['parents'], [parent_id])
-                self.assertEqual(child['originating_ticket_ids'], [related])
-                history, = changes['tag_history']
-                self.assertEqual(history['before']['total'], 0)
-                self.assertEqual([row['message_id'] for row in history['after']['messages']], ['other'])
-                outcome = {'action': 'keep', 'reason': 'The parent describes a separate dimension'}
-            return live_review_result(outcome, 'live', 'fixture', prompt, 0)
-
-        placed = {**original, 'tag_name': 'Rival', 'placement': {'reparent': [
-            {'child_id': child_id, 'add_parent_ids': [parent_id]}]}}
-        with patch.object(model, 'request', side_effect=reply):
-            review = reviewer.prepare_serial(claim)
-            worker.apply_worker_decision(self.db, related, placed)
-            with self.db.transaction() as conn:
-                conn.execute('''INSERT INTO message_tags
-                             SELECT message_id, ?, source, why, quote, proposal_id, decision_id
-                             FROM message_tags WHERE message_id=? AND tag_name=?''', ('Parent', 'other', 'Rival'))
-            outcome = reviewer.commit(claim, review)
-
-        self.assertEqual(outcome['action'], 'new')
-        self.assertEqual(outcome['re_reviews'], 1)
-        self.assertEqual(len(contexts), 2)
+        model = Model({'second': [path(existing(identity, 'Novel'))]}, needs_child=lambda *_: True, cw=cw)
+        enqueue(self.db, self.second)
+        report = run_pipeline(self.db, model, deliver, poll_interval=.001)
+        self.assertEqual((report['dual_ticket_failed_rows'], report['delivered']), (0, 1),
+                         (report, [row[0] for row in self.db.all("SELECT result_json FROM dual_tickets WHERE state='FAILED'")]))
+        snapshot, = snapshots
+        self.assertEqual(snapshot['edges'], [])
+        self.assertEqual(tuple(self.db.one('SELECT parent_id,child_id FROM object_edges')), (parent, identity))
+        self.assertEqual(load_paths(self.db, 'first'), before)
+        self.assertEqual(self.db.one("SELECT payload_json FROM handoffs WHERE message_id='first'")[0], initial_event)
+        self.assertEqual([row['message_id'] for row in self.db.all('SELECT message_id FROM message_tags ORDER BY rowid')],
+                         ['first', 'second'])
 
     def test_restart_uses_only_a_matching_continuation_checkpoint(self):
-        for changes_after_stop in (False, True):
-            with self.subTest(changes_after_stop=changes_after_stop):
-                with DatabaseConnection(self.path.with_name(f'checkpoint-{changes_after_stop}.sqlite')) as db:
-                    db.conn.execute('PRAGMA journal_mode=WAL')
-                    pipeline.ingest_message(db, self.first, ObjectFixtureModel())
+        for changed in (False, True):
+            with self.subTest(changed=changed), closing(Database(self.path.with_name(f'checkpoint-{changed}.sqlite'))) as db:
+                with db.transaction() as conn:
+                    conn.execute('INSERT INTO tags VALUES (?,?,?,?,?,?,?,?,?)',
+                                 ('Canonical', 'object', '[]', 'Canonical', 'Canonical', 'active', 'fixture', 'now', None))
+                    identity = ensure_object(conn, 'Canonical')
+
+                class Model(ObjectFixtureModel):
+                    def review_cw(self, ticket, request, message, context, previous_result=None):
+                        return self.reply(dict(decision='merge', object_ref=request['object_ref'], target_id=identity,
+                                               reason='Resolve to the canonical object.'))
+
+                model = Model()
+                deliver = partial(sqlite_delivery, self.sink.with_name(f'checkpoint-{changed}-sink.sqlite'))
+                enqueue(db, self.first)
+                with patch.object(ReviewCoordinator, 'commit_dual_review', side_effect=Interrupted):
+                    with self.assertRaises(Interrupted):
+                        run_pipeline(db, model, deliver, poll_interval=.001)
+                self.assertEqual(db.one("SELECT state FROM dual_tickets WHERE worker_role='AW'")[0], 'RUNNING_FINAL_GATE')
+                self.assertEqual(load_paths(db, 'first'), [])
+                if changed:
                     with db.transaction() as conn:
-                        conn.execute('INSERT INTO tags VALUES (?,?,?,?,?,?,?,?,?)',
-                                     ('Existing', 'object', '[]', '', '', 'active', 'fixture', 'now', None))
-                        ensure_object(conn, 'Existing')
-                    model = ModelAdapter('live')
-                    reviewer = ReviewCoordinator(db, model)
-                    claim = reviewer.claim(reviewer.candidates()[0])
-
-                    def reply(prompt, context, **options):
-                        if 'previous_decision' not in context:
-                            options['local_tool']('review_catalog', {'queries': ['Existing']})
-                        decision = ({'action': 'keep', 'reason': 'Independent object'}
-                                    if 'previous_decision' in context else self.worker_approval())
-                        return live_review_result(decision, 'live', 'fixture', prompt, 0)
-
-                    def stop_after_checkpoint(db, tid, decision, **kwargs):
-                        raise Interrupted
-
-                    with patch.object(model, 'request', side_effect=reply):
-                        review = reviewer.prepare_serial(claim)
-                        with db.transaction() as conn:
-                            conn.execute("UPDATE tags SET scope_hint='Changed' WHERE name='Existing'")
-                        with patch('demo_superagent1.flow.review.apply_worker_decision', side_effect=stop_after_checkpoint):
-                            with self.assertRaises(Interrupted):
-                                reviewer.commit(claim, review)
-                    if changes_after_stop:
-                        with db.transaction() as conn:
-                            conn.execute("UPDATE tags SET scope_hint='Changed while stopped' WHERE name='Existing'")
-                    with DatabaseConnection(Path(db.path)) as reopened, patch.object(model, 'request', side_effect=reply) as llm:
-                        output, = pipeline.review_pending(reopened, model, concurrency=1)
-                    self.assertEqual(llm.call_count, int(changes_after_stop))
-                    self.assertEqual(output['action'], 'new')
-                    self.assertEqual(db.one('SELECT count(*) FROM worker_decisions')[0], 1)
-
-    @staticmethod
-    def worker_approval():
-        return {
-            'decision': 'approve', 'tag_name': 'Novel', 'kind': 'object', 'aliases': [],
-            'one_liner': 'Original definition', 'scope_hint': 'Original scope',
-            'research_body': 'Original research',
-            'external_citations': [fixture_citation('novel', 'Novel')],
-        }
+                        conn.execute("UPDATE tags SET scope_hint='Changed while stopped' WHERE name='Canonical'")
+                with closing(Database(Path(db.path))) as reopened, \
+                        patch.object(model, 'review_cw', wraps=model.review_cw) as cw:
+                    report = run_pipeline(reopened, model, deliver, poll_interval=.001)
+                    self.assertEqual(cw.call_count, int(changed), report)
+                    self.assertEqual((report['dual_ticket_failed_rows'], report['delivered']), (0, 1), report)
+                    self.assertEqual(len(load_paths(reopened, 'first')), 1)
 
     def test_new_group_member_during_review_keeps_separate_evidence(self):
         started = threading.Event()
@@ -685,7 +752,10 @@ class DurablePipelineTests(unittest.TestCase):
         failure = []
         outer = self
 
-        class Reviewer(ObjectFixtureModel):
+        identity = self.seed('Novel')
+        paths = {row['id']: [path(existing(identity, row['title']))] for row in (self.first, self.second)}
+
+        class Reviewer(ConfirmingModel):
             def tag(self, message, index, feedback=None):
                 if message['id'] == 'second':
                     outer.assertTrue(started.is_set())
@@ -693,26 +763,33 @@ class DurablePipelineTests(unittest.TestCase):
                     second_tagging.set()
                 return super().tag(message, index, feedback)
 
-            def plan_proposal(self, proposal, message, routing):
+            def plan_cw_research(self, request, message, routing, *, local_tool):
                 if message['id'] == 'second':
                     outer.assertTrue(second_tagging.is_set())
                     second_routing.set()
-                return super().plan_proposal(proposal, message, routing)
+                    target, = routing['group_candidate_ids']
+                    return result({'action': 'group', 'ticket_id': target})
+                return super().plan_cw_research(request, message, routing, local_tool=local_tool)
 
-            def review(self, ticket, evidence, index, feedback=None, history_lookup=None):
-                ids = tuple(row['message_id'] for row in evidence)
-                received.append(ids)
-                if ids == ('first',):
-                    started.set()
-                    outer.assertTrue(second_route_committed.wait(5))
-                return super().review(ticket, evidence, index, feedback, history_lookup)
+            def review_aw(self, ticket, message, context, previous_result=None):
+                if 'provisional_catalog_snapshot' in context:
+                    deps = context['provisional_catalog_snapshot']['dependencies']
+                    ids = tuple(row['request']['message_id'] for row in deps)
+                    received.append(ids)
+                    outer.assertEqual(ids, (message['id'],))
+                    outer.assertTrue(all(row['request']['path_id'] == ticket.path_id for row in deps))
+                    if message['id'] == 'first':
+                        started.set()
+                        outer.assertTrue(second_route_committed.wait(5))
+                return super().review_aw(ticket, message, context, previous_result)
 
-        persist_route = routing._persist_route
+        persist_route = DualTicketStore.finish_route
 
-        def mark_route_committed(db, mid, *args, **kwargs):
-            persist_route(db, mid, *args, **kwargs)
-            if mid == 'second':
+        def mark_route_committed(store, tid, *args, **kwargs):
+            recorded = persist_route(store, tid, *args, **kwargs)
+            if recorded and store.get(tid)['message_id'] == 'second':
                 second_route_committed.set()
+            return recorded
 
         def producer():
             try:
@@ -723,7 +800,7 @@ class DurablePipelineTests(unittest.TestCase):
                 failure.append(exc)
 
         self.seed('Seed')
-        pipeline.ingest_message(self.db, {'id': 'ready', 'title': 'Seed', 'body': 'Seed'}, ObjectFixtureModel())
+        self.queue_ready({'id': 'ready', 'title': 'Seed', 'body': 'Seed'})
 
         def deliver(payload):
             if payload['message_id'] == 'ready':
@@ -736,33 +813,50 @@ class DurablePipelineTests(unittest.TestCase):
         worker = threading.Thread(target=producer)
         worker.start()
         try:
-            with patch.object(routing, '_persist_route', side_effect=mark_route_committed):
-                outcome = run_pipeline(self.db, Reviewer(), deliver, poll_interval=0.01)
+            with patch.object(DualTicketStore, 'finish_route', mark_route_committed):
+                outcome = run_pipeline(self.db, Reviewer(paths, needs_child=lambda *_: True), deliver, poll_interval=.01)
         finally:
             worker.join(6)
         self.assertEqual(failure, [])
         # Appending a successor and its empty research group does not change
         # the running head's evidence or research. Keep both verdicts separate.
         self.assertEqual(received, [('first',), ('second',)])
-        self.assertEqual(outcome['review_conflicts'], 0)
-        self.assertEqual(self.db.one('SELECT count(*) FROM tickets')[0], 2)
-        self.assertEqual(self.db.one('SELECT count(DISTINCT group_id) FROM tickets')[0], 1)
+        self.assertEqual(outcome['dual_ticket_failed_rows'], 0)
+        head, member = self.db.all("SELECT ticket_id,parent_ticket_id,route_json FROM dual_tickets "
+                                   "WHERE worker_role='CW' ORDER BY rowid")
+        self.assertNotEqual(head['parent_ticket_id'], member['parent_ticket_id'])
+        route = json.loads(member['route_json'])
+        self.assertEqual((route['action'], route['ticket_id']), ('group', head['ticket_id']))
         self.assertEqual((outcome['delivery_attempts'], outcome['delivered']), (3, 3))
         self.assertEqual(self.db.one("SELECT count(*) FROM handoff_delivery WHERE status='delivered'")[0], 3)
 
     def test_batch_ordered_preserves_evidence_and_leaves_later_arrivals_queued(self):
-        # Same-scope proposals share research but receive separate verdicts.
-        model = ObjectFixtureModel()
+        identity = self.seed('Novel')
+        paths = {row['id']: [path(existing(identity, row['title']))] for row in (self.first, self.second)}
+
+        def router(request, message, routing, tool):
+            candidates = routing['group_candidate_ids']
+            return (result({'action': 'group', 'ticket_id': candidates[0]}) if candidates
+                    else result({'action': 'new'}))
+
+        model = ConfirmingModel(paths, needs_child=lambda *_: True, router=router)
         with DatabaseConnection(self.path.with_name('batch.sqlite')) as batch:
-            list(pipeline.ingest_batch(batch, [self.first, self.second], model, concurrency=2))
-            pipeline.review_pending(batch, model, concurrency=2)
+            with batch.transaction() as conn:
+                conn.execute('INSERT INTO tags VALUES (?,?,?,?,?,?,?,?,?)',
+                             tuple(self.db.one("SELECT * FROM tags WHERE name='Novel'")))
+                self.assertEqual(ensure_object(conn, 'Novel'), identity)
+            for message in (self.first, self.second):
+                enqueue(batch, message)
+            report = run_pipeline(batch, model, partial(sqlite_delivery, self.sink.with_name('batch-sink.sqlite')),
+                                  taggers=1, reviewers=1, batch_ordered=True)
+            self.assertEqual(report['delivered'], 2, report)
             expected = [tuple(row) for row in batch.all(
                 'SELECT event_id, payload_json FROM handoffs ORDER BY message_id')]
 
         later = {'id': 'later', 'title': 'Other', 'body': 'Other'}
         source = self.path
 
-        class LateArrival(ObjectFixtureModel):
+        class LateArrival(ConfirmingModel):
             def tag(self, message, index, feedback=None):
                 if message['id'] == 'first':
                     with DatabaseConnection(source) as producer:
@@ -772,12 +866,16 @@ class DurablePipelineTests(unittest.TestCase):
         enqueue(self.db, self.first)
         enqueue(self.db, self.second)
         deliver = partial(sqlite_delivery, self.sink)
-        result = run_pipeline(self.db, LateArrival(), deliver, batch_ordered=True)
+        report = run_pipeline(self.db, LateArrival(paths, needs_child=lambda *_: True, router=router), deliver,
+                              taggers=1, reviewers=1, batch_ordered=True)
         actual = [tuple(row) for row in self.db.all('SELECT event_id, payload_json FROM handoffs ORDER BY message_id')]
         self.assertEqual(actual, expected)
-        self.assertEqual((result['intake_completed'], result['reviews'], result['delivered']), (2, 2, 2))
+        self.assertEqual((report['intake_completed'], report['dual_ticket_failed_rows'], report['delivered']), (2, 0, 2))
+        self.assertEqual(self.db.one("SELECT count(*) FROM dual_tickets WHERE worker_role='AW' AND state='COMMITTED'")[0], 2)
+        self.assertEqual(self.db.one("SELECT count(*) FROM dual_tickets WHERE worker_role='CW' "
+                                     "AND json_extract(route_json,'$.action')='group'")[0], 1)
         self.assertEqual(self.db.one("SELECT status FROM pipeline_inbox WHERE message_id='later'")[0], 'queued')
-        self.assertEqual(run_pipeline(self.db, model, deliver, batch_ordered=True)['delivered'], 1)
+        self.assertEqual(run_pipeline(self.db, ObjectFixtureModel(), deliver, batch_ordered=True)['delivered'], 1)
 
     def test_lost_receipt_replays_send_but_consumes_once(self):
         self.assertTrue(enqueue(self.db, self.first)['inserted'])
@@ -797,14 +895,14 @@ class DurablePipelineTests(unittest.TestCase):
         self.assertEqual(result['delivery_attempts'], 2)
         self.assertEqual(result['duplicate_receipts'], 1)
         self.assertEqual(run_pipeline(self.db, ObjectFixtureModel(), delivery)['delivery_attempts'], 0)
-        self.assertEqual(self.db.one('SELECT count(*) FROM worker_decisions')[0], 1)
+        self.assertEqual(self.db.one("SELECT count(*) FROM dual_tickets WHERE worker_role='AW' AND state='COMMITTED'")[0], 1)
         self.assertEqual(self.db.one("SELECT count(*) FROM handoff_delivery WHERE status='delivered'")[0], 1)
 
     def test_restart_from_running_intake_keeps_tagger_checkpoint(self):
         enqueue(self.db, self.first)
         deliver = partial(sqlite_delivery, self.sink)
         model = ObjectFixtureModel()
-        with patch.object(intake, '_route_proposal', side_effect=Interrupted):
+        with patch.object(scheduler.Pipeline, '_finish_intake', side_effect=Interrupted):
             with self.assertRaises(Interrupted):
                 run_pipeline(self.db, model, deliver)
         self.assertEqual(self.db.one('SELECT status FROM pipeline_inbox')[0], 'running')
@@ -813,7 +911,8 @@ class DurablePipelineTests(unittest.TestCase):
         with patch.object(model, 'tag', side_effect=AssertionError('already checkpointed')):
             self.assertEqual(run_pipeline(self.db, model, deliver)['delivered'], 1)
         self.assertEqual(tuple(self.db.one('SELECT status,attempts FROM pipeline_inbox')), ('completed', 2))
-        self.assertEqual(self.db.one('SELECT count(*) FROM ticket_evidence')[0], 1)
+        self.assertEqual(self.db.one("SELECT count(*) FROM dual_tickets WHERE ticket_type='TAGGER_CW'")[0], 1)
+        self.assertEqual([row['nodes'][0]['quote'] for row in load_paths(self.db, 'first')], ['Novel'])
 
     def test_restart_finishes_route_checkpoint_for_existing_tags(self):
         self.seed('Novel')
@@ -836,7 +935,7 @@ class DurablePipelineTests(unittest.TestCase):
 
     def test_outbox_rechecks_ready_projection_before_sending(self):
         self.seed('Novel')
-        pipeline.ingest_message(self.db, self.first, ObjectFixtureModel())
+        self.queue_ready(self.first)
         pipeline.set_stage(self.db, 'first', 'route', 'failed')
         with patch('demo_superagent1.durable_pipeline.sqlite_delivery') as deliver:
             result = run_pipeline(self.db, ObjectFixtureModel(), deliver)
@@ -862,35 +961,36 @@ class DurablePipelineTests(unittest.TestCase):
     def test_restart_reclaims_running_review(self):
         enqueue(self.db, self.first)
         deliver = partial(sqlite_delivery, self.sink)
-        with patch.object(ModelAdapter, 'review', side_effect=Interrupted):
+        with patch.object(ObjectFixtureModel, 'review_aw', side_effect=Interrupted):
             with self.assertRaises(Interrupted):
                 run_pipeline(self.db, ObjectFixtureModel(), deliver)
-        self.assertEqual(self.db.one('SELECT status FROM tickets')[0], 'running')
-        self.assertEqual(self.db.one('SELECT count(*) FROM review_claims')[0], 1)
+        before = self.db.one("SELECT ticket_id,state,claim_token FROM dual_tickets WHERE worker_role='AW'")
+        self.assertEqual(before['state'], 'RUNNING_AW')
+        self.assertTrue(before['claim_token'])
         self.reopen_source()
-        report = run_pipeline(self.db, ObjectFixtureModel(), deliver)
-        self.assertEqual((report['reviews'], report['delivered']), (1, 1))
-        self.assertEqual(self.db.one('SELECT count(*) FROM review_claims')[0], 0)
+        model = ObjectFixtureModel()
+        with patch.object(model, 'plan_cw_research', side_effect=AssertionError('duplicate Router attempt')) as router, \
+                patch.object(model, 'review_aw', wraps=model.review_aw) as aw:
+            report = run_pipeline(self.db, model, deliver)
+        self.assertEqual((report['dual_ticket_failed_rows'], report['delivered']), (0, 1))
+        router.assert_not_called()
+        aw.assert_called_once()
+        after = self.db.one("SELECT ticket_id,state,claim_token FROM dual_tickets WHERE worker_role='AW'")
+        self.assertEqual(tuple(after), (before['ticket_id'], 'COMMITTED', None))
 
-    def test_exhausted_review_delivers_other_approved_tag_only(self):
+    def test_exhausted_review_preserves_other_approved_path_but_blocks_partial_delivery(self):
         class MixedReview(ObjectFixtureModel):
-            def tag(self, message, index, feedback=None):
-                result = super().tag(message, index, feedback)
-                result.payload['proposals'] = [
-                    {'name': name, 'quote': name, 'scope_hint': name}
-                    for name in ('Novel', 'Rival')
-                ]
-                return result
-
-            def review(self, ticket, evidence, index, feedback=None, history_lookup=None):
-                if ticket['proposed_name'] == 'Rival':
-                    return ModelAdapter('live').request('Review', {})
-                return super().review(ticket, evidence, index, feedback, history_lookup)
+            def review_aw(self, ticket, message, context, previous_result=None):
+                if context['path']['nodes'][0]['name'] == 'Rival':
+                    return ModelAdapter('live').request('Review', {}, stage='worker')
+                return super().review_aw(ticket, message, context, previous_result)
 
         model = MixedReview()
+        for name in ('Novel', 'Rival', 'Independent'):
+            self.seed(name)
         message = {'id': 'mixed', 'title': 'Novel Rival', 'body': 'Novel Rival'}
-        pipeline.ingest_message(self.db, message, model)
-        self.assertEqual(self.db.one('SELECT status FROM messages')[0], 'waiting_review')
+        enqueue(self.db, message)
+        enqueue(self.db, {'id': 'independent', 'title': 'Independent'})
         seen = []
 
         def deliver(payload):
@@ -909,38 +1009,45 @@ class DurablePipelineTests(unittest.TestCase):
                 patch('urllib.request.urlopen', side_effect=lambda *args, **kwargs: InterruptedResponse(stream)) as http:
             result = run_pipeline(self.db, model, deliver, reviewers=1, multiplier=1)
         self.assertEqual(http.call_count, 4)
-        self.assertEqual((result['review_failed'], result['delivered']), (1, 1))
-        failed = self.db.one("SELECT status,decision_json FROM tickets WHERE proposed_name='Rival'")
-        self.assertEqual(failed['status'], 'failed')
-        self.assertEqual(json.loads(failed['decision_json'])['failure_kind'], 'transport')
+        self.assertEqual((result['dual_ticket_failed_rows'], result['delivered']), (1, 1), result)
+        failed = self.db.one("SELECT state,result_json,request_json FROM dual_tickets WHERE state='FAILED'")
+        self.assertIn('link dropped', json.loads(failed['result_json'])['error'])
+        self.assertEqual(json.loads(failed['request_json'])['path']['nodes'][0]['name'], 'Rival')
         self.assertEqual(pipeline.stage_row(self.db, 'mixed', 'worker')['status'], 'failed')
-        self.assertEqual([tag['tag_name'] for tag in seen[0]['tags']], ['Novel'])
+        self.assertEqual([path['nodes'][0]['name'] for path in load_paths(self.db, 'mixed')], ['Novel'])
+        self.assertEqual([payload['message_id'] for payload in seen], ['independent'])
+        self.assertEqual([tag['tag_name'] for tag in seen[0]['tags']], ['Independent'])
         self.assertEqual(seen[0]['unresolved'], [])
         self.assertEqual(run_pipeline(self.db, model, deliver)['delivered'], 0)
 
     def test_restart_refreshes_old_waiting_messages_without_retrying_failed_tickets(self):
         class CandidateReview(ObjectFixtureModel):
-            def tag(self, message, index, feedback=None):
-                result = super().tag(message, index, feedback)
-                result.payload['proposals'] = [{'name': 'Rival', 'quote': 'Rival', 'scope_hint': 'Rival'}]
-                return result
+            def review_aw(self, ticket, message, context, previous_result=None):
+                if context['path']['nodes'][0]['name'] == 'Rival':
+                    return result(error='upstream disconnected')
+                return super().review_aw(ticket, message, context, previous_result)
 
         model = CandidateReview()
         self.seed('Novel')
-        pipeline.ingest_message(self.db, {'id': 'with-tag', 'title': 'Novel Rival', 'body': 'Novel Rival'}, model)
-        pipeline.ingest_message(self.db, {'id': 'no-tag', 'title': 'Rival', 'body': 'Rival'}, model)
+        self.seed('Rival')
+        enqueue(self.db, {'id': 'with-tag', 'title': 'Novel Rival', 'body': 'Novel Rival'})
+        enqueue(self.db, {'id': 'no-tag', 'title': 'Rival', 'body': 'Rival'})
+        with patch.object(scheduler.Pipeline, '_refresh_handoffs', return_value=False):
+            report = run_pipeline(self.db, model, partial(sqlite_delivery, self.sink), poll_interval=.001)
+        self.assertEqual((report['dual_ticket_failed_rows'], report['delivered']), (2, 0), report)
+        self.assertEqual([row['nodes'][0]['name'] for row in load_paths(self.db, 'with-tag')], ['Novel'])
         with self.db.transaction() as conn:
-            conn.execute("UPDATE tickets SET status='failed', decision_json=?",
-                         (json.dumps({'failure_kind': 'transport', 'error': 'upstream disconnected'}),))
+            conn.execute("UPDATE messages SET status='waiting_review'")
             conn.execute('DELETE FROM handoff_refresh_queue')  # Old code already consumed these events.
         self.assertEqual([row[0] for row in self.db.all('SELECT status FROM messages')], ['waiting_review'] * 2)
         self.reopen_source()
-        with patch.object(model, 'review', side_effect=AssertionError('terminal ticket was not reopened')):
-            result = run_pipeline(self.db, model, partial(sqlite_delivery, self.sink))
-        self.assertEqual((result['reviews'], result['delivered']), (0, 1))
+        with patch.object(model, 'review_aw', side_effect=AssertionError('terminal ticket reopened')) as aw:
+            report = run_pipeline(self.db, model, partial(sqlite_delivery, self.sink))
+        aw.assert_not_called()
+        self.assertEqual((report['dual_ticket_failed_rows'], report['delivered']), (2, 0))
         statuses = dict(self.db.all('SELECT id,status FROM messages'))
-        self.assertEqual(statuses, {'with-tag': 'tagged', 'no-tag': 'needs_review'})
-        self.assertEqual(self.db.one("SELECT count(*) FROM handoffs WHERE status='ready'")[0], 1)
+        self.assertEqual(statuses, {'with-tag': 'needs_review', 'no-tag': 'needs_review'})
+        self.assertEqual(self.db.one("SELECT count(*) FROM handoffs WHERE status='ready'")[0], 0)
 
     def test_delivery_retry_limit_and_explicit_resume(self):
         enqueue(self.db, self.first)
@@ -955,17 +1062,17 @@ class DurablePipelineTests(unittest.TestCase):
     def test_restart_refreshes_handoff_after_review_commit(self):
         enqueue(self.db, self.first)
         deliver = partial(sqlite_delivery, self.sink)
-        original = worker.refresh_handoff
+        original = scheduler.refresh_worker_handoff
 
         def interrupt_after_commit(db, mid):
-            if db.one("SELECT 1 FROM tickets WHERE status='completed'"):
+            if db.one("SELECT 1 FROM dual_tickets WHERE worker_role='AW' AND state='COMMITTED'"):
                 raise Interrupted
             return original(db, mid)
 
-        with patch.object(worker, 'refresh_handoff', side_effect=interrupt_after_commit):
+        with patch.object(scheduler, 'refresh_worker_handoff', side_effect=interrupt_after_commit):
             with self.assertRaises(Interrupted):
                 run_pipeline(self.db, ObjectFixtureModel(), deliver)
-        self.assertEqual(self.db.one('SELECT count(*) FROM worker_decisions')[0], 1)
+        self.assertEqual(self.db.one("SELECT count(*) FROM dual_tickets WHERE worker_role='AW' AND state='COMMITTED'")[0], 1)
         self.assertEqual(self.db.one('SELECT count(*) FROM handoffs')[0], 0)
         self.reopen_source()
         result = run_pipeline(self.db, ObjectFixtureModel(), deliver)
@@ -986,6 +1093,8 @@ class DurablePipelineTests(unittest.TestCase):
         result = run_pipeline(self.db, ObjectFixtureModel(), partial(sqlite_delivery, self.sink))
         self.assertEqual((result['delivered'], result['duplicate_receipts']), (1, 1))
         self.assertEqual(tuple(self.db.one('SELECT status,attempts FROM handoff_delivery')), ('delivered', 2))
+        with closing(sqlite3.connect(self.sink)) as sink:
+            self.assertEqual(sink.execute('SELECT count(*) FROM consumed_handoffs').fetchone()[0], 1)
 
     def test_lock_and_transaction_rollback_preserve_inbox(self):
         enqueue(self.db, self.first)
@@ -1006,11 +1115,21 @@ class DurablePipelineTests(unittest.TestCase):
     def test_watch_processes_more_batches_than_worker_window(self):
         stop = threading.Event()
         batches = 8
+        self.seed('Novel')
         messages = [{**self.first, 'id': f'watch-{i}'} for i in range(batches)]
         for message in messages[:2]:
             enqueue(self.db, message)
         delivery = partial(sqlite_delivery, self.sink)
         delivered = []
+        aw_claims = []
+        source = self.path
+
+        class WatchModel(ObjectFixtureModel):
+            def review_aw(self, ticket, message, context, previous_result=None):
+                with Database.review_reader(source) as reader:
+                    aw_claims.append(reader.one("SELECT count(*) FROM dual_tickets WHERE worker_role='AW' "
+                                                "AND claim_token IS NOT NULL")[0])
+                return super().review_aw(ticket, message, context, previous_result)
 
         def replenish(payload):
             receipt = delivery(payload)
@@ -1026,14 +1145,16 @@ class DurablePipelineTests(unittest.TestCase):
         timer = threading.Timer(5, stop.set)
         timer.start()
         try:
-            report = run_pipeline(self.db, ObjectFixtureModel(), replenish, taggers=2, reviewers=2, watch=True, stop=stop)
+            report = run_pipeline(self.db, WatchModel(), replenish, taggers=2, reviewers=2, watch=True, stop=stop)
         finally:
             timer.cancel()
         run_pipeline(self.db, ObjectFixtureModel(), delivery)
         self.assertEqual(len(delivered), batches)
         self.assertEqual(len(set(delivered)), batches)
         self.assertLessEqual(report['peak_intake_jobs'], 4)
-        self.assertLessEqual(report['peak_review_jobs'], 4)
+        self.assertEqual(len(aw_claims), batches)
+        self.assertLessEqual(max(aw_claims), 4)
+        self.assertEqual(self.db.one("SELECT count(*) FROM dual_tickets WHERE worker_role='AW' AND state='COMMITTED'")[0], batches)
         self.assertEqual(self.db.one("SELECT count(*) FROM pipeline_inbox WHERE status='completed'")[0], batches)
         self.assertEqual(self.db.one("SELECT count(*) FROM handoff_delivery WHERE status='delivered'")[0], batches)
 

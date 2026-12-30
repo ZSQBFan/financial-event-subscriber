@@ -1,17 +1,34 @@
+import json
 import unittest
 from contextlib import closing
 from unittest.mock import patch
 
-from demo_superagent1.db import Database
+from demo_superagent1.db import Database, content_hash, now
+from demo_superagent1.flow.group_research import eligible_group_review
+from demo_superagent1.flow.intake import route_steps
+from demo_superagent1.flow.ledger import set_stage
+from demo_superagent1.flow.model_wait import run_inline
 from demo_superagent1.flow.routing import _persist_route, _ticket_candidates
 from demo_superagent1.flow.tickets import ticket_detail
 from demo_superagent1.model import ModelAdapter, ModelResult
-from demo_superagent1.pipeline import ingest_message, review_pending
-
-from demo_superagent1.flow.group_research import eligible_group_review
+from demo_superagent1.pipeline import review_pending
+from demo_superagent1.tests.review_tree_fixture import seed_legacy_ticket
 
 
 class GroupReviewTests(unittest.TestCase):
+    @staticmethod
+    def route_saved_proposal(db, model, message, proposal):
+        """Resume the legacy Router after a historical Tagger checkpoint."""
+        fingerprint = content_hash(message)
+        with db.transaction() as conn:
+            conn.execute('''INSERT INTO messages(id,origin,etype,title,body,raw_json,content_hash,created_at)
+                            VALUES(?,?,?,?,?,?,?,?)''',
+                         (message['id'], 'fixture', 'event', message['title'], '',
+                          json.dumps(message), fingerprint, now()))
+            set_stage(db, message['id'], 'tagger', 'completed', input_fingerprint=fingerprint,
+                      result={'proposals': [proposal], 'tags': []}, commit=False)
+        return run_inline(route_steps(db, message, model))
+
     def test_only_one_reviewer_at_a_time_before_group_has_research(self):
         early = {'id': 'early', 'group_id': 'treasuries'}
         late = {'id': 'late', 'group_id': 'treasuries'}
@@ -29,18 +46,19 @@ class GroupReviewTests(unittest.TestCase):
                     ('sim-a-02', '10-year Treasury note', 'Ten-year note auction received bids', 'Ten-year security issuance'),
                 ]
                 for mid, name, quote, scope in items:
-                    proposal = {'name': name, 'quote': quote, 'scope_hint': scope}
-                    with patch.object(model, 'tag', return_value=ModelResult({'proposals': [proposal]}, 'fake', 'fixture', '', 0)):
-                        if mid == 'real-market-12':
-                            ingest_message(db, {'id': mid, 'title': quote}, model)
-                            root = db.one('SELECT id FROM tickets')[0]
-                        else:
-                            def plan(item, message, context):
-                                self.assertEqual(context['attach_candidate_ids'], [])
-                                self.assertEqual(context['group_candidate_ids'], [root])
-                                return ModelResult({'action': 'group', 'ticket_id': root}, 'fake', 'fixture', '', 0)
-                            with patch.object(model, 'plan_proposal', side_effect=plan):
-                                ingest_message(db, {'id': mid, 'title': quote}, model)
+                    message = {'id': mid, 'title': quote}
+                    proposal = {'name': name, 'kind': 'object', 'quote': quote, 'scope_hint': scope}
+                    if mid == 'real-market-12':
+                        root = seed_legacy_ticket(db, message, proposal)['id']
+                    else:
+                        def plan(item, message, context):
+                            self.assertEqual(context['attach_candidate_ids'], [])
+                            self.assertEqual(context['group_candidate_ids'], [root])
+                            return ModelResult({'action': 'group', 'ticket_id': root}, 'fake', 'fixture', '', 0)
+
+                        with patch.object(model, 'plan_proposal', side_effect=plan) as planner:
+                            self.route_saved_proposal(db, model, message, proposal)
+                        planner.assert_called_once()
                 default_review = model.review
                 seen = []
 
@@ -74,16 +92,17 @@ class GroupReviewTests(unittest.TestCase):
         with closing(Database(':memory:')) as db:
             model = ModelAdapter('fake')
             proposal = {'name': 'Copper', 'kind': 'object', 'quote': 'Copper rose', 'scope_hint': 'Copper prices'}
-            def ingest(mid):
-                with patch.object(model, 'tag', return_value=ModelResult({'proposals': [proposal]}, 'fake', 'fixture', '', 0)):
-                    return ingest_message(db, {'id': mid, 'title': 'Copper rose'}, model)
-            ingest('first')
+
+            def route(mid):
+                return self.route_saved_proposal(db, model, {'id': mid, 'title': 'Copper rose'}, proposal)
+
+            seed_legacy_ticket(db, {'id': 'first', 'title': 'Copper rose'}, proposal)
             review_pending(db, model)
             original = dict(db.one('SELECT * FROM tickets'))
             old = dict(db.one('SELECT * FROM worker_decisions'))
             old_handoff = dict(db.one('SELECT * FROM handoffs'))
             self.assertEqual(_ticket_candidates(db, 'second', proposal, 0)[1]['attach'], [])
-            ingest('second')
+            route('second')
             fresh = db.one('SELECT * FROM tickets WHERE reused_from=?', (original['id'],))
             self.assertEqual(fresh['round'], 2)
             self.assertEqual(ticket_detail(db, fresh['id'])['prior_rounds'][0]['decision']['decision'], 'approve')
@@ -96,30 +115,27 @@ class GroupReviewTests(unittest.TestCase):
             with db.transaction() as conn:
                 conn.execute("UPDATE tickets SET last_activity_at='2000-01-01T00:00:00+00:00'")
             self.assertEqual(_ticket_candidates(db, 'third', proposal, 7)[1]['attach'], [])
-            ingest('third')
+            route('third')
             newest = db.one("SELECT t.* FROM tickets t JOIN ticket_evidence e ON e.ticket_id=t.id WHERE e.message_id='third'")
             self.assertEqual((newest['reused_from'], newest['round']), (None, 1))
 
     def test_attach_uses_status_at_write_time(self):
         with closing(Database(':memory:')) as db:
             model = ModelAdapter('fake')
-            proposal = {'name': 'Copper', 'quote': 'Copper rose', 'scope_hint': 'Copper prices'}
-            tag_result = ModelResult({'proposals': [proposal]}, 'fake', 'fixture', '', 0)
-            with patch.object(model, 'tag', return_value=tag_result):
-                ingest_message(db, {'id': 'first', 'title': 'Copper rose'}, model)
-                original_id = db.one('SELECT id FROM tickets')['id']
+            proposal = {'name': 'Copper', 'kind': 'object', 'quote': 'Copper rose', 'scope_hint': 'Copper prices'}
+            original_id = seed_legacy_ticket(db, {'id': 'first', 'title': 'Copper rose'}, proposal)['id']
 
-                def plan(item, message, context):
-                    self.assertEqual(context['attach_candidate_ids'], [original_id])
-                    self.assertEqual(context['pending_query_results'][0]['status'], 'queued')
-                    self.assertNotIn('reopen', context['legal_actions'])
-                    self.assertNotIn('concluded_candidate_ids', context)
-                    review_pending(db, model)
-                    return ModelResult({'action': 'attach', 'ticket_id': original_id}, 'fake', 'fixture', '', 0)
+            def plan(item, message, context):
+                self.assertEqual(context['attach_candidate_ids'], [original_id])
+                self.assertEqual(context['pending_query_results'][0]['status'], 'queued')
+                self.assertNotIn('reopen', context['legal_actions'])
+                self.assertNotIn('concluded_candidate_ids', context)
+                review_pending(db, model)
+                return ModelResult({'action': 'attach', 'ticket_id': original_id}, 'fake', 'fixture', '', 0)
 
-                with patch.object(model, 'plan_proposal', side_effect=plan) as planner:
-                    ingest_message(db, {'id': 'second', 'title': 'Copper rose'}, model)
-                planner.assert_called_once()
+            with patch.object(model, 'plan_proposal', side_effect=plan) as planner:
+                self.route_saved_proposal(db, model, {'id': 'second', 'title': 'Copper rose'}, proposal)
+            planner.assert_called_once()
 
             original = db.one('SELECT status,group_id FROM tickets WHERE id=?', (original_id,))
             fresh = db.one('SELECT status,group_id,round FROM tickets WHERE reused_from=?', (original_id,))

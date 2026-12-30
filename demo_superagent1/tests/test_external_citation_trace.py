@@ -1,12 +1,13 @@
 """Exercise live citation checks without network access."""
+import json
 import unittest
 from unittest.mock import patch
 
-from demo_superagent1.db import Database
-from demo_superagent1.flow.intake import ingest_message
+from demo_superagent1.db import Database, content_hash, now
 from demo_superagent1.flow.review import review_batch
 from demo_superagent1.flow.worker import WorkerFormatError, apply_worker_decision
 from demo_superagent1.model import ModelAdapter, ModelResult
+from demo_superagent1.tests.review_tree_fixture import seed_legacy_ticket
 
 
 URL = 'https://www.cmegroup.com/education/copper-spreads'
@@ -22,12 +23,25 @@ class ExternalCitationTraceTests(unittest.TestCase):
         self.db = Database(':memory:')
         self.addCleanup(self.db.close)
         self.message = {'id': 'citation-trace', 'title': 'Copper spread widened'}
-        tagger = ModelAdapter('fake')
-        tagged = ModelResult({'proposals': [{'name': 'Copper spread', 'quote': self.message['title'],
-                                           'scope_hint': 'Copper price spreads'}]}, 'fake', 'fixture', '', 0)
-        with patch.object(tagger, 'tag', return_value=tagged):
-            ingest_message(self.db, self.message, tagger)
-        self.tid = self.db.one('SELECT id FROM tickets')[0]
+        stamp = now()
+        with self.db.transaction() as conn:
+            conn.execute('''INSERT INTO messages(id,origin,etype,title,body,raw_json,content_hash,created_at)
+                            VALUES(?,?,?,?,?,?,?,?)''',
+                         (self.message['id'], 'fixture', 'event', self.message['title'], '',
+                          json.dumps(self.message), content_hash(self.message), stamp))
+            conn.execute('''INSERT INTO tag_proposals(id,proposed_name,kind,why,quote,source,status,raw_json,created_at)
+                            VALUES(?,?,?,?,?,?,?,?,?)''',
+                         ('citation-proposal', 'Copper spread', 'object', 'A defined price relationship.',
+                          self.message['title'], 'fixture', 'pending',
+                          json.dumps({'scope_hint': 'Copper price spreads'}), stamp))
+            conn.execute('''INSERT INTO tickets(id,type,status,title,question,proposed_name,kind,created_at,last_activity_at)
+                            VALUES(?,'tag_review','queued',?,?,?,?,?,?)''',
+                         ('citation-ticket', 'Review Copper spread', 'Is Copper spread an object?',
+                          'Copper spread', 'object', stamp, stamp))
+            conn.execute('INSERT INTO ticket_evidence VALUES(?,?,?,?,?,?)',
+                         ('citation-ticket', self.message['id'], 'citation-proposal', self.message['title'],
+                          'A defined price relationship.', stamp))
+        self.tid = 'citation-ticket'
         self.approval = {'decision': 'approve', 'kind': 'object', 'aliases': [],
                          'one_liner': 'Copper price spreads', 'scope_hint': 'Copper price spreads',
                          'research_body': 'A defined price relationship.',
@@ -95,6 +109,33 @@ class ExternalCitationTraceTests(unittest.TestCase):
         self.assertEqual(set(error.exception.feedback), {
             '/external_citations/0/quote', '/external_citations/1/source_url', '/citations/0/quote'})
 
+    def test_message_and_catalog_supported_creation_can_omit_external_sources(self):
+        decision = {**self.approval, 'external_citations': []}
+        result = self.reply(decision)
+        outcome = apply_worker_decision(self.db, self.tid, result.payload, result)
+        self.assertEqual(outcome['action'], 'new')
+        self.assertEqual(self.db.one('SELECT count(*) FROM external_citations')[0], 0)
+
+
+class LegacyCitationReviewBatchTests(unittest.TestCase):
+    """Citation repair and commit for tickets persisted by the legacy pipeline."""
+
+    def setUp(self):
+        self.db = Database(':memory:')
+        self.addCleanup(self.db.close)
+        self.message = {'id': 'citation-trace', 'title': 'Copper spread widened'}
+        seed_legacy_ticket(self.db, self.message, {
+            'name': 'Copper spread', 'kind': 'object', 'quote': self.message['title'],
+            'scope_hint': 'Copper price spreads',
+        })
+        self.approval = {'decision': 'approve', 'kind': 'object', 'aliases': [],
+                         'one_liner': 'Copper price spreads', 'scope_hint': 'Copper price spreads',
+                         'research_body': 'A defined price relationship.',
+                         'external_citations': [{'source_url': URL, 'quote': SOURCE_QUOTE}]}
+
+    def reply(self, payload, *calls, mode='live'):
+        return ModelResult(payload, mode, 'test-model', '', 0, tool_calls=list(calls))
+
     def test_supplement_fetch_survives_into_bounded_repair_and_commit(self):
         invalid_quote = 'A calendar spread compares delivery months.'
         supplement = {'external_citations': [{'source_url': URL, 'quote': invalid_quote}]}
@@ -161,13 +202,6 @@ class ExternalCitationTraceTests(unittest.TestCase):
             outcome, = review_batch(self.db, model, concurrency=1)
         self.assertEqual(outcome['action'], 'new', outcome)
         self.assertEqual(request.call_count, 2)
-        self.assertEqual(self.db.one('SELECT count(*) FROM external_citations')[0], 0)
-
-    def test_message_and_catalog_supported_creation_can_omit_external_sources(self):
-        decision = {**self.approval, 'external_citations': []}
-        result = self.reply(decision)
-        outcome = apply_worker_decision(self.db, self.tid, result.payload, result)
-        self.assertEqual(outcome['action'], 'new')
         self.assertEqual(self.db.one('SELECT count(*) FROM external_citations')[0], 0)
 
     def test_replacement_repairs_with_retained_fetch_and_commits(self):

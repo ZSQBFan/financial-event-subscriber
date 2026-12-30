@@ -3,21 +3,13 @@ import unittest
 from unittest.mock import patch
 
 from demo_superagent1.db import Database
-from demo_superagent1.flow.intake import ingest_message
 from demo_superagent1.flow.review import review_batch
 from demo_superagent1.model import ModelAdapter, ModelResult
 from demo_superagent1.objects import ensure_object
 from demo_superagent1.paths import save_path
 from demo_superagent1.prompts import load_prompt, worker_prompt
 from demo_superagent1.tests.citation_fixture import fixture_citation, live_review_result
-
-
-class ProposedTag(ModelAdapter):
-    def tag(self, message, index, feedback=None):
-        result = super().tag(message, index, feedback)
-        result.payload = {'tags': [], 'proposals': [
-            {'name': 'CDU test docket', 'quote': 'CDU test', 'scope_hint': 'Track one test docket'}]}
-        return result
+from demo_superagent1.tests.review_tree_fixture import seed_legacy_ticket
 
 
 class WorkerReplacementTests(unittest.TestCase):
@@ -31,7 +23,9 @@ class WorkerReplacementTests(unittest.TestCase):
     def setUp(self):
         self.db = Database(':memory:')
         self.addCleanup(self.db.close)
-        ingest_message(self.db, self.message, ProposedTag())
+        seed_legacy_ticket(self.db, self.message, {
+            'name': 'CDU test docket', 'quote': 'CDU test',
+            'scope_hint': 'Track one test docket'})
         self.model = ModelAdapter('live')
         self.calls = []
 

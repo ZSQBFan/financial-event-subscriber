@@ -145,8 +145,9 @@ class ModelAuditTests(unittest.TestCase):
                           for rid in discarded}, {('needs-retag', 'tagger')})
         linked = {event['request_id'] for kind, event in events if kind == 'model_run_linked'}
         self.assertTrue(old_requests.isdisjoint(linked))
-        self.assertEqual(len(linked), 4)
-        self.assertEqual(len([1 for kind, _ in events if kind == 'attempt_finished']), 6)
+        self.assertEqual(len(old_requests), 1)
+        self.assertEqual(len(linked), 2)
+        self.assertEqual(len([1 for kind, _ in events if kind == 'attempt_finished']), 3)
 
     def test_shared_unbound_client_keeps_existing_result_shape(self):
         client = ModelClient({'api': 'openai-chat', 'base_url': 'https://fixture.test/v1',

@@ -3,11 +3,11 @@ import unittest
 from unittest.mock import patch
 
 from demo_superagent1.db import Database
-from demo_superagent1.flow.intake import ingest_message
 from demo_superagent1.flow.review import review_batch
 from demo_superagent1.model import ModelAdapter, ModelResult
 from demo_superagent1.objects import ensure_object
 from demo_superagent1.prompts import worker_prompt
+from demo_superagent1.tests.review_tree_fixture import seed_legacy_ticket
 
 
 class WorkerEvidenceReuseTests(unittest.TestCase):
@@ -19,18 +19,12 @@ class WorkerEvidenceReuseTests(unittest.TestCase):
         self.assertNotIn('"citations"', reuse_example)
 
     def test_review_commits_original_quote_without_extra_citations(self):
-        class ProposalModel(ModelAdapter):
-            def tag(self, message, index, feedback=None):
-                result = super().tag(message, index, feedback)
-                result.payload = {'tags': [], 'proposals': [
-                    {'name': 'Equipment docket', 'quote': 'CDU test',
-                     'scope_hint': 'Track equipment testing reports'}]}
-                return result
-
         db = Database(':memory:')
         self.addCleanup(db.close)
         message = {'id': 'reuse', 'title': 'Equipment report', 'body': 'A supplier submitted a CDU test.'}
-        ingest_message(db, message, ProposalModel())
+        seed_legacy_ticket(db, message, {
+            'name': 'Equipment docket', 'quote': 'CDU test',
+            'scope_hint': 'Track equipment testing reports'})
         with db.transaction() as conn:
             conn.execute('INSERT INTO tags VALUES(?,?,?,?,?,?,?,?,?)',
                          ('CDU', 'object', '[]', 'CDU equipment', 'Includes CDU equipment testing',

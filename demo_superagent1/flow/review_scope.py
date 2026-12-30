@@ -33,11 +33,12 @@ def _list(value):
     return value if isinstance(value, list) else []
 
 
-def _full_result_ids(result):
-    """Only output rows carry details; an input parent ID may only select children."""
-    return {*result.get('objects', {}),
-            *(row['id'] for field in ('matches', 'children')
-              for found in result.get(field, {}).values() for row in found)}
+def _full_result_rows(result):
+    """Return detail rows emitted by catalogue tools, excluding selector IDs."""
+    rows = list(result.get('objects', {}).values())
+    rows.extend(row for field in ('matches', 'children')
+                for found in result.get(field, {}).values() for row in found)
+    return rows
 
 
 def _explicit_exclusion(parent, child):
@@ -102,6 +103,8 @@ class ScopedReviewIndex(list):
             if isinstance(identity, str) and identity in self.trees.nodes))
         self.full_detail_reads = set()
         self.context_details = {}
+        self.snapshot_id = _payload_fingerprint(self.catalog)
+        self.detail_receipts = {}
         self.placement_ids = set(self.suggested_parent_ids)
         for ev in detail.get('evidence', ()):
             path = ev.get('candidate', {}).get('path')
@@ -133,22 +136,35 @@ class ScopedReviewIndex(list):
 
     def record_context_reads(self, context):
         """Count complete current rows, never IDs, light navigation rows or stale copies."""
-        rows = [row for field in ('root_objects', 'full_tag_index', 'suggested_parent_objects', 'placement_objects')
-                for row in _list(context.get(field))]
-        rows.extend(row.get('object') for row in _list(context.get('inspection_targets'))
-                    if isinstance(row, dict))
-        for row in rows:
-            if not isinstance(row, dict) or not isinstance(row.get('id'), str):
-                continue
-            identity = row['id']
-            current = self.trees.nodes.get(identity)
-            if (row != current or not all(isinstance(row.get(field), str) and row[field].strip()
-                                          for field in ('id', 'name', 'one_liner', 'scope_hint'))):
-                continue
-            self.full_detail_reads.add(identity)
-            # Roots outside the related tree were shown as rows, not expanded
-            # trees. Preserve that narrower dependency for cross-tree reuse.
-            self.context_details[identity] = _payload_fingerprint(row)
+        for field in ('root_objects', 'full_tag_index', 'suggested_parent_objects', 'placement_objects'):
+            for row in _list(context.get(field)):
+                self.register_detail_receipt(row, source=field)
+        for row in _list(context.get('inspection_targets')):
+            if isinstance(row, dict):
+                self.register_detail_receipt(row.get('object'), source='inspection_targets')
+
+    def register_detail_receipt(self, row, source='context'):
+        """Register one complete current catalogue row and its provenance receipt."""
+        if not isinstance(row, dict) or not isinstance(row.get('id'), str):
+            return False
+        identity = row['id']
+        current = self.trees.nodes.get(identity)
+        if (row != current or not all(isinstance(row.get(field), str) and row[field].strip()
+                                      for field in ('id', 'name', 'one_liner', 'scope_hint'))):
+            return False
+        content_hash = _payload_fingerprint(row)
+        self.full_detail_reads.add(identity)
+        # Roots outside the related tree were shown as rows, not expanded
+        # trees. Preserve that narrower dependency for cross-tree reuse.
+        self.context_details[identity] = content_hash
+        self.detail_receipts.setdefault(identity, {
+            'object_id': identity,
+            'snapshot_id': self.snapshot_id,
+            'source': source if isinstance(source, str) and source else 'context',
+            'field_set': sorted(row),
+            'content_hash': content_hash,
+        })
+        return True
 
     def include_placement(self, decision, proposed_name=None):
         """Collect actual endpoints for a repair without crediting them as shown yet."""
@@ -208,7 +224,8 @@ class ScopedReviewIndex(list):
             if name == 'object_children':
                 self.read_nodes(row['id'] for rows in result['children'].values() for row in rows)
         if not replay:
-            self.full_detail_reads.update(_full_result_ids(result))
+            for row in _full_result_rows(result):
+                self.register_detail_receipt(row, source=name)
         return result
 
     def _lookup(self, name, args):
@@ -238,17 +255,21 @@ class ScopedReviewIndex(list):
                                       if self.trees.nodes.get(identity) == other.trees.nodes.get(identity))
         self.context_details.update({identity: fingerprint for identity, fingerprint in other.context_details.items()
                                      if _payload_fingerprint(self.trees.nodes.get(identity)) == fingerprint})
+        self.detail_receipts.update({identity: deepcopy(receipt) for identity, receipt in other.detail_receipts.items()
+                                     if self._receipt_matches_current(identity, receipt)})
         for query in other.queries:
             self.invoke(query['name'], query['arguments'], replay=True)
 
-    def validate_new_parent_scope(self, decision, proposed_name, *, all_edges=False):
+    def validate_new_parent_scope(self, decision, proposed_name, *, all_edges=False,
+                                  local_catalog_nodes=()):
         """New verdicts check both endpoints; old snapshots only tracked newly created children."""
         all_edges = all_edges or 'edge_reviews' in decision
         placement = decision.get('placement') if isinstance(decision, dict) else None
         if not isinstance(placement, dict):
             return
         new_nodes = _list(placement.get('new_nodes'))
-        local_nodes = {row['ref']: row for row in [*_list(decision.get('path_review')), *new_nodes]
+        local_nodes = {row['ref']: row for row in [*_list(decision.get('path_review')), *new_nodes,
+                                                   *local_catalog_nodes]
                        if isinstance(row, dict) and isinstance(row.get('ref'), str)}
         errors = {}
 
@@ -372,8 +393,24 @@ class ScopedReviewIndex(list):
         return {'schema': 2, 'node_ids': sorted(self.node_reads), 'roots': self.signatures(),
                 'full_detail_ids': sorted(self.full_detail_reads),
                 'context_details': dict(self.context_details),
+                'detail_receipts': deepcopy(self.detail_receipts),
                 'queries': deepcopy(self.queries), 'candidate_names': sorted(self.candidate_names),
                 'canonical_conflicts': deepcopy(self.canonical_conflicts(self.candidate_names))}
+
+    def _receipt_matches_current(self, identity, receipt):
+        if not isinstance(identity, str) or not isinstance(receipt, dict):
+            return False
+        current = self.trees.nodes.get(identity)
+        if not isinstance(current, dict) or receipt.get('object_id') != identity:
+            return False
+        if not isinstance(receipt.get('snapshot_id'), str) or not receipt['snapshot_id']:
+            return False
+        if not isinstance(receipt.get('source'), str) or not receipt['source']:
+            return False
+        field_set = receipt.get('field_set')
+        if not isinstance(field_set, list) or field_set != sorted(current):
+            return False
+        return receipt.get('content_hash') == _payload_fingerprint(current)
 
     def restore(self, metadata):
         if not isinstance(metadata, dict) or metadata.get('schema') != 2:
@@ -390,13 +427,21 @@ class ScopedReviewIndex(list):
                 _payload_fingerprint(self.trees.nodes.get(identity)) != fingerprint
                 for identity, fingerprint in context_details.items()):
             return False
+        receipts = metadata.get('detail_receipts', {})
+        if not isinstance(receipts, dict) or any(
+                not self._receipt_matches_current(identity, receipt)
+                or (identity in context_details and receipt.get('content_hash') != context_details[identity])
+                for identity, receipt in receipts.items()):
+            return False
         for query in metadata.get('queries', []):
             if self._lookup(query['name'], query['arguments']) != query['result']:
                 return False
         self.read_nodes(ids)
         self.queries = deepcopy(metadata.get('queries', []))
-        self.full_detail_reads.update(set(metadata.get('full_detail_ids', ())).intersection({*ids, *context_details}))
+        full_detail_ids = set(metadata.get('full_detail_ids', ())) & {*ids, *context_details}
+        self.full_detail_reads.update(full_detail_ids | set(receipts))
         self.context_details.update(context_details)
+        self.detail_receipts.update(deepcopy(receipts))
         self.candidate_names.update(names)
         return True
 

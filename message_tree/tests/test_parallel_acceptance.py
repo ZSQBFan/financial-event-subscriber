@@ -89,6 +89,29 @@ class ParallelAcceptanceTests(unittest.TestCase):
         return [json.loads(turn['content'].split('\n', 1)[1])
                 for turn in request['messages'] if turn['role'] == 'user']
 
+    def test_compact_discovery_wire_persists_unchanged_decision_and_subscription_event(self):
+        mid = 'compact-discovery'
+        self.store.ingest({'id': mid, 'body': '年报'}, now=NOW)
+        compact = {'schema_version': 1, 'subscriptions': CREATE['subscriptions']}
+        requests = []
+
+        def respond(request):
+            requests.append(request)
+            return compact
+
+        self.cli(self.serve(respond))
+        self.assertEqual(len(requests), 1)
+        prompt = requests[0]['messages'][0]['content']
+        self.assertNotIn('"matches"', prompt)
+        self.assertEqual(self.store.get_message(mid)['decision'], CREATE)
+        run, = self.store.list_analysis_runs(mid)
+        self.assertEqual(run['decision'], CREATE)
+        sid = f'sub:{mid}:1'
+        self.assertEqual(self.store.get_subscription_events(sid), [{
+            'subscription_id': sid, 'old_status': None, 'new_status': 'pending', 'message_id': mid,
+            'evidence': {'quote': '年报'}, 'occurred_at': NOW, 'scheduled_at': LATER,
+        }])
+
     def test_discovery_uses_latest_active_view_and_honors_excluded_ids(self):
         sid = 'sub:plan:1'
         for mid in ('plan', 'excluded', 'published'):

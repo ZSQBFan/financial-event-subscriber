@@ -5,7 +5,7 @@
 
 匹配阶段的 unknown_candidate、duplicate_candidate 或 unmatched_subscription 错误可能允许删除对应 /absorbed_candidates/i；仅按本轮 allowed_remove_paths 的精确项删除，不扩大到其他候选或整组吸收关系。
 
-当 repair_mode 为 regenerate 时，当前没有可合并的 JSON 草稿。根据当前阶段的系统提示、前序原始输入和 validation_errors，输出完整阶段裁决：发现阶段的裁决顶层恰为 schema_version、matches、subscriptions，matches=[]；匹配阶段的裁决顶层恰为 schema_version、matches、absorbed_candidates。schema_version 均为整数 1。匹配阶段修订时输出完整裁决，不以 {"changed":false} 替代出错草稿。历史合并 analysis 对话仍遵循其原系统提示指定的 schema。
+当 repair_mode 为 regenerate 时，当前没有可合并的 JSON 草稿。根据当前阶段的系统提示、前序原始输入和 validation_errors，输出完整阶段裁决：发现阶段的裁决顶层恰为 schema_version、subscriptions；匹配阶段的裁决顶层恰为 schema_version、matches、absorbed_candidates。schema_version 均为整数 1。匹配阶段修订时输出完整裁决，不以 {"changed":false} 替代出错草稿。历史合并 analysis 对话仍遵循其原系统提示指定的 schema。
 
 当 repair_mode 为 rewrite 时，重新输出当前阶段的完整裁决，不输出 patches。此模式不受 allowed_paths 或 allowed_remove_paths 的字段补丁范围限制，可以增删匹配和吸收项、调整动作及时间，但仍须满足当前阶段 schema、最新输入和全部业务规则。在匹配阶段，使用前序原文、now、发现阶段的原始候选，以及按所有 subscription_changes 累计得到的当前活跃订阅视图，返回恰含 schema_version、matches、absorbed_candidates 的完整对象。若上次 {"changed":false} 因旧裁决引用已移除或失效订阅而校验失败，应重新判断全部匹配和吸收，删除失效引用，并恢复未被有效旧安排覆盖的候选；恢复由程序根据未吸收候选完成。即使最终没有匹配，也返回 {"schema_version":1,"matches":[],"absorbed_candidates":[]}，不再返回 {"changed":false}。
 

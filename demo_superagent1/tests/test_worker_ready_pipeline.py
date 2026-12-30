@@ -1,4 +1,5 @@
 """Deterministic Worker liveness checks through the persistent production entry."""
+import os
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -7,14 +8,18 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from demo_superagent1.db import Database
-from demo_superagent1.pipeline import ingest_message, review_pending
-from demo_superagent1.durable_pipeline import run_pipeline, sqlite_delivery
+from demo_superagent1.pipeline import review_pending
+from demo_superagent1.durable_pipeline import enqueue, run_pipeline, sqlite_delivery
 from demo_superagent1.model import ModelAdapter, ModelResult
 from demo_superagent1.flow.scheduler import Pipeline
 from demo_superagent1.flow.review_dispatch import ReviewQueue
+from demo_superagent1.tests.paths_acceptance_fixture import seed_object
+from demo_superagent1.tests.review_tree_fixture import seed_legacy_ticket
 
 
 class ReadyWorkerTests(unittest.TestCase):
+    """Legacy queue, inspection and repair contracts for persisted tickets."""
+
     def setUp(self):
         folder = Path(self.enterContext(TemporaryDirectory()))
         self.db = Database(folder / 'source.sqlite')
@@ -22,19 +27,18 @@ class ReadyWorkerTests(unittest.TestCase):
         self.sink = folder / 'sink.sqlite'
         self.model = ModelAdapter('fake')
         for name in ('Slow', 'Fast'):
-            reply = ModelResult({'tags': [], 'proposals': [{'name': name, 'quote': name, 'scope_hint': name}]},
-                                'fake', 'fixture', '', 0)
-            with patch.object(self.model, 'tag', return_value=reply):
-                ingest_message(self.db, {'id': name, 'title': name}, self.model)
+            self.seed_ticket(name)
         # Ensure the test's claim order is independent of hashing or clock resolution.
         with self.db.transaction() as conn:
             conn.execute("UPDATE tickets SET created_at=CASE proposed_name WHEN 'Slow' THEN '1' ELSE '2' END")
 
+    def seed_ticket(self, name):
+        seed_legacy_ticket(self.db, {'id': name, 'title': name}, {
+            'name': name, 'kind': 'object', 'quote': name, 'scope_hint': name,
+        })
+
     def add_linked_pair_and_unrelated_work(self):
-        reply = ModelResult({'tags': [], 'proposals': [{'name': 'Third', 'quote': 'Third', 'scope_hint': 'Third'}]},
-                            'fake', 'fixture', '', 0)
-        with patch.object(self.model, 'tag', return_value=reply):
-            ingest_message(self.db, {'id': 'Third', 'title': 'Third'}, self.model)
+        self.seed_ticket('Third')
         with self.db.transaction() as conn:
             conn.execute("UPDATE tickets SET created_at='3' WHERE proposed_name='Third'")
             conn.execute('INSERT INTO ticket_inspections SELECT a.id,b.id FROM tickets a,tickets b '
@@ -122,28 +126,6 @@ class ReadyWorkerTests(unittest.TestCase):
         self.assertEqual(stats['reviews'], 2)
         self.assertEqual(stats['inspection_dispatch_deferrals'], 0)
 
-    def test_ready_commit_delivers_fast_while_first_model_is_still_waiting(self):
-        slow_started, fast_delivered = threading.Event(), threading.Event()
-        review = self.model.review
-        delivered = []
-        def model(ticket, *args, **kwargs):
-            if ticket['proposed_name'] == 'Slow':
-                slow_started.set()
-                self.assertTrue(fast_delivered.wait(3), 'ready Worker was blocked by the slow queue head')
-            else:
-                self.assertTrue(slow_started.wait(3))
-            return review(ticket, *args, **kwargs)
-        def deliver(payload):
-            delivered.append(payload['message_id'])
-            if payload['message_id'] == 'Fast':
-                fast_delivered.set()
-            return sqlite_delivery(self.sink, payload)
-        with patch.object(self.model, 'review', side_effect=model):
-            report = run_pipeline(self.db, self.model, deliver, reviewers=2, poll_interval=.01)
-        self.assertEqual(delivered, ['Fast', 'Slow'])
-        self.assertEqual(report['reviews'], 2)
-        self.assertEqual(report['review_failed'], 0)
-
     def test_explicit_fifo_and_batch_default_preserve_commit_order(self):
         fast_ready = threading.Event()
         original = self.model.review
@@ -207,3 +189,61 @@ class ReadyWorkerTests(unittest.TestCase):
             results = review_pending(self.db, self.model, concurrency=2)
         names = [self.db.one('SELECT proposed_name FROM tickets WHERE id=?', (result['ticket_id'],))[0] for result in results]
         self.assertEqual(names, ['Slow', 'Fast'])
+
+
+class TypedReadyWorkerTests(unittest.TestCase):
+    def test_ready_commit_delivers_fast_while_first_model_is_still_waiting(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        db = Database(directory / 'source.sqlite')
+        self.addCleanup(db.close)
+        sink = directory / 'sink.sqlite'
+        model = ModelAdapter('fake')
+        object_ids = {name: seed_object(db, name) for name in ('Slow', 'Fast')}
+        for name in object_ids:
+            enqueue(db, {'id': name, 'title': name})
+
+        slow_started, fast_delivered = threading.Event(), threading.Event()
+        delivered = []
+
+        def tag(message, _index):
+            name = message['id']
+            return ModelResult({'tags': [], 'proposals': [], 'paths': [{
+                'why': 'The title explicitly mentions the object.',
+                'nodes': [{'object_id': object_ids[name], 'name': name, 'quote': name}],
+            }]}, 'fake', 'fixture', '', 0)
+
+        def review_aw(ticket, message, article_context, previous_result=None):
+            mid = message['id']
+            self.assertEqual(ticket.message_id, mid)
+            self.assertEqual(article_context['path']['nodes'][0]['object_id'], object_ids[mid])
+            if mid == 'Slow':
+                slow_started.set()
+                self.assertTrue(fast_delivered.wait(3), 'ready AW was blocked by the slow queue head')
+            else:
+                self.assertTrue(slow_started.wait(3))
+            return ModelResult({'decision': 'approve', 'message_assessments': [
+                {'message_id': mid, 'applicability': 'applies', 'reason': 'The title mentions the object.'},
+            ]}, 'fake', 'fixture', '', 0)
+
+        def deliver(payload):
+            receipt = sqlite_delivery(sink, payload)
+            delivered.append(payload['message_id'])
+            if payload['message_id'] == 'Fast':
+                fast_delivered.set()
+            return receipt
+
+        with (patch.object(model, 'tag', side_effect=tag),
+              patch.object(model, 'review_aw', side_effect=review_aw) as worker,
+              patch.dict(os.environ, {'LLM_DUAL_MODEL_CONCURRENCY': '2', 'LLM_AW_WINDOW': '2'})):
+            report = run_pipeline(db, model, deliver, taggers=1, reviewers=2, review_order='ready', poll_interval=.01)
+
+        tickets = db.all('SELECT message_id,ticket_type,state FROM dual_tickets ORDER BY message_id')
+        self.assertEqual(delivered, ['Fast', 'Slow'], (report, [dict(row) for row in tickets]))
+        self.assertEqual(worker.call_count, 2)
+        self.assertEqual([tuple(row) for row in tickets], [
+            ('Fast', 'TAGGER_AW', 'COMMITTED'), ('Slow', 'TAGGER_AW', 'COMMITTED'),
+        ])
+        self.assertEqual(report['dual_ticket_failed_rows'], 0)
+        self.assertEqual(report['reviews'], 0)
+        self.assertEqual(report['review_failed'], 0)
+        self.assertEqual(report['delivered'], 2)

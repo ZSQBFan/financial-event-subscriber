@@ -44,6 +44,7 @@ class RouterConcurrencyConfigTests(unittest.TestCase):
         future.set_result({'action': 'new'})
         pipeline = Pipeline.__new__(Pipeline)
         pipeline.review_queue = SimpleNamespace(waiting=lambda: [])
+        pipeline.dual_reviews = SimpleNamespace(waiting=lambda: [])
         pipeline.active_intake = None
         pipeline.router_jobs = [(None, None, SimpleNamespace(future=future))]
         pipeline.intake_jobs = []

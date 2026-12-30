@@ -41,7 +41,12 @@ class TaggerPromptEvidenceTests(unittest.TestCase):
         self.assertIn('唯一顶层字段为 paths', prompt)
         self.assertNotIn('tags', prompt)
         self.assertNotIn('proposals', prompt)
-        self.assertNotIn('suggested_parent_ids', prompt)
+
+    def test_catalog_intents_are_explicit_path_fields_not_adjacency(self):
+        prompt = tagger_prompt()
+        for rule in ('catalog_requests', 'suggested_parent_ids', '共现或相邻不构成目录父子边',
+                     'message_id、source 和 path_id 由程序绑定'):
+            self.assertIn(rule, prompt)
 
     def test_prompt_requires_singletons_and_preserves_mixed_chains(self):
         prompt = tagger_prompt()

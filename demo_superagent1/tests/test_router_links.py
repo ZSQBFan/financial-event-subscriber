@@ -1,16 +1,41 @@
 from __future__ import annotations
 
 from contextlib import closing
+import json
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from demo_superagent1.db import Database, stable_id
+from demo_superagent1.db import Database, content_hash, now, stable_id
+from demo_superagent1.durable_pipeline import enqueue, run_pipeline
+from demo_superagent1.flow.dual_cw_tools import CWReadTools
+from demo_superagent1.flow.intake import route_steps
+from demo_superagent1.flow.ledger import set_stage
+from demo_superagent1.flow.model_wait import run_inline
 from demo_superagent1.flow.routing import _persist_route
 from demo_superagent1.model import ModelAdapter, ModelResult
-from demo_superagent1.pipeline import ingest_message
+from demo_superagent1.paths import load_paths
+from demo_superagent1.tests.paths_acceptance_fixture import TypedPathsAcceptanceModel, path, proposed
+from demo_superagent1.tests.review_tree_fixture import seed_legacy_ticket
+
+
+def seed_route_message(db, mid, title):
+    message = {'id': mid, 'title': title, 'revision': 1}
+    with db.transaction() as conn:
+        conn.execute('''INSERT INTO messages(id,origin,etype,title,body,raw_json,content_hash,created_at)
+                        VALUES(?,?,?,?,?,?,?,?)''',
+                     (mid, 'fixture', 'event', title, '', json.dumps(message), content_hash(message), now()))
+    return message
+
+
+def route_legacy_checkpoint(db, mid, title, proposals, model):
+    """Replay pre-dual persisted proposals at the Router boundary, not through Tagger."""
+    message = seed_route_message(db, mid, title)
+    set_stage(db, mid, 'tagger', 'completed', input_fingerprint=content_hash(message),
+              result={'tags': [], 'proposals': proposals})
+    return run_inline(route_steps(db, message, model))
 
 
 class RouterInspectionSchemaTests(unittest.TestCase):
@@ -33,15 +58,13 @@ class RouterInspectionSchemaTests(unittest.TestCase):
             with closing(Database(path)) as db:
                 proposal = {'name': 'Legacy copper', 'kind': 'theme', 'quote': 'Legacy copper rose',
                             'scope_hint': 'Copper prices'}
-                model = ModelAdapter('fake')
-                with patch.object(model, 'tag', return_value=ModelResult(
-                        {'proposals': [proposal]}, 'fake', 'fixture', '', 0)):
-                    ingest_message(db, {'id': 'legacy', 'title': proposal['quote']}, model)
-                original = dict(db.one('SELECT * FROM tickets'))
+                original = seed_legacy_ticket(db, {'id': 'legacy', 'title': proposal['quote']}, proposal)
+                evidence = dict(db.one('SELECT * FROM ticket_evidence'))
                 db.conn.execute('DROP TABLE ticket_inspections')
                 db.conn.commit()
             with closing(Database(path)) as db:
                 self.assertEqual(original, dict(db.one('SELECT * FROM tickets')))
+                self.assertEqual(evidence, dict(db.one('SELECT * FROM ticket_evidence')))
                 self.assertEqual([], db.all('SELECT * FROM ticket_inspections'))
                 self.assertEqual([], db.all('PRAGMA foreign_key_check'))
 
@@ -51,11 +74,8 @@ class RouterInspectionLinkTests(unittest.TestCase):
         self.db = self.enterContext(closing(Database(':memory:')))
         self.proposal = {'name': 'Copper demand', 'kind': 'theme', 'quote': 'Copper demand rose',
                          'scope_hint': 'Industrial demand'}
-        model = ModelAdapter('fake')
-        with patch.object(model, 'tag', return_value=ModelResult(
-                {'proposals': [self.proposal]}, 'fake', 'fixture', '', 0)):
-            ingest_message(self.db, {'id': 'seed', 'title': self.proposal['quote']}, model)
-        self.seed_id = self.db.one('SELECT id FROM tickets')['id']
+        self.seed_id = seed_legacy_ticket(self.db, {'id': 'seed', 'title': self.proposal['quote']},
+                                          self.proposal)['id']
 
     def route(self, mid, responses, *, proposals=None):
         model = ModelAdapter('live')
@@ -66,10 +86,9 @@ class RouterInspectionLinkTests(unittest.TestCase):
             contexts.append(context)
             return ModelResult(next(replies), 'live', 'fixture', '', 0)
 
-        with patch.object(model, 'tag', return_value=ModelResult(
-                {'proposals': proposals or [self.proposal]}, 'live', 'fixture', '', 0)), \
-                patch.object(model, 'plan_proposal', side_effect=plan):
-            outcome = ingest_message(self.db, {'id': mid, 'title': self.proposal['quote']}, model)
+        with patch.object(model, 'plan_proposal', side_effect=plan):
+            outcome = route_legacy_checkpoint(self.db, mid, self.proposal['quote'],
+                                              proposals or [self.proposal], model)
         ticket = self.db.one('SELECT ticket_id FROM ticket_evidence WHERE message_id=?', (mid,))
         return outcome, ticket['ticket_id'] if ticket else None, contexts
 
@@ -80,6 +99,9 @@ class RouterInspectionLinkTests(unittest.TestCase):
         self.assertEqual([(tid, self.seed_id)], [tuple(r) for r in self.db.all(
             'SELECT ticket_id,inspected_ticket_id FROM ticket_inspections')])
         self.assertIsNone(self.db.one('SELECT group_id FROM tickets WHERE id=?', (tid,))['group_id'])
+        detail, = self.db.all("SELECT input_json FROM query_audit WHERE message_id='new-detail' "
+                              "AND operation='get_tag_review_ticket_detail'")
+        self.assertEqual(json.loads(detail[0])['id'], self.seed_id)
         _persist_route(self.db, 'new-detail', self.proposal, 'new', None)
         self.assertEqual(1, self.db.one('SELECT COUNT(*) FROM ticket_inspections')[0])
 
@@ -126,7 +148,7 @@ class RouterInspectionLinkTests(unittest.TestCase):
             'SELECT * FROM ticket_inspections')])
 
     def test_link_failure_rolls_back_ticket_proposal_and_evidence(self):
-        ingest_message(self.db, {'id': 'atomic', 'title': 'No proposed tags'}, ModelAdapter('fake'))
+        seed_route_message(self.db, 'atomic', self.proposal['quote'])
         before = {table: self.db.one(f'SELECT COUNT(*) FROM {table}')[0]
                   for table in ('tickets', 'tag_proposals', 'ticket_evidence')}
         self.db.conn.execute('''CREATE TRIGGER fail_inspection BEFORE INSERT ON ticket_inspections
@@ -173,6 +195,77 @@ class RouterPromptTests(unittest.TestCase):
         self.assertIn('先 inspect_detail', prompt)
         self.assertIn('优先 group', prompt)
         self.assertIn('相关但非同义', prompt)
+
+
+class TypedResearchIsolationTests(unittest.TestCase):
+    def test_catalog_research_scope_is_not_inherited_by_sibling_article_paths(self):
+        messages = [{'id': 'prior', 'title': 'Copper basis'},
+                    {'id': 'siblings', 'title': 'Copper demand and Copper supply'}]
+        node_names = {'prior': ('Copper basis',), 'siblings': ('Copper demand', 'Copper supply')}
+
+        def create(_ticket, request, _message, _context):
+            name = request['name']
+            return {'decision': 'create', 'object_ref': request['object_ref'], 'name': name, 'aliases': [],
+                    'one_liner': name, 'scope_hint': name, 'reason': 'Source describes a distinct object.'}
+
+        def plan(request, _message, _routing, *, local_tool):
+            payload = {'action': 'new'}
+            if request['name'] == 'Copper demand':
+                result = local_tool('search_cw_tickets', {'queries': ['Copper basis']})
+                prior, = result['matches']['Copper basis']
+                self.assertEqual(prior['ticket_type'], 'TAGGER_CW')
+                self.assertNotIn('evidence', prior)
+                payload = {'action': 'group', 'ticket_id': prior['ticket_id']}
+            return ModelResult(payload, 'fake', 'fixture', '', 0)
+
+        model = TypedPathsAcceptanceModel(
+            {mid: [path(proposed(name)) for name in names] for mid, names in node_names.items()}, cw=create)
+        delivered = []
+
+        def deliver(payload):
+            delivered.append(payload)
+            return {'event_id': payload['event_id']}
+
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / 'source.sqlite'
+            with closing(Database(source)) as db, patch.object(model, 'plan_cw_research', side_effect=plan):
+                for message in messages:
+                    enqueue(db, message)
+                    report = run_pipeline(db, model, deliver, taggers=1, reviewers=1, poll_interval=.001)
+                    self.assertEqual((report['dual_ticket_failed_rows'], report['delivered']), (0, 1), report)
+            with closing(Database(source)) as db:
+                tickets = {json.loads(row['request_json'])['name']: row for row in db.all(
+                    "SELECT ticket_id,path_id,parent_ticket_id,request_json,route_json FROM dual_tickets "
+                    "WHERE ticket_type='TAGGER_CW'")}
+                prior, demand, supply = (tickets[name] for name in ('Copper basis', 'Copper demand', 'Copper supply'))
+                self.assertNotEqual(demand['path_id'], supply['path_id'])
+                self.assertIsNone(demand['parent_ticket_id'])
+                self.assertIsNone(supply['parent_ticket_id'])
+                selected = json.loads(demand['route_json'])
+                self.assertEqual((selected['action'], selected['ticket_id']), ('group', prior['ticket_id']))
+                independent = json.loads(supply['route_json'])
+                self.assertEqual((independent['action'], independent['ticket_id']), ('new', None))
+                search, = db.all("SELECT input_json FROM query_audit WHERE operation='search_cw_tickets' "
+                                 "AND message_id='siblings'")
+                self.assertEqual(json.loads(search[0]), {
+                    'source_ticket_id': demand['ticket_id'], 'model_run_id': selected['model_run_id'],
+                    'arguments': {'queries': ['Copper basis']},
+                })
+                self.assertEqual(db.all('SELECT * FROM ticket_inspections'), [])
+                for ticket in (demand, supply):
+                    tool = CWReadTools(db, current_ticket_id=ticket['ticket_id'])
+                    own = tool.get_cw_ticket_evidence(ticket['ticket_id'])
+                    self.assertEqual((own['message']['id'], own['path_id']), ('siblings', ticket['path_id']))
+                    earlier = tool.get_cw_ticket_evidence(prior['ticket_id'])
+                    if ticket is demand:
+                        self.assertEqual((earlier['source'], earlier['quote']), ('prior', 'Copper basis'))
+                    else:
+                        self.assertIn('outside the current CW research scope', earlier['error'])
+                self.assertEqual({tag['tag_name'] for tag in delivered[1]['tags']}, set(node_names['siblings']))
+                self.assertCountEqual([[(node['name'], node['quote']) for node in result['nodes']]
+                                       for result in load_paths(db, 'siblings')],
+                                      [[(name, name)] for name in node_names['siblings']])
+                self.assertEqual(db.all('SELECT * FROM object_edges'), [])
 
 
 if __name__ == '__main__':

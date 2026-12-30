@@ -125,10 +125,14 @@ class LLMProcessor:
         context = {"message": message, "now": now}
 
         def validate(draft):
-            issues = validate_decision(draft, message, [], now)
-            if isinstance(draft, dict) and draft.get("matches"):
-                issues.append(_issue("/matches", "discovery_matches", draft["matches"],
-                                     "Discovery must return matches=[]."))
+            if not isinstance(draft, dict):
+                return validate_decision(draft, message, [], now)
+            # Discovery has no matching work. Accept old empty arrays without
+            # inserting synthetic fields into the raw draft or repair history.
+            issues = validate_decision({**draft, "matches": []}, message, [], now)
+            if "matches" in draft and draft["matches"] != []:
+                issues.append(_issue("/matches", "unknown_field", draft["matches"],
+                                     "Omit matches; discovery only returns subscriptions."))
             return issues
 
         draft, _ = self._run("discovery", context, validate, trace_sink=trace_sink, attempt_slot=attempt_slot)

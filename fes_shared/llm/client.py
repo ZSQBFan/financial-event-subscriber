@@ -236,14 +236,14 @@ class ModelClient:
                 if not isinstance(text, str) or not text.strip():
                     return make_result(error='empty model response', response=response)
                 try:
-                    payload, fenced = self._parse_output(text)
+                    payload, normalization = self._parse_output(text)
                     if not isinstance(payload, dict):
                         raise ValueError(f'root must be an object, received {type(payload).__name__}')
                 except (ValueError, TypeError) as exc:
                     detail = self.parse_error(text, exc) if self.parse_error else str(exc)
                     return make_result(error=f'invalid model JSON: {detail}', response=response)
-                if fenced:
-                    params['output_normalization'] = 'markdown_json_fence'
+                if normalization:
+                    params['output_normalization'] = normalization
                 return make_result(payload=payload, response=response)
         except AuditWriteError:
             raise
@@ -408,22 +408,33 @@ class ModelClient:
         return detail, data, usage if isinstance(usage, dict) else None
 
     def _parse_output(self, text):
-        payload, fenced = self.parse_model_object(text)
+        payload, normalization = self._parse_model_object_with_normalization(text)
         if not isinstance(payload, dict):
             raise ValueError(f'model response must be a JSON object, received {type(payload).__name__}')
-        return payload, fenced
+        return payload, normalization
 
 
     @staticmethod
     def parse_model_object(text):
+        payload, normalization = ModelClient._parse_model_object_with_normalization(text)
+        return payload, normalization == 'markdown_json_fence'
+
+    @staticmethod
+    def _parse_model_object_with_normalization(text):
         try:
-            return json.loads(text), False
+            return json.loads(text), None
         except json.JSONDecodeError:
+            dsml_suffix = '</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>'
+            if text.endswith(dsml_suffix):
+                try:
+                    return json.loads(text[:-len(dsml_suffix)]), 'dsml_json_closing_suffix'
+                except json.JSONDecodeError:
+                    pass
             match = re.fullmatch(r'\s*```(?:json)?[ \t]*\r?\n(.*?)\r?\n```\s*',
                                  text, re.IGNORECASE | re.DOTALL)
             if match is None:
                 raise
-            return json.loads(match.group(1)), True
+            return json.loads(match.group(1)), 'markdown_json_fence'
 
     def _execute_tool_calls(self, calls, allowed, history_lookup, local_tool):
         entries = [None] * len(calls)

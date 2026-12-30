@@ -4,11 +4,11 @@ import unittest
 from unittest.mock import patch
 
 from demo_superagent1.db import Database
-from demo_superagent1.flow.intake import ingest_message
 from demo_superagent1.flow.review import review_batch
-from demo_superagent1.flow.review import ReviewCoordinator, WorkerFormatError, WorkerRewriteRequired
-from demo_superagent1.model import ModelAdapter, ModelResult
+from demo_superagent1.flow.review import ReviewCoordinator
+from demo_superagent1.model import ModelAdapter
 from demo_superagent1.tests.citation_fixture import fixture_citation, live_review_result
+from demo_superagent1.tests.review_tree_fixture import seed_legacy_ticket
 
 
 class SharedReviewTests(unittest.TestCase):
@@ -16,11 +16,10 @@ class SharedReviewTests(unittest.TestCase):
         self.db = Database(':memory:')
         self.addCleanup(self.db.close)
         self.message = {'id': 'shared-review', 'title': 'Copper spread widened'}
-        proposal = {'name': 'Copper spread', 'quote': self.message['title'], 'scope_hint': 'Copper spreads'}
-        tagger = ModelAdapter('fake')
-        tagged = ModelResult({'proposals': [proposal]}, 'fake', 'fixture', '', 0)
-        with patch.object(tagger, 'tag', return_value=tagged):
-            ingest_message(self.db, self.message, tagger)
+        seed_legacy_ticket(self.db, self.message, {
+            'name': 'Copper spread', 'kind': 'object', 'quote': self.message['title'],
+            'scope_hint': 'Copper spreads',
+        })
         self.model = ModelAdapter('live')
         self.approval = {
             'decision': 'approve', 'kind': 'object', 'aliases': [],

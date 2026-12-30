@@ -7,10 +7,13 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from demo_superagent1.db import Database, now
-from demo_superagent1.model import ModelAdapter, ModelResult
-from demo_superagent1.pipeline import ingest_message, prepare_tagger, review_pending
+from demo_superagent1.db import Database, content_hash, now
+from demo_superagent1.flow.model_wait import run_inline
+from demo_superagent1.flow.routing import _route_proposal
+from demo_superagent1.model import ModelAdapter
+from demo_superagent1.pipeline import prepare_tagger, review_pending
 from demo_superagent1.tests.citation_fixture import fixture_citation, mock_fetch_trace
+from demo_superagent1.tests.review_tree_fixture import seed_legacy_ticket
 from fes_shared.tests.wire import ConversationAssertions, PROTOCOLS, WireReplies
 
 
@@ -42,11 +45,20 @@ class SA1RepairAcceptanceTests(ConversationAssertions, unittest.TestCase):
                 self.assertEqual(value, received[field])
 
     def seed_ticket(self, mid='worker'):
-        proposal = {'name': 'CDU lead time', 'quote': 'CDU lead time rose', 'scope_hint': 'CDU deliveries'}
-        model = ModelAdapter('fake')
-        with patch.object(model, 'tag', return_value=ModelResult({'proposals': [proposal]}, 'fake', 'fixture', '', 0)):
-            ingest_message(self.db, {'id': mid, 'title': proposal['quote']}, model)
+        proposal = {'name': 'CDU lead time', 'kind': 'object', 'quote': 'CDU lead time rose',
+                    'scope_hint': 'CDU deliveries'}
+        seed_legacy_ticket(self.db, {'id': mid, 'title': proposal['quote']}, proposal)
         return proposal
+
+    def route_message(self, mid, proposal, model, *, body=None):
+        message = {'id': mid, 'title': proposal['quote'],
+                   'body': proposal['quote'] if body is None else body}
+        with self.db.transaction() as conn:
+            conn.execute('''INSERT INTO messages(id,origin,etype,title,body,raw_json,content_hash,created_at)
+                            VALUES(?,?,?,?,?,?,?,?)''',
+                         (mid, 'fixture', 'event', message['title'], message['title'],
+                          json.dumps(message, ensure_ascii=False), content_hash(message), now()))
+        return run_inline(_route_proposal(self.db, mid, message, proposal, model))
 
     def fresh_worker_database(self, label):
         self.db = Database(self.directory / (label + '.sqlite'))
@@ -113,9 +125,8 @@ class SA1RepairAcceptanceTests(ConversationAssertions, unittest.TestCase):
                 c = {'patches': [{'path': '/ticket_id', 'value': self.db.one('SELECT id FROM tickets ORDER BY created_at')[0]}]}
                 wire = WireReplies(api, [a, b, c])
                 model = self.model(api)
-                with patch.object(model, 'tag', return_value=ModelResult({'proposals': [proposal]}, 'live', 'fixture', '', 0)), \
-                     patch('urllib.request.urlopen', side_effect=wire):
-                    ingest_message(self.db, {'id': 'route-' + api, 'title': proposal['quote']}, model)
+                with patch('urllib.request.urlopen', side_effect=wire):
+                    self.route_message('route-' + api, proposal, model)
                 self.assert_continuous_wire(wire, error_a='ghost-A', error_b='ghost-B')
                 self.assertIsNotNone(self.db.one('SELECT ticket_id FROM ticket_evidence WHERE message_id=?', ('route-' + api,)))
 
@@ -126,9 +137,8 @@ class SA1RepairAcceptanceTests(ConversationAssertions, unittest.TestCase):
         fixed = {**a, 'ticket_id': tid}
         wire = WireReplies('openai-chat', [a, fixed])
         model = self.model()
-        with patch.object(model, 'tag', return_value=ModelResult({'proposals': [proposal]}, 'live', 'fixture', '', 0)), \
-             patch('urllib.request.urlopen', side_effect=wire):
-            ingest_message(self.db, {'id': 'router-full', 'title': proposal['quote']}, model)
+        with patch('urllib.request.urlopen', side_effect=wire):
+            self.route_message('router-full', proposal, model)
         self.assertEqual(2, len(wire.bodies))
         self.assertIsNotNone(self.db.one('SELECT ticket_id FROM ticket_evidence WHERE message_id=?', ('router-full',)))
 
@@ -140,9 +150,8 @@ class SA1RepairAcceptanceTests(ConversationAssertions, unittest.TestCase):
         fixed = {**a, 'ticket_id': tid}
         wire = WireReplies('openai-chat', [a, deleted, fixed])
         model = self.model()
-        with patch.object(model, 'tag', return_value=ModelResult({'proposals': [proposal]}, 'live', 'fixture', '', 0)), \
-             patch('urllib.request.urlopen', side_effect=wire):
-            ingest_message(self.db, {'id': 'router-delete', 'title': proposal['quote']}, model)
+        with patch('urllib.request.urlopen', side_effect=wire):
+            self.route_message('router-delete', proposal, model)
         self.assertEqual(3, len(wire.bodies))
         self.assertIn('/reason', json.dumps(wire.bodies[2], ensure_ascii=False))
         self.assertRegex(json.dumps(wire.bodies[2], ensure_ascii=False), '删除|delet')
@@ -156,9 +165,8 @@ class SA1RepairAcceptanceTests(ConversationAssertions, unittest.TestCase):
         fixed = {**a, 'ticket_id': tid}
         wire = WireReplies('openai-chat', [a, outside, fixed])
         model = self.model()
-        with patch.object(model, 'tag', return_value=ModelResult({'proposals': [proposal]}, 'live', 'fixture', '', 0)), \
-             patch('urllib.request.urlopen', side_effect=wire):
-            ingest_message(self.db, {'id': 'router-outside', 'title': proposal['quote']}, model)
+        with patch('urllib.request.urlopen', side_effect=wire):
+            self.route_message('router-outside', proposal, model)
         self.assertEqual(3, len(wire.bodies))
         self.assertIn('/action', json.dumps(wire.bodies[2], ensure_ascii=False))
         self.assertIsNotNone(self.db.one('SELECT ticket_id FROM ticket_evidence WHERE message_id=?', ('router-outside',)))
@@ -243,13 +251,11 @@ class SA1RepairAcceptanceTests(ConversationAssertions, unittest.TestCase):
         a = {'action': 'attach', 'ticket_id': 'OLD-TASK-RESPONSE', 'reason': 'old'}
         fixed = {**a, 'ticket_id': tid}
         first = WireReplies('openai-chat', [a, fixed])
-        with patch.object(model, 'tag', return_value=ModelResult({'proposals': [proposal]}, 'live', 'fixture', '', 0)), \
-             patch('urllib.request.urlopen', side_effect=first):
-            ingest_message(self.db, {'id': 'route-old', 'title': proposal['quote'], 'body': 'OLD-TASK-SECRET'}, model)
+        with patch('urllib.request.urlopen', side_effect=first):
+            self.route_message('route-old', proposal, model, body='OLD-TASK-SECRET')
         fresh = WireReplies('openai-chat', [{'action': 'attach', 'ticket_id': tid}])
-        with patch.object(model, 'tag', return_value=ModelResult({'proposals': [proposal]}, 'live', 'fixture', '', 0)), \
-             patch('urllib.request.urlopen', side_effect=fresh):
-            ingest_message(self.db, {'id': 'route-new', 'title': proposal['quote']}, model)
+        with patch('urllib.request.urlopen', side_effect=fresh):
+            self.route_message('route-new', proposal, model)
         self.assertNotIn('OLD-TASK-RESPONSE', json.dumps(fresh.bodies))
         self.assertNotIn('OLD-TASK-SECRET', json.dumps(fresh.bodies))
         self.assertEqual(['system', 'user'], [row['role'] for row in fresh.bodies[0]['messages']])

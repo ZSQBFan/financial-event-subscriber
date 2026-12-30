@@ -135,6 +135,29 @@ class ModelClientTests(unittest.TestCase):
         self.assertEqual(result.params['output_normalization'], 'markdown_json_fence')
         self.assertEqual(result.conversation['messages'][0]['content'], 'Return only JSON. Input data:\n{}')
 
+    def test_shared_request_accepts_only_the_recorded_dsml_closing_suffix(self):
+        suffix = '</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>'
+        text = '{"ok":true}' + suffix
+        response = {'model': 'fixture', 'choices': [{'message': {'content': text}}]}
+        client = ModelClient(route={'api': 'openai-chat', 'model': 'fixture',
+                                    'base_url': 'https://fixture.test/v1', 'api_key': 'secret'},
+                             transport=lambda *args, **kwargs: (response, None, None))
+
+        result = client.request('Return JSON', {})
+
+        self.assertEqual(result.payload, {'ok': True})
+        self.assertEqual(result.params['output_normalization'], 'dsml_json_closing_suffix')
+        self.assertEqual(result.raw['choices'][0]['message']['content'], text)
+
+    def test_shared_parser_rejects_non_allowlisted_trailing_content(self):
+        valid = '{"ok":true}'
+        texts = (valid + ' explanation', valid + '\n{"second":true}',
+                 valid + '</｜｜DSML｜｜ parameter>\nextra',
+                 valid + '\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>')
+        for text in texts:
+            with self.subTest(text=text), self.assertRaises(json.JSONDecodeError):
+                ModelClient.parse_model_object(text)
+
     def test_request_once_dispatches_gateway_prefixed_protocol_suffix(self):
         with patch('fes_shared.llm.providers.openai_responses.request_once', return_value=({}, None, None)) as send:
             ModelClient().request_once('https://fixture.test/gateway/v1/responses', 'secret', {'model': 'm'})

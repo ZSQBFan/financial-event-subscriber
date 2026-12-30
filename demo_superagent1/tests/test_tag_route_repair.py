@@ -7,11 +7,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from demo_superagent1.db import Database, now
+from demo_superagent1.db import Database, content_hash, now
 from demo_superagent1.conversation import begin_conversation
 from demo_superagent1.flow.intake import _validate_tagger_attempts
+from demo_superagent1.flow.model_wait import run_inline
+from demo_superagent1.flow.routing import _route_proposal
 from demo_superagent1.model import ModelAdapter, ModelResult
-from demo_superagent1.pipeline import ingest_message
 
 
 def result(payload, *, error=None):
@@ -26,16 +27,22 @@ class TagRouteRepairTests(unittest.TestCase):
 
     def route(self, mid, responses):
         model = ModelAdapter('live')
-        proposal = {'name': 'Copper outlook', 'quote': 'Copper outlook', 'scope_hint': 'Outlook'}
+        proposal = {'name': 'Copper outlook', 'kind': 'object', 'quote': 'Copper outlook', 'scope_hint': 'Outlook'}
         calls = []
         replies = iter(responses)
         def plan(proposal, message, context, *, previous_result=None):
             calls.append((context, previous_result))
             return next(replies)
-        with patch.object(model, 'tag', return_value=result({'proposals': [proposal]})), \
-             patch.object(model, 'plan_proposal', side_effect=plan):
-            outcome = ingest_message(self.db, {'id': mid, 'title': 'Copper outlook'}, model)
-        return outcome, calls
+        message = {'id': mid, 'title': 'Copper outlook'}
+        with self.db.transaction() as conn:
+            conn.execute('''INSERT INTO messages(id,origin,etype,title,body,raw_json,content_hash,created_at)
+                            VALUES(?,?,?,?,?,?,?,?)''',
+                         (mid, 'fixture', 'event', message['title'], message['title'],
+                          json.dumps(message, ensure_ascii=False), content_hash(message), now()))
+        with patch.object(model, 'plan_proposal', side_effect=plan):
+            run_inline(_route_proposal(self.db, mid, message, proposal, model))
+        ticket = self.db.one('SELECT ticket_id FROM ticket_evidence WHERE message_id=?', (mid,))
+        return {'status': 'waiting_review', 'ticket_id': ticket['ticket_id']}, calls
 
     def test_tagger_accepts_full_draft_with_only_authorized_changes(self):
         index = [{'id': 'copper', 'name': 'Copper', 'parents': [], 'assignable': True}]

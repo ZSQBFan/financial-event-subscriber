@@ -1,6 +1,8 @@
 """Path review decisions participate in catalogue freshness checks."""
+import json
 from types import SimpleNamespace
 
+from demo_superagent1.db import content_hash, now
 from demo_superagent1.flow.review import _snapshot
 from demo_superagent1.flow.review_changes import inspection_targets
 from demo_superagent1.flow.review_scope import catalog_unchanged
@@ -11,10 +13,31 @@ from demo_superagent1.tests.review_tree_fixture import TreeCase
 class PathReviewGuardTests(TreeCase):
     def setUp(self):
         super().setUp()
-        ticket = self.propose('path-guard', 'Path guard object')
+        ticket = self.seed_ticket('path-guard', 'Path guard object')
         self.ticket_id = ticket['id']
         snapshot = _snapshot(self.db, self.ticket_id)
         self.detail, self.index = snapshot.detail, snapshot.index
+
+    def seed_ticket(self, mid, name):
+        message = {'id': mid, 'title': name, 'body': name}
+        candidate = {'name': name, 'kind': 'object', 'quote': name, 'scope_hint': name,
+                     'suggested_parent_ids': [self.ids['NVIDIA']]}
+        stamp = now()
+        with self.db.transaction() as conn:
+            conn.execute('''INSERT INTO messages(id,origin,etype,title,body,raw_json,content_hash,created_at)
+                            VALUES(?,?,?,?,?,?,?,?)''',
+                         (mid, 'fixture', 'event', name, name, json.dumps(message), content_hash(message), stamp))
+            conn.execute('''INSERT INTO tag_proposals(id,proposed_name,kind,why,quote,source,status,raw_json,created_at)
+                            VALUES(?,?,?,?,?,?,?,?,?)''',
+                         (f'proposal-{mid}', name, 'object', 'Fixture proposal evidence.', name, 'fixture',
+                          'pending', json.dumps(candidate), stamp))
+            conn.execute('''INSERT INTO tickets(id,type,status,title,question,proposed_name,kind,created_at,last_activity_at)
+                            VALUES(?,'tag_review','queued',?,?,?,?,?,?)''',
+                         (f'ticket-{mid}', f'Review {name}', f'Is {name} a distinct object?', name,
+                          'object', stamp, stamp))
+            conn.execute('INSERT INTO ticket_evidence VALUES(?,?,?,?,?,?)',
+                         (f'ticket-{mid}', mid, f'proposal-{mid}', name, 'Fixture proposal evidence.', stamp))
+        return dict(self.db.one('SELECT * FROM tickets WHERE id=?', (f'ticket-{mid}',)))
 
     def decision(self, *, path_review=None, placement=None):
         return {
@@ -49,7 +72,7 @@ class PathReviewGuardTests(TreeCase):
         self.assertFalse(catalog_unchanged(old, new, decision))
 
     def test_inspected_rejected_ticket_exposes_its_approved_path_prefix(self):
-        reviewer = self.propose('path-reviewer', 'Next GPU')
+        reviewer = self.seed_ticket('path-reviewer', 'Next GPU')
         self.db.conn.execute('INSERT INTO ticket_inspections VALUES(?,?)', (reviewer['id'], self.ticket_id))
         self.db.conn.execute("UPDATE tickets SET status='completed' WHERE id=?", (self.ticket_id,))
         decision_id = 'decision-prefix-only'

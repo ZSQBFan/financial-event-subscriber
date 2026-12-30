@@ -508,6 +508,12 @@ class ReviewCoordinator:
             model.bind_audit(db.path)
         self.max_re_reviews = max_re_reviews
 
+    def commit_dual_review(self, store, ticket_id, token, **kwargs):
+        """Commit a typed AW/CW result through the shared review coordinator."""
+        from .dual_final_gate import commit_dual_review
+
+        return commit_dual_review(self.db, store, ticket_id, token, **kwargs)
+
     def candidates(self, retry_failed: bool = False):
         tickets = list_pending_tickets(self.db)
         if retry_failed:

@@ -63,6 +63,41 @@ class PathsAcceptanceModel(ModelAdapter):
         return ModelResult(payload, 'fake', self.model, 'article-path acceptance worker', 0)
 
 
+def approve_article(message):
+    return {'decision': 'approve', 'message_assessments': [
+        {'message_id': message['id'], 'applicability': 'applies',
+         'reason': 'The source explicitly discusses this path.'},
+    ]}
+
+
+class TypedPathsAcceptanceModel(PathsAcceptanceModel):
+    """Stub only AW/CW/Router answers; never submit paths to the old Worker."""
+
+    def __init__(self, paths_by_mid, *, aw=None, cw=None):
+        super().__init__(paths_by_mid)
+        self.aw_hook = aw
+        self.cw_hook = cw
+        self.article_reviews = []
+        self.catalog_reviews = []
+        self.catalog_routes = []
+
+    def review_aw(self, ticket, message, context, previous_result=None):
+        self.article_reviews.append((ticket, deepcopy(message), deepcopy(context)))
+        payload = self.aw_hook(ticket, message, context) if self.aw_hook else approve_article(message)
+        return ModelResult(payload, 'fake', self.model, 'article-path acceptance AW', 0)
+
+    def plan_cw_research(self, request, message, routing, *, local_tool):
+        self.catalog_routes.append((deepcopy(request), deepcopy(message), deepcopy(routing)))
+        return super().plan_cw_research(request, message, routing, local_tool=local_tool)
+
+    def review_cw(self, ticket, request, message, catalog_context, previous_result=None):
+        self.catalog_reviews.append((ticket, deepcopy(request), catalog_context.context()))
+        if self.cw_hook is None:
+            raise AssertionError(f'unexpected CW request: {request}')
+        payload = self.cw_hook(ticket, request, message, catalog_context)
+        return ModelResult(payload, 'fake', self.model, 'article-path acceptance CW', 0)
+
+
 def reuse_decision(ticket, evidence, index):
     objects = {row['name']: row for row in index}
     target = objects[ticket['proposed_name']]

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..flow.ledger import _payload_fingerprint
-from ..object_tagging import DirectoryView, _entry
+from ..object_tagging import CATALOG_REFERENCE_FIELDS, DirectoryView
 
 
 @dataclass(frozen=True)
@@ -143,8 +143,49 @@ def _proposal_match_ids(by_id: dict[str, dict[str, Any]], names: set[str]) -> di
             for name in sorted(names)}
 
 
-def _candidate_ids(attempts: list[Any], by_id: dict[str, dict[str, Any]]) -> set[str] | None:
-    identities = set()
+def _candidate_ids(attempts: list[Any], by_id: dict[str, dict[str, Any]]) -> tuple[set[str], set[str]] | None:
+    identities, catalog_ids = set(), set()
+
+    def catalog_fields(row):
+        parents = row.get('suggested_parent_ids', [])
+        if not isinstance(parents, list) or any(not isinstance(ref, str) or ref not in by_id for ref in parents):
+            return False
+        catalog_ids.update(parents)
+        requests = row.get('catalog_requests', [])
+        if not isinstance(requests, list):
+            return False
+        for request in requests:
+            if not isinstance(request, dict):
+                return False
+            for field in CATALOG_REFERENCE_FIELDS:
+                if field not in request:
+                    continue
+                ref = request[field]
+                if not isinstance(ref, str) or not ref.strip():
+                    return False
+                if ref.startswith('new:'):
+                    continue  # path-local, never a dependency on a global directory row
+                if ref not in by_id:
+                    return False
+                catalog_ids.add(ref)
+        return True
+
+    def path_fields(path):
+        if not isinstance(path, dict) or not isinstance(path.get('nodes'), list) or not catalog_fields(path):
+            return False
+        for node in path['nodes']:
+            if not isinstance(node, dict) or not catalog_fields(node):
+                return False
+            identity = node.get('object_id')
+            if identity is None:
+                if not isinstance(node.get('name'), str) or not isinstance(node.get('scope_hint'), str):
+                    return False
+            elif not isinstance(identity, str) or identity not in by_id:
+                return False
+            else:
+                identities.add(identity)
+        return True
+
     for attempt in attempts:
         if not isinstance(attempt, (tuple, list)) or len(attempt) < 2:
             return None
@@ -158,39 +199,20 @@ def _candidate_ids(attempts: list[Any], by_id: dict[str, dict[str, Any]]) -> set
             if not isinstance(tags, list) or not isinstance(proposals, list) or not isinstance(paths, list):
                 return None
             for tag in tags:
-                if not isinstance(tag, dict) or not isinstance(tag.get('object_id'), str):
+                if not isinstance(tag, dict) or not isinstance(tag.get('object_id'), str) or not catalog_fields(tag):
                     return None
                 identity = tag['object_id']
                 if identity not in by_id:
                     return None
                 identities.add(identity)
             for proposal in proposals:
-                if not isinstance(proposal, dict):
+                if not isinstance(proposal, dict) or not catalog_fields(proposal):
                     return None
-                parent_ids = proposal.get('suggested_parent_ids', [])
-                if not isinstance(parent_ids, list):
+                if 'path' in proposal and not path_fields(proposal['path']):
                     return None
-                for identity in parent_ids:
-                    if not isinstance(identity, str):
-                        return None
-                    if identity not in by_id:
-                        return None
-                    identities.add(identity)
-            for path in paths:
-                if not isinstance(path, dict) or not isinstance(path.get('nodes'), list):
-                    return None
-                for node in path['nodes']:
-                    if not isinstance(node, dict):
-                        return None
-                    identity = node.get('object_id')
-                    if identity is None:
-                        if not isinstance(node.get('name'), str) or not isinstance(node.get('scope_hint'), str):
-                            return None
-                        continue
-                    if not isinstance(identity, str) or identity not in by_id:
-                        return None
-                    identities.add(identity)
-    return identities
+            if any(not path_fields(path) for path in paths):
+                return None
+    return identities, catalog_ids
 
 
 def _recorded_calls(attempts: list[Any], view: DirectoryView) -> tuple[
@@ -239,15 +261,17 @@ def build_scope(model: Any, index: list[dict[str, Any]], attempts: list[Any]) ->
     if calls is None or candidates is None or names is None:
         return None
 
-    touched = set(candidates)
+    identities, catalog_ids = candidates
+    roots_shown = view.roots()
+    tool_observed = set()
+    touched = set(identities)
     for name, arguments, recorded in calls:
         if name == 'object_children':
             parent_ids = arguments.get('parent_ids')
             if not isinstance(parent_ids, list) or any(not isinstance(value, str) for value in parent_ids):
                 return None
             touched.update(value for value in parent_ids if value in by_id)
-            touched.update(row['id'] for rows in recorded.get('children', {}).values()
-                           for row in rows if isinstance(row, dict) and isinstance(row.get('id'), str))
+            tool_observed.update(row['id'] for rows in recorded.get('children', {}).values() for row in rows)
         else:
             queries = arguments.get('queries')
             matches = recorded.get('matches')
@@ -262,12 +286,16 @@ def build_scope(model: Any, index: list[dict[str, Any]], attempts: list[Any]) ->
                 for row in rows:
                     if not isinstance(row, dict) or not isinstance(row.get('id'), str):
                         return None
-                    touched.add(row['id'])
+                    tool_observed.add(row['id'])
+    # Call results have already been replayed against DirectoryView's full
+    # detail projection. An ID mentioned only as a lookup argument isn't read.
+    if not catalog_ids.issubset(tool_observed | {row['id'] for row in roots_shown}):
+        return None
+    touched.update(tool_observed, catalog_ids)
     try:
         roots = _roots_for_ids(index, by_id, touched)
         signatures = {root: _tree_signature(index, by_id, root) for root in roots}
-        root_rows = [_entry(row) for row in index if not row['parents']]
-        root_projection = _payload_fingerprint(root_rows)
+        root_projection = _payload_fingerprint(roots_shown)
         matches = _proposal_match_ids(by_id, names)
     except Exception:
         return None
@@ -284,7 +312,7 @@ def can_reuse(scope: Any, index: list[dict[str, Any]]) -> bool:
         return False
     view, by_id = directory
     try:
-        root_rows = [_entry(row) for row in index if not row['parents']]
+        root_rows = view.roots()
         if _payload_fingerprint(root_rows) != scope.root_projection:
             return False
         roots = _roots_for_ids(index, by_id, set(scope.touched_ids))

@@ -6,9 +6,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from demo_superagent1.db import Database, now
+from demo_superagent1.db import Database, content_hash, now
+from demo_superagent1.durable_pipeline import enqueue, run_pipeline, sqlite_delivery
+from demo_superagent1.flow.ledger import set_stage
 from demo_superagent1.model import ModelAdapter, ModelResult
 from demo_superagent1.tests.citation_fixture import fixture_citation, live_review_result
+from demo_superagent1.tests.paths_acceptance_fixture import approve_article
 from demo_superagent1.pipeline import ingest_message, review_pending
 
 
@@ -27,6 +30,38 @@ class ObjectPipelineTests(unittest.TestCase):
             if parents:
                 apply_placement(conn, identity, {'parent_ids': list(parents)}, 'fixture')
         return identity
+
+    def run_typed(self, message, model, *, deliver=None, batch_ordered=False):
+        enqueue(self.db, message)
+        return run_pipeline(self.db, model, deliver or (lambda payload: sqlite_delivery(
+            self.directory / 'sink.sqlite', payload)), taggers=1, reviewers=1, poll_interval=.001,
+                            batch_ordered=batch_ordered)
+
+    def approve_known_paths(self, message, model, *, path_count):
+        def approve(ticket, source, article_context, previous_result=None):
+            return ModelResult(approve_article(source), 'fake', 'fixture', 'approval fixture', 0)
+
+        with patch.object(model, 'review_aw', side_effect=approve) as review:
+            report = self.run_typed(message, model)
+        typed = [tuple(row) for row in self.db.all(
+            'SELECT ticket_type,state,result_json FROM dual_tickets WHERE message_id=?', (message['id'],))]
+        self.assertEqual(report['delivered'], 1, (report, typed))
+        self.assertEqual([(kind, state) for kind, state, _ in typed], [('TAGGER_AW', 'COMMITTED')] * path_count)
+        self.assertEqual(review.call_count, path_count)
+
+    def resume_legacy_theme(self, message, proposal, model):
+        # Recovery can still receive a persisted non-object proposal from an older checkpoint.
+        # Raw Tagger proposals now describe only objects, so fixture the accepted input to Route.
+        message = {'revision': 1, **message}
+        fingerprint = content_hash(message)
+        with self.db.transaction() as conn:
+            conn.execute('''INSERT INTO messages(id,origin,etype,title,body,raw_json,content_hash,created_at)
+                            VALUES(?,?,?,?,?,?,?,?)''',
+                         (message['id'], 'fixture', 'event', message['title'], message.get('body', ''),
+                          json.dumps(message), fingerprint, now()))
+        set_stage(self.db, message['id'], 'tagger', 'completed', input_fingerprint=fingerprint,
+                  result={'tags': [], 'proposals': [{'kind': 'theme', 'source': 'model', **proposal}]})
+        return ingest_message(self.db, message, model)
 
     def test_live_prompt_batches_children_without_attaching_subtypes(self):
         nvidia = self.seed('NVIDIA')
@@ -54,7 +89,7 @@ class ObjectPipelineTests(unittest.TestCase):
                                'live', 'fixture', prompt, 0)
 
         with patch.object(model, 'request', side_effect=reply):
-            ingest_message(self.db, message, model)
+            self.approve_known_paths(message, model, path_count=1)
         self.assertEqual(['NVIDIA', 'NVIDIA accelerators'],
                          [row[0] for row in self.db.all('SELECT tag_name FROM message_tags ORDER BY tag_name')])
         self.assertEqual(self.db.one('SELECT count(*) FROM tickets')[0], 0)
@@ -87,7 +122,7 @@ class ObjectPipelineTests(unittest.TestCase):
             return result
 
         with patch.object(model, 'request', side_effect=reply):
-            ingest_message(self.db, message, model)
+            self.approve_known_paths(message, model, path_count=2)
         self.assertEqual(len(requests), 3)
         initial_context, initial_tools = requests[0]
         self.assertEqual({key: initial_context['message'][key] for key in message}, message)
@@ -101,7 +136,8 @@ class ObjectPipelineTests(unittest.TestCase):
         self.assertIn('assignable', requests[2][0]['validation_feedback']['/tags/1/object_id'])
         self.assertEqual([tuple(row) for row in self.db.all('SELECT tag_name, quote FROM message_tags ORDER BY tag_name')],
                          [('Copper', 'Copper rose'), ('Zinc', 'Zinc fell')])
-        runs = [json.loads(row['response_json']) for row in self.db.all('SELECT response_json FROM model_runs')]
+        runs = [json.loads(row['response_json']) for row in self.db.all(
+            "SELECT response_json FROM model_runs WHERE role LIKE 'superagent-1:repair:attempt-%' ORDER BY rowid")]
         self.assertEqual(runs[0]['raw'], {'text': '{broken'})
         self.assertEqual(runs[1]['payload'], draft)
         self.assertEqual([row['repair']['mode'] for row in runs[1:]], ['regenerate', 'fields'])
@@ -121,7 +157,7 @@ class ObjectPipelineTests(unittest.TestCase):
             return ModelResult(next(replies), 'live', 'fixture', prompt, 0)
 
         with patch.object(model, 'request', side_effect=reply):
-            ingest_message(self.db, {'id': 'patch', 'title': 'Zinc fell'}, model)
+            self.approve_known_paths({'id': 'patch', 'title': 'Zinc fell'}, model, path_count=1)
         self.assertIn('not verbatim', contexts[1]['validation_feedback']['/tags/0/quote'])
         self.assertIn('/patches/0/op', contexts[2]['validation_feedback'][''])
         self.assertEqual(['/tags/0/quote'], contexts[2]['allowed_paths'])
@@ -130,8 +166,7 @@ class ObjectPipelineTests(unittest.TestCase):
     def test_router_feedback_points_to_missing_ticket_and_available_choice(self):
         model = ModelAdapter('fake', taxonomy='hierarchical')
         proposal = {'name': 'CDU lead time', 'quote': 'CDU lead time rose', 'scope_hint': 'Delivery lead time'}
-        with patch.object(model, 'tag', return_value=ModelResult({'proposals': [proposal]}, 'fake', 'fixture', '', 0)):
-            ingest_message(self.db, {'id': 'route-1', 'title': proposal['quote']}, model)
+        self.resume_legacy_theme({'id': 'route-1', 'title': proposal['quote']}, proposal, model)
         ticket_id = self.db.one('SELECT id FROM tickets')[0]
         model.mode = 'live'
         responses = iter([{'action': 'inspect_detail'}, {'action': 'attach', 'ticket_id': ticket_id}])
@@ -141,9 +176,8 @@ class ObjectPipelineTests(unittest.TestCase):
             contexts.append(context)
             return ModelResult(next(responses), 'live', 'fixture', prompt, 0)
 
-        with patch.object(model, 'tag', return_value=ModelResult({'proposals': [proposal]}, 'live', 'fixture', '', 0)), \
-             patch.object(model, 'request', side_effect=reply):
-            ingest_message(self.db, {'id': 'route-2', 'title': proposal['quote']}, model)
+        with patch.object(model, 'request', side_effect=reply):
+            self.resume_legacy_theme({'id': 'route-2', 'title': proposal['quote']}, proposal, model)
         feedback = contexts[1]['validation_feedback']
         self.assertIn('/ticket_id 缺失', feedback)
         self.assertIn(ticket_id, feedback)
@@ -151,56 +185,103 @@ class ObjectPipelineTests(unittest.TestCase):
         self.assertTrue(contexts[1]['final_choice_required'])
         self.assertEqual(2, len(self.db.all('SELECT * FROM ticket_evidence')))
 
-    def test_router_parent_context_keeps_agent_choices_across_branches(self):
+    def test_cw_router_keeps_research_choices_across_branches_without_article_inspection(self):
+        from demo_superagent1.flow.cw_routing import CW_CATALOG_LOOKUP_TOOL, CW_SEARCH_TOOL
+
         first_parent = self.seed('US Treasuries')
         other_parent = self.seed('UK Gilts')
         model = ModelAdapter('live')
         proposal = {'name': 'Two-year yield', 'quote': 'Two-year yield', 'scope_hint': 'Two-year yield'}
-        contexts = []
+        routes = {}
+        parent_requests = {}
 
-        def ingest(mid, item, parent, replies):
+        def approve_catalog_only(ticket, request, message, context, previous_result=None, *, validation_feedback=None):
+            edge_checks = []
+            if request.get('operation') in ('add_parent', 'withdraw_parent', 'reparent', 'insert_intermediate'):
+                child_id = request.get('object_ref')
+                parent_id = request.get('parent_ref') or request.get('old_parent_ref')
+                if child_id and parent_id:
+                    edge_checks.append({
+                        'child_id': child_id, 'parent_id': parent_id,
+                        'coverage_acknowledged': False, 'edge_built': False,
+                        'reason': 'The routing fixture rejects catalog mutation.',
+                        'contradiction_check': {
+                            'scope_supported': False, 'relation_supported': False,
+                            'exclusion_conflict': False, 'result': 'no_edge',
+                        },
+                    })
+            return ModelResult({'decision': 'reject', 'object_ref': request['object_ref'],
+                                'reason': 'No catalog mutation in this routing test.',
+                                'edge_checks': edge_checks},
+                               'fake', 'fixture', 'CW fixture', 0)
+
+        def reject_article(ticket, message, context, previous_result=None):
+            dependencies = context['provisional_catalog_snapshot']['dependencies']
+            self.assertEqual({row['request']['message_id'] for row in dependencies}, {message['id']})
+            self.assertEqual({row['request']['path_id'] for row in dependencies}, {ticket.path_id})
+            self.assertEqual({row['request']['parent_ref'] for row in dependencies if 'parent_ref' in row['request']},
+                             {parent_requests[message['id']]})
+            return ModelResult({'decision': 'reject'}, 'fake', 'fixture', 'AW fixture', 0)
+
+        def route(mid, item, parent):
+            parent_requests[mid] = parent
             tag = ModelResult({'proposals': [{**item, 'suggested_parent_ids': [parent]}]}, 'live', 'fixture', '', 0)
 
             def respond(prompt, context, **options):
-                contexts.append(context)
-                self.assertIn('父级信息是判断线索', prompt)
-                return ModelResult(next(replies), 'live', 'fixture', prompt, 0)
+                self.assertEqual({tool['function']['name'] for tool in options['tools']},
+                                 {CW_SEARCH_TOOL, 'get_cw_ticket_evidence', CW_CATALOG_LOOKUP_TOOL})
+                request = context['catalog_request']
+                action = {'action': 'new'}
+                if request['operation'] == 'create':
+                    routes[mid] = context
+                    self.assertEqual(context['legal_actions'], ['new'] if mid == 'first' else ['new', 'attach', 'group'])
+                    for preview in context['pending_query_results']:
+                        self.assertEqual(preview['ticket_type'], 'TAGGER_CW')
+                        self.assertNotIn('detail', preview)
+                        self.assertNotIn('parent_context', preview)
+                        self.assertNotIn('message_id', preview['request'])
+                    if mid != 'first':
+                        first = routes['first']['ticket']['ticket_id']
+                        matches = options['local_tool'](CW_SEARCH_TOOL, {'queries': ['Two-year yield']})['matches']
+                        self.assertIn(first, [match['ticket_id'] for match in matches['Two-year yield']])
+                        if mid == 'third':
+                            action = {'action': 'group', 'ticket_id': first}
+                return ModelResult(action, 'live', 'fixture', prompt, 0)
 
-            with patch.object(model, 'tag', return_value=tag), patch.object(model, 'request', side_effect=respond):
-                ingest_message(self.db, {'id': mid, 'title': item['quote']}, model)
-            return self.db.one('SELECT ticket_id FROM ticket_evidence WHERE message_id=?', (mid,))[0]
+            with patch.object(model, 'tag', return_value=tag), patch.object(model, 'request', side_effect=respond), \
+                 patch.object(model, 'review_cw', side_effect=approve_catalog_only), \
+                 patch.object(model, 'review_aw', side_effect=reject_article):
+                self.assertEqual(self.run_typed({'id': mid, 'title': item['quote']}, model)['delivered'], 0)
+            aw = dict(self.db.one("SELECT state,result_json FROM dual_tickets WHERE ticket_type='TAGGER_AW' AND message_id=?",
+                                 (mid,)))
+            self.assertEqual('COMMITTED', aw['state'], aw)
+            tid = routes[mid]['ticket']['ticket_id']
+            persisted = self.db.one('SELECT route_json FROM dual_tickets WHERE ticket_id=?', (tid,))[0]
+            return tid, json.loads(persisted)
 
-        first = ingest('first', proposal, first_parent, iter([{'action': 'new'}]))
-        second = ingest('second', proposal, other_parent,
-                        iter([{'action': 'inspect_detail', 'ticket_id': first}, {'action': 'new'}]))
-        conflict = contexts[1]
-        self.assertEqual(conflict['attach_candidate_ids'], [first])
-        self.assertEqual(conflict['proposal']['parent_context'], {
-            'source': 'tagger', 'status': 'tagger_suggested', 'parents': [{'id': other_parent, 'name': 'UK Gilts'}],
-        })
-        self.assertEqual(conflict['pending_query_results'][0]['parent_context'], {
-            'source': 'tagger', 'status': 'tagger_suggested', 'parents': [{'id': first_parent, 'name': 'US Treasuries'}],
-        })
-        self.assertNotIn('detail', conflict['pending_query_results'][0])
-        self.assertEqual(contexts[2]['pending_query_results'][0]['detail']['evidence'][0]['message']['id'], 'first')
-        self.assertIsNone(self.db.one('SELECT group_id FROM tickets WHERE id=?', (second,))[0])
+        first, _ = route('first', proposal, first_parent)
+        second, independent = route('second', proposal, other_parent)
+        self.assertEqual(routes['second']['route_hint'], {'match': 'unique', 'candidate_ticket_ids': [first]})
+        self.assertEqual((independent['action'], independent['ticket_id']), ('new', None))
 
         different = {'name': 'Two-year auction', 'quote': 'Two-year auction', 'scope_hint': 'Issuance'}
-        third = ingest('third', different, other_parent, iter([{'action': 'group', 'ticket_id': first}]))
-        self.assertEqual(set(contexts[3]['group_candidate_ids']), {first, second})
-        groups = [self.db.one('SELECT group_id FROM tickets WHERE id=?', (tid,))[0] for tid in (first, third)]
-        self.assertIsNotNone(groups[0])
-        self.assertEqual(groups[0], groups[1])
+        _, grouped = route('third', different, other_parent)
+        self.assertTrue({first, second} <= {row['ticket_id'] for row in routes['third']['pending_query_results']})
+        self.assertNotIn('group_candidate_ids', routes['third'])
+        self.assertEqual((grouped['action'], grouped['ticket_id']), ('group', first))
+        self.assertEqual(self.db.one('SELECT count(*) FROM tickets')[0], 0)
+        self.assertEqual(self.db.one('SELECT count(*) FROM message_tags')[0], 0)
 
-    def test_router_uses_completed_object_directory_and_distinguishes_missing_parents(self):
+    def test_legacy_candidate_projection_uses_completed_object_directory_and_distinguishes_missing_parents(self):
         from demo_superagent1.flow.routing import _ticket_candidates
         from demo_superagent1.objects import load_object_index
-        from demo_superagent1.pipeline import apply_worker_decision, ticket_detail
 
         market = self.seed('Copper market')
         metals = self.seed('Base metals')
         self.seed('Canonical copper contract', [market, metals])
-        model = ModelAdapter('fake')
+        self.seed('top')
+        self.seed('Renamed copper contract', [metals])
+        self.seed('missing-object')
         cases = {
             'queued': ({}, None, 'no_parent_suggestion'),
             'running': ({'suggested_parent_ids': [market]}, None, 'tagger_suggested'),
@@ -215,28 +296,28 @@ class ObjectPipelineTests(unittest.TestCase):
                         'merge_to_existing': 'Canonical copper contract'}, 'worker_confirmed'),
             'missing-object': ({}, {}, 'unknown'),
         }
-        tickets = {}
-        for name, (tag_fields, decision_fields, _) in cases.items():
-            proposal = {'name': name, 'quote': name, 'scope_hint': name, **tag_fields}
-            tag = ModelResult({'proposals': [proposal]}, 'fake', 'fixture', '', 0)
-            with patch.object(model, 'tag', return_value=tag):
-                ingest_message(self.db, {'id': name, 'title': name}, model)
-            tid = self.db.one('SELECT ticket_id FROM ticket_evidence WHERE message_id=?', (name,))[0]
-            tickets[name] = tid
-            if decision_fields is not None:
-                detail = ticket_detail(self.db, tid)
-                decision = model.review(detail, detail['evidence'], []).payload
-                if name == 'top':
-                    decision.pop('tag_name')
-                apply_worker_decision(self.db, tid, {**decision, **decision_fields})
-
+        # This projection is a read-only helper over historical legacy tickets.
+        # Seed its SQL inputs, rather than routing new object work through legacy intake.
+        tickets = {name: f'ticket-{name}' for name in cases}
         with self.db.transaction() as conn:
-            conn.execute("UPDATE tickets SET status='running' WHERE id=?", (tickets['running'],))
+            for name, (tag_fields, decision_fields, _) in cases.items():
+                mid, pid, tid = f'message-{name}', f'proposal-{name}', tickets[name]
+                message = {'id': mid, 'title': name}
+                stamp = now()
+                decision = None if decision_fields is None else json.dumps({'decision': 'approve', **decision_fields})
+                status = 'completed' if decision is not None else ('running' if name == 'running' else 'queued')
+                conn.execute('''INSERT INTO messages(id,origin,etype,title,body,raw_json,content_hash,created_at)
+                                VALUES(?,?,?,?,?,?,?,?)''',
+                             (mid, 'fixture', 'event', name, '', json.dumps(message), content_hash(message), stamp))
+                conn.execute('''INSERT INTO tickets(id,type,status,title,question,proposed_name,kind,created_at,
+                                last_activity_at,decision_json) VALUES(?,'tag_review',?,?,?,?,'object',?,?,?)''',
+                             (tid, status, f'Review {name}', f'What is {name}?', name, stamp, stamp, decision))
+                conn.execute('INSERT INTO tag_proposals VALUES(?,?,?,?,?,?,?,?,?)',
+                             (pid, name, 'object', 'Article evidence', name, 'model', 'pending',
+                              json.dumps({'scope_hint': name, **tag_fields}), stamp))
+                conn.execute('INSERT INTO ticket_evidence VALUES(?,?,?,?,?,?)',
+                             (tid, mid, pid, name, 'Article evidence', stamp))
             conn.execute("UPDATE tags SET status='inactive' WHERE name='missing-object'")
-            # Older proposals can retain a suggestion that no longer resolves.
-            conn.execute('UPDATE tag_proposals SET raw_json=? WHERE proposed_name=?',
-                         (json.dumps({'scope_hint': 'unknown-parent', 'suggested_parent_ids': ['missing']}),
-                          'unknown-parent'))
         objects = {node['id']: node for node in load_object_index(self.db)}
         candidates, actions = _ticket_candidates(self.db, 'probe', {'kind': 'object', 'name': 'probe'}, 7,
                                                  objects=objects)
@@ -257,9 +338,8 @@ class ObjectPipelineTests(unittest.TestCase):
         proposal = {'name': 'OPEC+ supply policy', 'quote': 'OPEC+ extends curbs', 'scope_hint': 'Supply policy'}
         model = ModelAdapter('live')
         replies = iter([{'final_choice': 'new'}, {'/action': 'new'}, {'action': []}, {'action': 'new'}])
-        with patch.object(model, 'tag', return_value=ModelResult({'proposals': [proposal]}, 'live', 'fixture', '', 0)), \
-             patch.object(model, 'plan_proposal', side_effect=lambda *_: ModelResult(next(replies), 'live', 'fixture', '', 0)) as plan:
-            ingest_message(self.db, {'id': 'opec', 'title': proposal['quote']}, model)
+        with patch.object(model, 'plan_proposal', side_effect=lambda *_: ModelResult(next(replies), 'live', 'fixture', '', 0)) as plan:
+            self.resume_legacy_theme({'id': 'opec', 'title': proposal['quote']}, proposal, model)
         self.assertEqual(4, plan.call_count)
         self.assertIn('"final_choice"', plan.call_args_list[1].args[2]['validation_feedback'])
         self.assertIn('"/action"', plan.call_args_list[2].args[2]['validation_feedback'])
@@ -270,12 +350,10 @@ class ObjectPipelineTests(unittest.TestCase):
     def test_router_exhausts_three_corrections_with_current_choices(self):
         proposal = {'name': 'CDU lead time', 'quote': 'CDU lead time rose', 'scope_hint': 'Delivery lead time'}
         model = ModelAdapter('live', taxonomy='hierarchical')
-        tag_result = ModelResult({'proposals': [proposal]}, 'live', 'fixture', '', 0)
         first_plan = ModelResult({'action': 'inspect'}, 'live', 'fixture', '', 0)
         final_plan = ModelResult({'action': 'attach', 'ticket_id': None}, 'live', 'fixture', '', 0)
-        with patch.object(model, 'tag', return_value=tag_result), \
-             patch.object(model, 'plan_proposal', side_effect=[first_plan, final_plan, final_plan, final_plan]) as plan:
-            ingest_message(self.db, {'id': 'invalid-route', 'title': proposal['quote']}, model)
+        with patch.object(model, 'plan_proposal', side_effect=[first_plan, final_plan, final_plan, final_plan]) as plan:
+            self.resume_legacy_theme({'id': 'invalid-route', 'title': proposal['quote']}, proposal, model)
         feedback = plan.call_args_list[1].args[2]['validation_feedback']
         self.assertIn('/action', feedback)
         self.assertIn('"inspect"', feedback)
@@ -295,8 +373,7 @@ class ObjectPipelineTests(unittest.TestCase):
     def test_worker_separates_missing_kind_and_invalid_patch_key(self):
         model = ModelAdapter('fake', taxonomy='hierarchical')
         proposal = {'name': 'CDU lead time', 'quote': 'CDU lead time rose', 'scope_hint': 'Delivery lead time'}
-        with patch.object(model, 'tag', return_value=ModelResult({'proposals': [proposal]}, 'fake', 'fixture', '', 0)):
-            ingest_message(self.db, {'id': 'worker', 'title': proposal['quote']}, model)
+        self.resume_legacy_theme({'id': 'worker', 'title': proposal['quote']}, proposal, model)
         model.mode = 'live'
         contexts = []
         replies = iter([
@@ -304,8 +381,8 @@ class ObjectPipelineTests(unittest.TestCase):
              'one_liner': 'Lead time of CDUs', 'scope_hint': 'CDU deliveries',
              'external_citations': [fixture_citation('definition', 'Delivery lead time')]},
             {'patches': [{'path': '/kind', 'value': None}]},
-            {'patches': [{'path': '/kind', 'value': 'object', 'op': 'add'}]},
-            {'patches': [{'path': '/kind', 'value': 'object'}]},
+            {'patches': [{'path': '/kind', 'value': 'theme', 'op': 'add'}]},
+            {'patches': [{'path': '/kind', 'value': 'theme'}]},
         ])
 
         def reply(prompt, context, **options):
@@ -325,10 +402,9 @@ class ObjectPipelineTests(unittest.TestCase):
         model = ModelAdapter('fake', taxonomy='hierarchical')
         message = {'id': 'rewrite', 'title': 'CPI shelter rose', 'body': 'The CPI shelter index excludes home sale prices.'}
         proposal = {'name': 'CPI shelter', 'quote': message['title'], 'scope_hint': 'CPI shelter'}
-        with patch.object(model, 'tag', return_value=ModelResult({'proposals': [proposal]}, 'fake', 'fixture', '', 0)):
-            ingest_message(self.db, message, model)
+        self.resume_legacy_theme(message, proposal, model)
         model.mode = 'live'
-        full = {'decision': 'approve', 'kind': 'object', 'research_body': 'Distinct CPI index.',
+        full = {'decision': 'approve', 'kind': 'theme', 'research_body': 'Distinct CPI index.',
                 'aliases': [], 'one_liner': 'The shelter index',
                 'scope_hint': 'Tracks CPI shelter',
                 'citations': [{'message_id': 'rewrite', 'quote': message['title']}],
@@ -374,9 +450,7 @@ class ObjectPipelineTests(unittest.TestCase):
                                         'observations': [{'status': 'widened', 'quote': message['body']}]}]},
                              'fake', 'fixture', '', 0)
         with patch.object(model, 'tag', return_value=result):
-            intake = ingest_message(self.db, message, model)
-        self.assertEqual(intake['status'], 'waiting_review')
-        review_pending(self.db, model)
+            self.approve_known_paths(message, model, path_count=1)
         text = StringIO()
         argv = ['sa1', '--db', str(self.directory / 'source.sqlite'), 'object-history', parent, '--include-descendants']
         with redirect_stdout(text), patch('sys.argv', argv):
@@ -406,7 +480,6 @@ class ObjectPipelineTests(unittest.TestCase):
 
     def test_review_uses_original_text_and_drops_legacy_state_fields(self):
         from demo_superagent1.objects import query_messages
-        from demo_superagent1.pipeline import apply_worker_decision, ticket_detail
 
         class FixtureModel(ModelAdapter):
             def tag(self, message, index, feedback=None):
@@ -416,37 +489,60 @@ class ObjectPipelineTests(unittest.TestCase):
                     'observations': [{'status': 'rose', 'quote': message['title']}],
                 }]}, 'fake', 'fixture', '', 0)
 
+            def review_aw(self, ticket, message, context, previous_result=None):
+                self_test.assertNotIn('observations', json.dumps(context['path']))
+                self_test.assertEqual(message['body'], source['body'])
+                decision = approve_article(message)
+                decision['message_assessments'][0]['quote'] = source['title']
+                return ModelResult(decision, 'fake', 'fixture', 'AW fixture', 0)
+
+            def review_cw(self, ticket, request, message, context, previous_result=None):
+                return ModelResult({'decision': 'create', 'object_ref': request['object_ref'],
+                                    'name': request['name'], 'one_liner': 'CDU delivery lead time',
+                                    'scope_hint': 'Delivery lead time of liquid cooling CDUs',
+                                    'reason': 'The article identifies a distinct researched object.'},
+                                   'fake', 'fixture', 'CW fixture', 0)
+
+        self_test = self
         model = FixtureModel(taxonomy='hierarchical')
         source = {'id': 'start', 'title': 'CDU lead time rose', 'body': 'It rose by two weeks.'}
-        ingest_message(self.db, source, model)
-        tid = self.db.one('SELECT id FROM tickets')[0]
-        stage = self.db.one("SELECT result_json FROM stage_ledger WHERE message_id='start' AND stage='tagger'")
-        saved = json.loads(stage[0])
-        saved['proposals'][0]['observations'] = [{'status': 'rose'}]
-        with self.db.transaction() as conn:
-            conn.execute("UPDATE stage_ledger SET result_json=? WHERE message_id='start' AND stage='tagger'",
-                         (json.dumps(saved),))
-        detail = ticket_detail(self.db, tid)
-        self.assertNotIn('observations', detail['evidence'][0]['candidate'])
-        reply = model.review(detail, detail['evidence'], []).payload
-        reply['message_assessments'] = [{'message_id': 'start', 'applicability': 'applies',
-                                         'reason': 'The message discusses CDU lead time.',
-                                         'quote': source['title'], 'observations': [{'status': 'rose'}]}]
-        outcome = apply_worker_decision(self.db, tid, reply)
-        self.assertEqual(outcome['action'], 'new')
-        decision = json.loads(self.db.one('SELECT decision_json FROM tickets')[0])
-        self.assertNotIn('observations', decision['message_assessments'][0])
-        self.assertTrue(apply_worker_decision(self.db, tid, reply)['idempotent'])
+        with patch.object(model, 'review_aw', wraps=model.review_aw) as review:
+            outcome = self.run_typed(source, model)
+            self.assertEqual(outcome['delivered'], 1, outcome)
+            row = dict(self.db.one("SELECT state,result_json FROM dual_tickets WHERE ticket_type='TAGGER_AW'"))
+            self.assertEqual(row['state'], 'COMMITTED', row)
+            self.assertNotIn('observations', json.loads(row['result_json'])['decision']['message_assessments'][0])
+            self.assertEqual(self.run_typed(source, model)['delivered'], 0)
+        self.assertEqual(review.call_count, 1)
+        self.assertEqual(dict(self.db.one("SELECT state,result_json FROM dual_tickets WHERE ticket_type='TAGGER_AW'")), row)
         identity = self.db.one('SELECT id FROM object_nodes WHERE tag_name=?', ('CDU lead time',))[0]
         self.assertEqual([row['body'] for row in query_messages(self.db, identity)], [source['body']])
 
+        # The typed contract rejects attempts to reintroduce the removed field;
+        # it must not commit the injected observation to the object or article.
+        injected = {**source, 'id': 'injected'}
+        accepted = model.review_aw
+
+        def stale_reply(ticket, message, context, previous_result=None):
+            result = accepted(ticket, message, context, previous_result)
+            result.payload['message_assessments'][0]['observations'] = [{'status': 'rose'}]
+            return result
+
+        with patch.object(model, 'review_aw', side_effect=stale_reply):
+            report = self.run_typed(injected, model)
+        self.assertEqual(report['delivered'], 0, report)
+        failed = dict(self.db.one("SELECT state,result_json FROM dual_tickets WHERE ticket_type='TAGGER_AW' "
+                                  "AND message_id='injected'"))
+        self.assertEqual(failed['state'], 'FAILED', failed)
+        self.assertIn('/message_assessments/0/observations', json.loads(failed['result_json'])['error'])
+        self.assertEqual([row['id'] for row in query_messages(self.db, identity)], ['start'])
+
     def test_durable_review_adds_assignable_parent_and_keeps_direct_evidence(self):
-        from demo_superagent1.durable_pipeline import enqueue, run_pipeline, sqlite_delivery
         from demo_superagent1.objects import load_object_index, query_messages
-        from demo_superagent1.pipeline import apply_worker_decision
 
         nvidia = self.seed('NVIDIA')
         blackwell = self.seed('Blackwell', [nvidia])
+        catalog_group = 'new:dc'
 
         class FixtureModel(ModelAdapter):
             def tag(self, message, index, feedback=None):
@@ -456,39 +552,58 @@ class ObjectPipelineTests(unittest.TestCase):
                                    'scope_hint': 'NVIDIA ARM CPUs for data centers'}],
                 }, 'fake', 'fixture', '', 0)
 
-            def review(self, ticket, evidence, index, feedback=None, history_lookup=None):
-                result = super().review(ticket, evidence, index, feedback, history_lookup)
-                if ticket['proposed_name'] == 'Blackwell':
-                    result.payload.update(tag_name='Blackwell', aliases=[])
-                    return result
-                result.payload['placement'] = {
-                    'parent_ids': ['new:dc'],
-                    'new_nodes': [{'ref': 'new:dc', 'name': 'Data center products',
-                                   'one_liner': 'NVIDIA data center product portfolio',
-                                   'scope_hint': 'NVIDIA products for data center workloads', 'parent_ids': [nvidia]}],
-                    'reparent': [{'child_id': blackwell, 'remove_parent_ids': [nvidia], 'add_parent_ids': ['new:dc']}],
+            def review_aw(self, ticket, message, context, previous_result=None):
+                return ModelResult(approve_article(message), 'fake', 'fixture', 'AW fixture', 0)
+
+            def review_cw(self, ticket, request, message, context, previous_result=None):
+                placement = {
+                    'parent_ids': [catalog_group],
+                    'new_nodes': [{'ref': catalog_group, 'name': 'Data center products',
+                                    'one_liner': 'NVIDIA data center product portfolio',
+                                    'scope_hint': 'NVIDIA products for data center workloads', 'parent_ids': [nvidia]}],
+                    'reparent': [{'child_id': blackwell, 'remove_parent_ids': [nvidia], 'add_parent_ids': [catalog_group]}],
                 }
-                return result
+                payload = {
+                    'decision': 'create', 'object_ref': request['object_ref'], 'name': request['name'],
+                    'one_liner': 'NVIDIA data center processor',
+                    'scope_hint': 'NVIDIA ARM CPUs for data center deployments', 'aliases': [],
+                    'reason': 'The distinct CPU product needs a canonical object under the data center product group.',
+                    'placement': placement,
+                    'edge_reviews': [
+                        {'child_id': child, 'parent_id': parent, 'relation_type': 'composition',
+                         'fully_covered': True, 'exclusion_conflict': False, 'reason': reason}
+                        for child, parent, reason in (
+                            ('target', catalog_group, 'This CPU belongs to the data center portfolio.'),
+                            (catalog_group, nvidia, 'The portfolio is a component of NVIDIA products.'),
+                            (blackwell, catalog_group, 'Blackwell belongs to the data center portfolio.'))
+                    ],
+                    'withdrawn_edges': [{'child_id': blackwell, 'parent_id': nvidia,
+                                         'reason': 'The direct parent is replaced by the narrower product group.'}],
+                }
+                return ModelResult(payload, 'fake', 'fixture', 'CW fixture', 0)
 
         model = FixtureModel(taxonomy='hierarchical')
-        enqueue(self.db, {'id': 'combined', 'title': 'NVIDIA ARM CPU and Blackwell roadmap'})
+        message = {'id': 'combined', 'title': 'NVIDIA ARM CPU and Blackwell roadmap'}
         deliveries = []
 
         def deliver(payload):
             deliveries.append(payload)
             return sqlite_delivery(self.directory / 'sink.sqlite', payload)
 
-        stats = run_pipeline(self.db, model, deliver, taggers=1, reviewers=1, batch_ordered=True)
-        self.assertEqual(1, stats['delivered'])
-        self.assertEqual(['Blackwell', 'NVIDIA ARM CPU'], sorted(tag['tag_name'] for tag in deliveries[0]['tags']))
-        tickets = self.db.all('SELECT id, proposed_name, status, decision_json FROM tickets')
-        self.assertEqual({'Blackwell', 'NVIDIA ARM CPU'}, {ticket['proposed_name'] for ticket in tickets})
-        for ticket in tickets:
-            self.assertEqual('completed', ticket['status'])
-            decision = json.loads(ticket['decision_json'])
-            if ticket['proposed_name'] == 'Blackwell':
-                self.assertNotIn('placement', decision)
-            self.assertTrue(apply_worker_decision(self.db, ticket['id'], decision)['idempotent'])
+        query = 'SELECT ticket_id,ticket_type,state,result_json FROM dual_tickets ORDER BY rowid'
+        stats = self.run_typed(message, model, deliver=deliver, batch_ordered=True)
+        typed_tickets = [dict(row) for row in self.db.all(query)]
+        self.assertEqual(1, stats['delivered'], (stats, typed_tickets))
+        self.assertEqual(['Blackwell', 'NVIDIA', 'NVIDIA ARM CPU'],
+                         sorted(tag['tag_name'] for tag in deliveries[0]['tags']))
+        self.assertEqual(self.db.one('SELECT count(*) FROM tickets')[0], 0)
+        aw = [json.loads(ticket['result_json']) for ticket in typed_tickets if ticket['ticket_type'] == 'TAGGER_AW']
+        self.assertEqual({result['tag_name'] for result in aw}, {'Blackwell', 'NVIDIA', 'NVIDIA ARM CPU'})
+        self.assertEqual([t['state'] for t in typed_tickets if t['ticket_type'] == 'TAGGER_AW'], ['COMMITTED'] * 3)
+        self.assertNotIn('placement', next(r['decision'] for r in aw if r['tag_name'] == 'Blackwell'))
+        self.assertEqual(self.run_typed(message, model, deliver=deliver, batch_ordered=True)['delivered'], 0)
+        self.assertEqual(len(deliveries), 1)
+        self.assertEqual([dict(row) for row in self.db.all(query)], typed_tickets)
         index = {row['name']: row for row in load_object_index(self.db)}
         group = index['Data center products']
         self.assertTrue(group['assignable'])
@@ -498,12 +613,10 @@ class ObjectPipelineTests(unittest.TestCase):
         self.assertEqual(index['Blackwell']['parents'], [group['id']])
         self.assertEqual(index['NVIDIA ARM CPU']['parents'], [group['id']])
         self.assertEqual([row['id'] for row in query_messages(self.db, nvidia, True)], ['combined'])
-        self.assertEqual(query_messages(self.db, nvidia), [])
+        self.assertEqual([row['id'] for row in query_messages(self.db, nvidia)], ['combined'])
         self.assertEqual(self.db.one('SELECT quote FROM message_tags WHERE tag_name=?', ('Blackwell',))[0], 'Blackwell')
 
     def test_review_must_not_create_object_without_applicable_evidence(self):
-        from demo_superagent1.pipeline import apply_worker_decision
-
         class FixtureModel(ModelAdapter):
             def tag(self, message, index, feedback=None):
                 return ModelResult({'proposals': [{
@@ -511,24 +624,33 @@ class ObjectPipelineTests(unittest.TestCase):
                     'quote': message['title'],
                 }]}, 'fake', 'fixture', '', 0)
 
+            def review_aw(self, ticket, message, context, previous_result=None):
+                self_test.assertEqual(context['provisional_catalog_snapshot']['dependencies'][0]['cw_output']['decision'],
+                                      'create')
+                return ModelResult({'decision': 'approve', 'message_assessments': [
+                    {'message_id': message['id'], 'applicability': 'does_not_apply',
+                     'reason': 'The exhibition article has no delivery evidence.'},
+                ]}, 'fake', 'fixture', 'AW fixture', 0)
+
+            def review_cw(self, ticket, request, message, context, previous_result=None):
+                return ModelResult({'decision': 'create', 'object_ref': request['object_ref'],
+                                    'name': request['name'], 'one_liner': 'CDU deliveries',
+                                    'scope_hint': 'CDU delivery lead time', 'reason': 'A valid catalog-only candidate.'},
+                                   'fake', 'fixture', 'CW fixture', 0)
+
+        self_test = self
         model = FixtureModel(taxonomy='hierarchical')
-        ingest_message(self.db, {'id': 'weak', 'title': 'CDU trade show opened'}, model)
-        ticket = self.db.one('SELECT id FROM tickets')
-        decision = {
-            'decision': 'approve', 'kind': 'object', 'research_body': 'The quote covers an exhibition.',
-            'scope_hint': 'CDU delivery lead time', 'one_liner': 'Lead time of CDUs', 'aliases': [],
-            'message_assessments': [{'message_id': 'weak', 'applicability': 'does_not_apply',
-                                     'reason': 'No delivery detail'}],
-            'external_citations': [{'source_url': 'https://example.test/definition', 'quote': 'Delivery lead time'}],
-        }
-        with self.assertRaisesRegex(ValueError, 'approval requires at least one applicable message'):
-            apply_worker_decision(self.db, ticket['id'], decision)
+        report = self.run_typed({'id': 'weak', 'title': 'CDU trade show opened'}, model)
+        self.assertEqual(report['delivered'], 0, report)
+        row = dict(self.db.one("SELECT state,result_json FROM dual_tickets WHERE ticket_type='TAGGER_AW'"))
+        self.assertEqual(row['state'], 'COMMITTED', row)
+        result = json.loads(row['result_json'])
+        self.assertEqual(result['aw_output']['decision'], 'approve')
+        self.assertEqual(result['decision']['decision'], 'reject')
+        self.assertIsNone(result['tag_name'])
         self.assertEqual([], self.db.all('SELECT id FROM object_nodes'))
         self.assertEqual([], self.db.all('SELECT id FROM worker_decisions'))
-        self.assertEqual('pending', self.db.one('SELECT status FROM tag_proposals')[0])
-        rejection = {'decision': 'reject', 'research_body': decision['research_body'],
-                     'message_assessments': decision['message_assessments']}
-        self.assertEqual('reject', apply_worker_decision(self.db, ticket['id'], rejection)['action'])
+        self.assertEqual([], self.db.all('SELECT tag_name FROM message_tags'))
 
     def test_invalid_quote_and_group_cannot_create_attachments(self):
         from demo_superagent1.object_tagging import gate_objects

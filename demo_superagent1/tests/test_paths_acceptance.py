@@ -6,11 +6,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from demo_superagent1.db import Database
-from demo_superagent1.flow.intake import ingest_message
-from demo_superagent1.flow.review import review_batch
 from demo_superagent1.durable_pipeline import enqueue, run_pipeline, sqlite_delivery
+from demo_superagent1.paths import load_paths
 from demo_superagent1.tests.paths_acceptance_fixture import (
-    PathsAcceptanceModel, approve_existing_path, article, existing, path, seed_object,
+    TypedPathsAcceptanceModel, approve_article, article, existing, path, seed_object,
 )
 
 
@@ -34,16 +33,22 @@ class ArticlePathsAcceptanceTests(unittest.TestCase):
         return {row['tag_name'] for row in self.db.all(
             'SELECT tag_name FROM message_tags WHERE message_id=?', (mid,))}
 
+    def run_article(self, message, model, *, path_count=1):
+        enqueue(self.db, message)
+        report = run_pipeline(self.db, model, lambda payload: sqlite_delivery(self.sink, payload),
+                              taggers=1, reviewers=1, poll_interval=.001)
+        typed = [tuple(row) for row in self.db.all(
+            'SELECT ticket_type,state,result_json FROM dual_tickets WHERE message_id=?', (message['id'],))]
+        self.assertEqual(report['delivered'], 1, (report, typed))
+        self.assertEqual([(kind, state) for kind, state, _ in typed], [('TAGGER_AW', 'COMMITTED')] * path_count)
+        self.assertEqual(self.db.one('SELECT count(*) FROM tickets')[0], 0)
+        self.assertEqual(len(model.article_reviews), path_count)
+
     def test_complete_known_root_path_attaches_every_explicit_level(self):
         names = ('Semiconductors', 'NVIDIA', 'NVIDIA architecture', 'Hopper')
-        model = PathsAcceptanceModel({'full': [self.known_path(*names)]})
-        enqueue(self.db, article('full', *names))
-        report = run_pipeline(self.db, model, lambda payload: sqlite_delivery(self.sink, payload),
-                              poll_interval=.01)
-        self.assertEqual(report['delivered'], 1, report)
-        self.assertEqual(self.direct_names('full'), set(names), report)
-        self.assertEqual(self.db.one('SELECT count(*) FROM tickets')[0], 0)
-        from demo_superagent1.paths import load_paths
+        model = TypedPathsAcceptanceModel({'full': [self.known_path(*names)]})
+        self.run_article(article('full', *names), model)
+        self.assertEqual(self.direct_names('full'), set(names))
         saved, = load_paths(self.db, 'full')
         self.assertEqual([node['object_id'] for node in saved['nodes']],
                          [self.ids[name] for name in names])
@@ -51,38 +56,23 @@ class ArticlePathsAcceptanceTests(unittest.TestCase):
 
     def test_cross_level_article_path_goes_through_worker_without_adding_catalog_middle_node(self):
         names = ('Semiconductors', 'Hopper')
-        model = PathsAcceptanceModel(
-            {'cross-level': [self.known_path(*names)]},
-            review=lambda ticket, evidence, index: approve_existing_path(ticket, evidence, index),
-        )
-        outcome = ingest_message(self.db, article('cross-level', *names), model)
-        self.assertEqual(outcome['status'], 'waiting_review', outcome)
-        self.assertEqual(self.direct_names('cross-level'), set())
-        self.assertEqual(self.db.one('SELECT count(*) FROM object_edges')[0], 3)
+        def review_before_commit(ticket, message, context):
+            with Database.review_reader(self.db.path) as reader:
+                self.assertFalse(reader.all('SELECT tag_name FROM message_tags WHERE message_id=?', (message['id'],)))
+                self.assertEqual(reader.one('SELECT count(*) FROM object_edges')[0], 3)
+            return approve_article(message)
+        model = TypedPathsAcceptanceModel({'cross-level': [self.known_path(*names)]}, aw=review_before_commit)
+        self.run_article(article('cross-level', *names), model)
 
-        reviewed, = review_batch(self.db, model, concurrency=1)
-
-        self.assertEqual(reviewed['action'], 'merge')
         self.assertEqual(self.direct_names('cross-level'), set(names))
         self.assertEqual(self.db.one('SELECT count(*) FROM object_edges')[0], 3)
-        from demo_superagent1.paths import load_paths
         saved, = load_paths(self.db, 'cross-level')
         self.assertEqual([node['name'] for node in saved['nodes']], list(names))
 
     def test_non_root_singleton_path_goes_through_worker(self):
-        model = PathsAcceptanceModel(
-            {'singleton': [self.known_path('Hopper')]},
-            review=lambda ticket, evidence, index: approve_existing_path(ticket, evidence, index),
-        )
-
-        outcome = ingest_message(self.db, article('singleton', 'Hopper'), model)
-
-        self.assertEqual(outcome['status'], 'waiting_review', outcome)
-        reviewed, = review_batch(self.db, model, concurrency=1)
-        self.assertEqual(reviewed['action'], 'merge')
+        model = TypedPathsAcceptanceModel({'singleton': [self.known_path('Hopper')]})
+        self.run_article(article('singleton', 'Hopper'), model)
         self.assertEqual(self.direct_names('singleton'), {'Hopper'})
-        self.assertEqual(len(model.reviews), 1)
-        from demo_superagent1.paths import load_paths
         saved, = load_paths(self.db, 'singleton')
         self.assertEqual([node['name'] for node in saved['nodes']], ['Hopper'])
 
@@ -90,22 +80,21 @@ class ArticlePathsAcceptanceTests(unittest.TestCase):
         names = ('Semiconductors', 'NVIDIA', 'Hopper')
         quote = 'NVIDIA appears only in the source credit.'
 
-        def review(ticket, evidence, index):
-            decision = approve_existing_path(ticket, evidence, index, actions={1: 'reject'})
-            decision['path_review'][1].update(source=evidence[0]['message_id'], quote=quote,
-                                              reason='NVIDIA is credited as source, not discussed as a subject.')
+        def review(ticket, message, context):
+            decision = approve_article(message)
+            decision['path_review'] = [{
+                'path_id': ticket.path_id, 'position': 1, 'action': 'reject',
+                'source': message['id'], 'quote': quote,
+                'reason': 'NVIDIA is credited as source, not discussed as a subject.',
+            }]
             return decision
 
-        model = PathsAcceptanceModel({'partial-rejection': [self.known_path(*names)]}, review=review)
+        model = TypedPathsAcceptanceModel({'partial-rejection': [self.known_path(*names)]}, aw=review)
         message = article('partial-rejection', *names)
         message['body'] += ' ' + quote
-        outcome = ingest_message(self.db, message, model)
-        self.assertEqual(outcome['status'], 'waiting_review', outcome)
-
-        review_batch(self.db, model, concurrency=1)
+        self.run_article(message, model)
 
         self.assertEqual(self.direct_names('partial-rejection'), {'Semiconductors', 'Hopper'})
-        from demo_superagent1.paths import load_paths
         saved, = load_paths(self.db, 'partial-rejection')
         self.assertEqual([node['name'] for node in saved['nodes']], ['Semiconductors', 'Hopper'])
         self.assertEqual(self.db.one('SELECT count(*) FROM object_edges')[0], 3)
@@ -121,12 +110,9 @@ class ArticlePathsAcceptanceTests(unittest.TestCase):
             apply_placement(conn, self.ids['Hopper'], {'parent_ids': [*parents, cooling]}, 'fixture')
         first = self.known_path('Semiconductors', 'NVIDIA', 'NVIDIA architecture', 'Hopper')
         second = path(existing(cooling, 'Cooling'), existing(self.ids['Hopper'], 'Hopper'))
-        model = PathsAcceptanceModel({'multi': [first, second]})
-
-        outcome = ingest_message(self.db, article('multi', 'Semiconductors', 'NVIDIA',
-                                                   'NVIDIA architecture', 'Cooling', 'Hopper'), model)
-
-        self.assertEqual(outcome['status'], 'tagged', outcome)
+        model = TypedPathsAcceptanceModel({'multi': [first, second]})
+        self.run_article(article('multi', 'Semiconductors', 'NVIDIA', 'NVIDIA architecture', 'Cooling', 'Hopper'),
+                         model, path_count=2)
         self.assertEqual([row['id'] for row in query_path_messages(
             self.db, [self.ids['Semiconductors'], self.ids['NVIDIA']])], ['multi'])
         self.assertEqual([row['id'] for row in query_path_messages(

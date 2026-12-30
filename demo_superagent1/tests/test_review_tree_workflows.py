@@ -40,7 +40,7 @@ class ReviewTreeWorkflows(TreeCase):
             self.assertIsNone(prepared.snapshot.detail['group_id'])
             route = ModelResult({'action': 'group', 'ticket_id': first['id']}, 'fake', 'fixture', '', 0)
             with patch.object(ModelAdapter, 'plan_proposal', return_value=route):
-                second = self.propose('rack', 'Rack manifold', 'Liquid Cooling')
+                second = self.route_proposal('rack', 'Rack manifold', 'Liquid Cooling', model)
             self.assertIsNotNone(second['group_id'])
             result = reviewer.commit(claim, prepared)
             self.assertEqual((result['conflicts'], result['re_reviews']), (0, 0))

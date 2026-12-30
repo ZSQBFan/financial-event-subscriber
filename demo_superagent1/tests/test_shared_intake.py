@@ -17,12 +17,11 @@ class SharedIntakeTests(unittest.TestCase):
         from demo_superagent1.flow.intake import prepare_tagger
 
         model = ModelAdapter('live')
-        with patch.object(model, 'tag', return_value=result(error='transport unavailable')), \
-                patch.object(model, 'reconsider_empty_tag') as reconsider:
+        with patch.object(model, 'tag', return_value=result(error='transport unavailable')) as tag:
             work = prepare_tagger(model, {'id': 'failed', 'title': 'Copper'}, [])
         self.assertEqual(len(work.attempts), 1)
         self.assertEqual(work.attempts[0][2], ['transport unavailable'])
-        reconsider.assert_not_called()
+        tag.assert_called_once()
 
     def test_malformed_response_enters_shared_regenerate_request_with_original_error(self):
         malformed = result(None, error='invalid model JSON: fixture parse error')

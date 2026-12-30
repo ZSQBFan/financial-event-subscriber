@@ -3,6 +3,7 @@
 - 日常开发从 [项目 README](../README.md) 和 [SA1 运行说明](sa1.md) 开始。
 - SA1 工单链与完成即提交调度见 [需求文档](sa1-router-chain-ready.md)、[独立验收报告](sa1-router-chain-acceptance.md) 和 [官方 Flash 首轮对照回测](sa1-router-chain-flash-comparison.md)。
 - 扩大样本的官方 Flash 观察见 [20 条真实消息对照](sa1-router-chain-flash-comparison-20.md)，包括效率、用量与铜产量标签过宽复用的样本复核。
+- CW 同文章顺序、恢复屏障、按需工具与有限真实回放结果见 [文章级串行调度验收](sa1-cw-serial-acceptance.md)。
 - 第一版消息树的设计讨论、订阅生命周期和 MVP 参考，见 [归档的设计讨论记录](archive/message-tree/design-discussion.md)。
 - 消息树的当前入口、新订阅发现（discovery）→ 已有订阅匹配（matching）两阶段、完成即提交和历史补匹配边界见 [运行说明](message-tree-mvp.md)，五类动作、候选吸收、仅引文证据、模型配置与增量续审见 [模型说明](message-tree-model.md)，持久化和 Python 接口见 [契约](message-tree-contracts.md)。
 - 消息树样例的来源与隔离规则见 [夹具说明](message-tree-fixtures.md)，历史 MVP 验收结果见 [归档的初版验收报告](archive/message-tree/acceptance-2026-12-14.md)。
@@ -35,6 +36,17 @@ python3 -B -m unittest discover -s tests
 | [test_object_pipeline.py](../demo_superagent1/tests/test_object_pipeline.py) | 验证目录工具、原文查询、证据校验、审核及目录重组 |
 | [test_object_store.py](../demo_superagent1/tests/test_object_store.py) | 验证对象关系、存储和查询 |
 | [test_durable_pipeline.py](../demo_superagent1/tests/test_durable_pipeline.py) | 验证纯对象调度、并发到达、故障恢复及交接幂等 |
+| [test_dual_pipeline_integration.py](../demo_superagent1/tests/test_dual_pipeline_integration.py)、[test_dual_batch_barrier.py](../demo_superagent1/tests/test_dual_batch_barrier.py) | 验证 typed AW/CW 从Tagger入队到最终交付、legacy混合路由、重启及batch_ordered屏障 |
+| [test_dual_worker_contract.py](../demo_superagent1/tests/test_dual_worker_contract.py)、[test_dual_final_gate.py](../demo_superagent1/tests/test_dual_final_gate.py) | 验证AW/CW字段隔离、逐字证据、范围/别名/目录冲突与reject零副作用原子提交 |
+| [test_dual_intake.py](../demo_superagent1/tests/test_dual_intake.py)、[test_dual_model_roles.py](../demo_superagent1/tests/test_dual_model_roles.py) | 验证Tagger路径到typed票据映射、AW/CW提示词/输出隔离与CW完整目录上下文 |
+| [test_dual_aw_validation_repair.py](../demo_superagent1/tests/test_dual_aw_validation_repair.py) | 验证AW临时对象正式ID映射、结构反馈续聊上限及传输错误不重试 |
+| [test_dual_aw_binding.py](../demo_superagent1/tests/test_dual_aw_binding.py)、[test_dual_aw_limits.py](../demo_superagent1/tests/test_dual_aw_limits.py) | 验证CW临时创建与文章路径绑定、合法前缀位置、重复请求终止、重启调用预算 |
+| [test_dual_cw_review.py](../demo_superagent1/tests/test_dual_cw_review.py) | 验证CW快照校验、目录输出结构修订、工具审计与禁止无证据外引 |
+| [test_dual_handoff.py](../demo_superagent1/tests/test_dual_handoff.py)、[test_review_dual_entry.py](../demo_superagent1/tests/test_review_dual_entry.py) | 验证typed终态阻塞、legacy/typed混合交接及ReviewCoordinator单事务入口 |
+| [test_cw_routing.py](../demo_superagent1/tests/test_cw_routing.py)、[test_dual_cw_tools.py](../demo_superagent1/tests/test_dual_cw_tools.py) | 验证CW必经语义路由、候选role过滤、读取权限、关联链与目录快照校验 |
+| [test_dual_scheduler.py](../demo_superagent1/tests/test_dual_scheduler.py)、[test_dual_stale_rereview.py](../demo_superagent1/tests/test_dual_stale_rereview.py) | 验证typed持久队列、全局模型槽、目录锁、依赖恢复、显式重试和有界stale re-review |
+| [test_cw_article_serial.py](../demo_superagent1/tests/test_cw_article_serial.py) | 验证同文章路径串行、跨文章并行、终态屏障释放、恢复 owner 优先，以及 ready/batch 首次审核读取前序正式目录与来源 |
+| [test_typed_route_recovery.py](../demo_superagent1/tests/test_typed_route_recovery.py)、[test_config_dual_concurrency.py](../demo_superagent1/tests/test_config_dual_concurrency.py) | 验证重启后typed路由不产生ghost ticket，以及共享模型并发上限和显式CLI覆盖优先级 |
 | [test_review_tree_changes.py](../demo_superagent1/tests/test_review_tree_changes.py) | [预置多层目录](../demo_superagent1/testdata/review_trees/README.md)的离线回归与分树验收，核对定义、别名、同名、多父、兄弟与迁移冲突 |
 | [test_review_tree_workflows.py](../demo_superagent1/tests/test_review_tree_workflows.py) | 离线验证在审工单成组、驳回后跨树复用和交付 |
 | [test_review_scope.py](../demo_superagent1/tests/test_review_scope.py) | 验证 Worker 默认视图、跨树查询命中和查空、快照依赖与恢复 |

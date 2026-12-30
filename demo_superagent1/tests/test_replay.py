@@ -11,7 +11,13 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from demo_superagent1.tests.citation_fixture import fixture_citation
+from demo_superagent1.db import Database
+from demo_superagent1.durable_pipeline import enqueue, run_pipeline, sqlite_delivery
+from demo_superagent1.model import ModelAdapter, ModelResult
+from demo_superagent1.paths import load_paths
+from demo_superagent1.tests.paths_acceptance_fixture import approve_article, article, existing, path, seed_object
+from demo_superagent1.tests.test_chain_acceptance import ConfirmingModel, result
+from demo_superagent1.tests.test_inspection_pipeline import chat_reply, chat_tool, create_catalog_object
 from scripts.sa1_replay import main
 
 
@@ -143,18 +149,35 @@ class ReplayTests(unittest.TestCase):
         catalogue = self.directory / 'catalogue.json'
         catalogue.write_text(json.dumps([{'name': 'Metals', 'scope': 'Metals'},
                                          {'name': 'Copper', 'scope': 'Copper', 'parents': ['Metals']}]))
-        result = self.cli('replay', '--manifest', str(self.manifest), '--batch-size', '2',
-                          '--catalogue', str(catalogue), '--output', str(self.output))
-        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        argv = ['sa1_replay', 'replay', '--messages', str(self.messages), '--manifest', str(self.manifest),
+                '--batch-size', '2', '--catalogue', str(catalogue), '--output', str(self.output)]
+
+        def review_article(model, ticket, message, context, previous_result=None):
+            # A deterministic fake Tagger finds Copper; explicitly stub the
+            # new AW applicability judgment, leaving intake/commit/delivery real.
+            self.assertEqual(ticket.message_id, message['id'])
+            self.assertEqual(context['path']['nodes'][0]['quote'], 'Copper')
+            return ModelResult(approve_article(message), 'fake', model.model, 'replay AW fixture', 0)
+
+        with patch.dict(os.environ, self.env(), clear=True), patch.object(sys, 'argv', argv), \
+                patch.object(ModelAdapter, 'review_aw', autospec=True, side_effect=review_article) as aw, \
+                redirect_stdout(StringIO()):
+            self.assertEqual(main(), 0)
+            self.assertEqual(aw.call_count, len(self.rows))
         summary = json.loads((self.output / 'run-manifest.json').read_text())
         self.assertEqual(summary['taxonomy'], 'hierarchical')
         self.assertEqual((summary['taggers'], summary['reviewers']), (4, 4))
         self.assertEqual(summary['batch_sizes'], [2, 1])
         self.assertEqual(summary['formally_tagged'], len(self.rows))
+        self.assertEqual((summary['tag_path_count'], summary['multi_node_tag_path_count']), (len(self.rows), 0))
         self.assertEqual(summary['input_sha256'], hashlib.sha256(self.messages.read_bytes()).hexdigest())
         normalized = [json.loads(line) for line in (self.output / 'messages.jsonl').read_text().splitlines()]
         self.assertEqual([r['id'] for r in normalized], [r['message_id'] for r in self.rows])
         self.assertNotIn('expected_concept', normalized[0])
+        with closing(sqlite3.connect(self.output / 'sa1.sqlite')) as db:
+            self.assertEqual(db.execute('SELECT ticket_type,state FROM dual_tickets').fetchall(),
+                             [('TAGGER_AW', 'COMMITTED')] * len(self.rows))
+            self.assertEqual(db.execute('SELECT count(*) FROM tickets').fetchone()[0], 0)
         with closing(sqlite3.connect(self.output / 'sink.sqlite')) as db:
             self.assertEqual(db.execute('SELECT count(*) FROM consumed_handoffs').fetchone()[0], len(self.rows))
 
@@ -180,6 +203,52 @@ class ReplayTests(unittest.TestCase):
         with closing(sqlite3.connect(self.output / 'sa1.sqlite')) as db:
             self.assertEqual(db.execute('SELECT id FROM messages ORDER BY id').fetchall(),
                              [('earlier',), ('later',)])
+
+    def test_pipeline_retry_failed_resumes_only_failed_typed_work_and_delivers_once(self):
+        source, sink = self.directory / 'retry.sqlite', self.directory / 'retry-sink.sqlite'
+        with closing(Database(source)) as db:
+            chip, rack, power = [seed_object(db, name) for name in ('Chip', 'Rack', 'Power')]
+            attempts, deliveries = [], []
+
+            def router(request, message, routing, tool):
+                attempts.append((message['id'], request['quote']))
+                return result(error='one-shot CW Router failure') if len(attempts) == 1 else result({'action': 'new'})
+
+            def deliver(payload):
+                deliveries.append(payload['message_id'])
+                return sqlite_delivery(sink, payload)
+
+            model = ConfirmingModel({'P': [path(existing(chip, 'Chip')), path(existing(rack, 'Rack'))],
+                                     'Q': [path(existing(power, 'Power'))]},
+                                    needs_child=lambda mid, quote: quote == 'Rack', router=router)
+            for message in (article('P', 'Chip', 'Rack'), article('Q', 'Power')):
+                enqueue(db, message)
+            before = run_pipeline(db, model, deliver, poll_interval=.001)
+            self.assertEqual((before['dual_ticket_failed_rows'], before['delivered']), (2, 1), before)
+            self.assertEqual(deliveries, ['Q'])
+            self.assertEqual(attempts, [('P', 'Rack')])
+            chip_path, = load_paths(db, 'P')
+            self.assertEqual(chip_path['nodes'][0]['object_id'], chip)
+            child = db.one("SELECT ticket_id,state FROM dual_tickets WHERE worker_role='CW'")
+            self.assertEqual(child['state'], 'FAILED')
+
+            with patch.object(model, 'tag', wraps=model.tag) as tagger, \
+                    patch.object(model, 'review_aw', wraps=model.review_aw) as article_worker:
+                retry = run_pipeline(db, model, deliver, poll_interval=.001, retry_failed=True)
+                tagger.assert_not_called()
+            self.assertEqual(attempts, [('P', 'Rack'), ('P', 'Rack')], retry)
+            self.assertEqual((retry['dual_ticket_failed_rows'], retry['delivered']), (0, 1), retry)
+            self.assertEqual({(call.args[0].message_id, call.args[2]['path']['nodes'][-1]['quote'])
+                              for call in article_worker.call_args_list}, {('P', 'Rack')})
+            self.assertEqual(deliveries, ['Q', 'P'])
+            self.assertEqual(tuple(db.one("SELECT ticket_id,state FROM dual_tickets WHERE worker_role='CW'")),
+                             (child['ticket_id'], 'PROVISIONAL_SNAPSHOT'))
+            saved = load_paths(db, 'P')
+            self.assertIn(chip_path, saved)
+            self.assertCountEqual([node['object_id'] for row in saved for node in row['nodes']], [chip, rack])
+            self.assertEqual(run_pipeline(db, model, deliver, poll_interval=.001, retry_failed=True)['delivery_attempts'], 0)
+            with closing(sqlite3.connect(sink)) as consumer:
+                self.assertEqual(consumer.execute('SELECT count(*) FROM consumed_handoffs').fetchone()[0], 2)
 
     def test_inspect_limit_above_pack_size_keeps_all_messages(self):
         result = self.cli('inspect', '--batch-size', '2', '--limit', '100')
@@ -227,51 +296,66 @@ class ReplayTests(unittest.TestCase):
                 '--output', str(self.output), '--limit', '1', '--tagger-api', 'anthropic-messages',
                 '--router-api', 'openai-chat', '--router-max-output-tokens', '1024',
                 '--router-chat-output-token-field', 'max_tokens', '--worker-model', 'haiku']
-        citation = fixture_citation('copper', 'Copper is a metal.')
         replies = iter((
-            ('messages', 'haiku', 'low', {'tags': [], 'proposals': [
-                {'name': 'Copper', 'quote': 'Copper', 'scope_hint': 'Copper metal'}]}),
-            ('chat/completions', 'flash', 'low', {'action': 'inspect_detail'}),
-            ('chat/completions', 'flash', 'low', {'action': 'new'}),
-            ('responses', 'haiku', 'high', None),
-            ('responses', 'haiku', 'high', {
-                'decision': 'approve', 'aliases': [], 'one_liner': 'The metal copper',
-                'scope_hint': 'Copper metal', 'research_body': 'Copper is a metal.', 'citations': [],
-                'external_citations': [citation]}),
-            ('responses', 'haiku', 'high', {'patches': [{'path': '/kind', 'value': 'object'}]}),
+            ('messages', 'haiku', 'low', 'tagger'),
+            ('chat/completions', 'flash', 'low', 'cw_search'),
+            ('chat/completions', 'flash', 'low', 'cw_route'),
+            ('responses', 'haiku', 'high', 'cw_evidence'),
+            ('responses', 'haiku', 'high', 'cw_worker'),
+            ('responses', 'haiku', 'high', 'aw_worker'),
         ))
 
         def respond(url, key, body, *, headers=None):
-            endpoint, model, effort, payload = next(replies)
+            endpoint, model, effort, step = next(replies)
             self.assertEqual(url, env['LLM_BASE_URL'] + '/' + endpoint)
             self.assertEqual(body['model'], model)
-            text = json.dumps(payload)
             if endpoint == 'messages':
                 self.assertEqual(key, 'haiku-key')
                 self.assertEqual(headers['x-api-key'], 'haiku-key')
                 self.assertEqual(body['output_config']['effort'], effort)
                 self.assertEqual(body['max_tokens'], 128000)
+                text = json.dumps({'paths': [{'why': 'The source discusses copper.', 'nodes': [
+                    {'name': 'Copper', 'quote': 'Copper', 'scope_hint': 'Copper metal'}]}]})
                 return {'stop_reason': 'end_turn', 'content': [{'type': 'text', 'text': text}]}, None, None
             self.assertEqual(key, env['LLM_API_KEY'])
             if endpoint == 'responses':
                 self.assertEqual(body['reasoning']['effort'], effort)
                 self.assertEqual(body['max_output_tokens'], 2048)
-                if payload is None:
-                    return {'output': [{'type': 'function_call', 'call_id': 'fetched', 'name': 'web_fetch',
-                                        'arguments': json.dumps({'url': citation['source_url']})}]}, None, None
-                return {'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': text}]}]}, None, None
+                user = next(row['content'] for row in body['input'] if row.get('role') == 'user')
+                context = json.loads(user.split('\n', 1)[1])
+                tool_names = {tool['name'] for tool in body.get('tools', [])}
+                if step == 'cw_evidence':
+                    self.assertEqual(context['ticket']['worker_role'], 'CW')
+                    self.assertIn('get_cw_ticket_evidence', tool_names)
+                    self.assertNotIn('web_fetch', tool_names)
+                    return {'output': [{'type': 'function_call', 'call_id': 'evidence',
+                                        'name': 'get_cw_ticket_evidence', 'arguments': json.dumps({
+                                            'ticket_id': context['ticket']['ticket_id']})}]}, None, None
+                if step == 'cw_worker':
+                    evidence, = (json.loads(row['output']) for row in body['input']
+                                 if row.get('type') == 'function_call_output')
+                    self.assertEqual((evidence['message']['id'], evidence['quote']), ('later', 'Copper'))
+                    self.assertEqual(evidence['path_id'], context['ticket']['path_id'])
+                    payload = create_catalog_object(context['request'])
+                else:
+                    self.assertEqual(context['ticket']['worker_role'], 'AW')
+                    self.assertEqual(tool_names, set())
+                    payload = approve_article(context['message'])
+                return {'output': [{'type': 'message', 'content': [
+                    {'type': 'output_text', 'text': json.dumps(payload)}]}]}, None, None
             self.assertEqual(body['reasoning_effort'], effort)
             self.assertEqual(body['max_tokens'], 1024)
             self.assertNotIn('max_completion_tokens', body)
-            return {'choices': [{'message': {'content': text}}]}, None, None
+            if step == 'cw_search':
+                return chat_tool('search_cw_tickets', {'queries': ['Copper']})
+            searched, = (json.loads(row['content']) for row in body['messages'] if row.get('role') == 'tool')
+            self.assertEqual(searched, {'matches': {'Copper': []}})
+            return chat_reply({'action': 'new'})
 
         with patch.dict(os.environ, env, clear=True), patch('sys.argv', argv), redirect_stdout(StringIO()), \
                 patch('urllib.request.urlopen', return_value=StringIO('{"max_tokens": 128000}')) as metadata, \
-                patch('demo_superagent1.tools.deepseek_fetch', return_value={'content': citation['quote']}) as fetch, \
                 patch('demo_superagent1.model.ModelAdapter._request_once', side_effect=respond) as request:
             self.assertEqual(main(), 0)
-        fetch.assert_called_once()
-        self.assertEqual(fetch.call_args.args[0], citation['source_url'])
         metadata.assert_called_once()
         get = metadata.call_args.args[0]
         self.assertEqual(get.full_url, 'https://model.example.test/v1/models/haiku')
@@ -281,6 +365,7 @@ class ReplayTests(unittest.TestCase):
         report = json.loads(report_text)
         self.assertIsNone(report['model'])
         self.assertEqual(report['formally_tagged'], 1)
+        self.assertEqual(report['tag_path_count'], 1)
         self.assertNotIn('fixture-key', report_text)
         self.assertNotIn('haiku-key', report_text)
         self.assertEqual(report['stage_models'], {
@@ -293,15 +378,18 @@ class ReplayTests(unittest.TestCase):
                        'max_output_tokens': 2048, 'max_output_tokens_source': 'configured'},
         })
         with closing(sqlite3.connect(self.output / 'sa1.sqlite')) as db:
-            rows = db.execute('SELECT model, params_json FROM model_runs ORDER BY created_at').fetchall()
-            self.assertEqual(db.execute('SELECT verified FROM external_citations').fetchone()[0], 1)
+            rows = db.execute('SELECT model, params_json, role FROM model_runs ORDER BY rowid').fetchall()
+            self.assertEqual([role.split(':')[0] for _, _, role in rows],
+                             ['superagent-1', 'cw-research-route', 'dual-cw-worker', 'dual-aw'])
+            self.assertEqual(db.execute('SELECT count(*) FROM tickets').fetchone()[0], 0)
+            audit = db.execute("SELECT output_json FROM query_audit WHERE operation='get_cw_ticket_evidence'").fetchone()
+            self.assertEqual(json.loads(audit[0])['quote'], 'Copper')
         params = [json.loads(row[1]) for row in rows]
         self.assertEqual([(row[0], p['api'], p['reasoning_effort']) for row, p in zip(rows, params)],
                          [('haiku', 'anthropic-messages', 'low'), ('flash', 'openai-chat', 'low'),
-                          ('flash', 'openai-chat', 'low'), ('haiku', 'openai-responses', 'high'),
-                          ('haiku', 'openai-responses', 'high')])
+                          ('haiku', 'openai-responses', 'high'), ('haiku', 'openai-responses', 'high')])
         self.assertEqual([(p['output_token_field'], p['max_output_tokens']) for p in params],
-                         [('max_tokens', 128000), ('max_tokens', 1024), ('max_tokens', 1024),
+                         [('max_tokens', 128000), ('max_tokens', 1024),
                           ('max_output_tokens', 2048), ('max_output_tokens', 2048)])
 
     def test_replay_rejects_existing_output(self):

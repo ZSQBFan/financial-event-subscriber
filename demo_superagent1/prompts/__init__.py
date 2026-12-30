@@ -1,7 +1,7 @@
 """Load editable prompt text and compose shared templates for SA1."""
 from pathlib import Path
 
-PROMPT_VERSION = 'tagging-paths-20261221-semantic-v7'
+PROMPT_VERSION = 'tagging-paths-20261228-single-verdict-v8'
 _PROMPT_DIR = Path(__file__).parent
 
 
@@ -16,6 +16,14 @@ def worker_prompt(ticket, *, include_output=True):
     rules = load_prompt('worker-review-rules')
     output = load_prompt('worker-review-output') if include_output else ''
     return '\n'.join(part for part in (intro, rules, output) if part) + ('' if is_object else '\n')
+
+
+def aw_prompt():
+    return load_prompt('aw-prompt')
+
+
+def cw_prompt():
+    return load_prompt('cw-prompt')
 
 
 def repair_prompt(*, draft):

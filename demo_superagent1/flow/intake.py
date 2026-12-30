@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
@@ -23,6 +24,7 @@ from .model_wait import TaggerCall, run_inline
 from .routing import RouteError, _model_call, _route_proposal
 from .tickets import _proposal_key, _routed_evidence
 from .tagger_scope import build_scope, can_reuse
+from .validation import ValidationIssues
 
 
 @dataclass
@@ -33,20 +35,8 @@ class TaggerWork:
 
 
 def _tagger_attempts(model, message, index):
-    repairs = 0
     original = model.tag(message, index)
-    for result, gated, warnings, repair in _validate_tagger_attempts(model, message, index, original, REPAIR_LIMIT):
-        yield result, gated, warnings, repair
-        repairs += repair is not None
-    if (model.mode == 'live' and gated is not None and not gated.get('tags') and not gated.get('proposals')
-            and not gated.get('paths')
-            and not warnings and not result.error):
-        reconsidered = model.reconsider_empty_tag(message, index)
-        attempts = _validate_tagger_attempts(model, message, index, reconsidered, REPAIR_LIMIT - repairs)
-        for i, (result, gated, warnings, repair) in enumerate(attempts):
-            if i == 0:
-                repair = {'mode': 'reconsider_empty', 'reason': 'valid_empty_tags_and_proposals'}
-            yield result, gated, warnings, repair
+    yield from _validate_tagger_attempts(model, message, index, original, REPAIR_LIMIT)
 
 
 def _validate_tagger_attempts(model, message, index, original, budget):
@@ -65,7 +55,7 @@ def _validate_tagger_attempts(model, message, index, original, budget):
             return
         if step.status == 'validate':
             draft = step.draft
-            violations = {}
+            violations = ValidationIssues()
             issues = {}
             checked_ids = visible_ids if original.mode == 'live' and (attempt or original.requests is not None) else None
             gated, warnings = gate_objects(message, draft, index, feedback=violations, visible_ids=checked_ids,
@@ -191,7 +181,64 @@ def ingest_message(db: Database, message: dict[str, Any], model: ModelAdapter, *
     return run_inline(intake_steps(db, message, model, prepared=prepared))
 
 
-def intake_steps(db, message, model, *, prepared=None, tagger_only=False):
+def _enqueue_typed_paths(db, message, gated, store, conn):
+    from .dual_final_gate import dual_catalog_fingerprint
+    from .dual_intake import build_typed_path_work
+    from .dual_worker import catalog_request_fingerprint
+
+    catalog_fingerprint = dual_catalog_fingerprint(db)
+    snapshot_id = stable_id('catalog-snapshot', message['id'], catalog_fingerprint)
+    isolated = db.one("SELECT 1 FROM query_audit WHERE message_id=? AND operation='tagger_path_isolation' LIMIT 1",
+                      (message['id'],))
+    mapped = build_typed_path_work(message, gated, load_object_index(db), snapshot_id, catalog_fingerprint,
+                                  completeness_review=isolated is None)
+    paths = mapped['paths']
+    path_rows = [row['path'] for row in paths]
+    typed_paths = []
+    typed_object_ids = set()
+    for row in paths:
+        path = row['path']
+        typed_object_ids.update(node['object_id'] for node in path['nodes'] if node.get('object_id'))
+        evidence = {'message_id': message['id'], 'message': deepcopy(message),
+                    'quote': path['nodes'][-1]['quote'], 'candidate': {'path': deepcopy(path)}}
+        article_context = {'path': deepcopy(path),
+                           'sibling_paths': [deepcopy(other) for other in path_rows
+                                             if other['path_id'] != path['path_id']]}
+        checkpoint = {'path': deepcopy(path), 'article_context': article_context, 'evidence': [evidence]}
+        children = [(child['context'], child['request'], child['request_fingerprint'])
+                    for child in row['cw']]
+        if children:
+            aw, _ = store.enqueue_catalog_batch(row['aw'], children, continuation=checkpoint, conn=conn)
+        else:
+            aw = store.enqueue(row['aw'], request=checkpoint, conn=conn)
+        typed_paths.append({'path_id': path['path_id'], 'ticket_id': aw['ticket_id']})
+    gated['typed_paths'] = typed_paths
+    gated['typed_path_object_ids'] = sorted(typed_object_ids)
+    gated['legacy_proposal_keys'] = [list(_proposal_key(row)) for row in mapped['legacy_items']]
+
+
+def legacy_proposals(gated):
+    keys = gated.get('legacy_proposal_keys')
+    if keys is None:
+        return list(gated.get('proposals', []))
+    selected = {tuple(row) for row in keys if isinstance(row, list)}
+    return [row for row in gated.get('proposals', []) if _proposal_key(row) in selected]
+
+
+def route_result(gated):
+    proposals = legacy_proposals(gated)
+    return {'proposal_count': len(proposals),
+            'typed_paths': deepcopy(gated.get('typed_paths', [])),
+            'legacy_proposal_keys': [list(_proposal_key(row)) for row in proposals]}
+
+
+def _has_typed_object_work(gated):
+    return (bool(gated.get('paths'))
+            or any(row.get('kind') == 'object' for row in gated.get('proposals', []))
+            or any(row.get('kind') == 'object' for row in gated.get('tags', [])))
+
+
+def intake_steps(db, message, model, *, prepared=None, tagger_only=False, dual_store=None):
     from ..output_repair import format_error as _format_error
 
     if hasattr(model, 'bind_audit'):
@@ -249,7 +296,12 @@ def intake_steps(db, message, model, *, prepared=None, tagger_only=False):
             set_stage(db, mid, 'tagger', 'failed', input_fingerprint=input_fp, result=gated or {}, error='; '.join(errors))
             archive_session(db, mid)
             return {'message_id':mid,'status':'needs_review','errors':errors}
+    if dual_store is None and _has_typed_object_work(gated):
+        raise ValueError('typed object work requires the persistent Pipeline dual store')
+
     with db.transaction(immediate=True) as conn:
+        if dual_store is not None and 'typed_paths' not in gated:
+            _enqueue_typed_paths(db, message, gated, dual_store, conn)
         set_stage(db, mid, 'tagger', 'completed', input_fingerprint=input_fp, result=gated, commit=False)
         set_stage(db, mid, 'manifest', 'completed', input_fingerprint=input_fp,
                   result={'manifest_ref': stable_id('manifest', mid),
@@ -257,9 +309,15 @@ def intake_steps(db, message, model, *, prepared=None, tagger_only=False):
         from ..paths import save_path
         path_object_ids = {node['object_id'] for path in gated.get('paths', [])
                            for node in path['nodes']}
+        typed_object_ids = set(gated.get('typed_path_object_ids', []))
+        typed_path_ids = {row['path_id'] for row in gated.get('typed_paths', [])}
         for path in gated.get('paths', []):
+            if dual_store is not None and path.get('path_id') in typed_path_ids:
+                continue
             save_path(conn, mid, path, source='superagent-1')
         for item in gated['tags']:
+            if dual_store is not None and item.get('object_id') in typed_object_ids:
+                continue
             if item['object_id'] in path_object_ids:
                 continue
             save_path(conn, mid, {
@@ -269,13 +327,13 @@ def intake_steps(db, message, model, *, prepared=None, tagger_only=False):
             }, source='superagent-1')
         if (stage_row(db, mid, 'route') or {}).get('status') != 'completed':
             set_stage(db, mid, 'route', 'pending', input_fingerprint=input_fp, commit=False)
-            if gated['proposals'] and tagger_only:
+            if legacy_proposals(gated) and tagger_only:
                 conn.execute('''INSERT INTO tagger_handoffs(message_id,status,created_at) VALUES(?,'pending',?)
                                 ON CONFLICT(message_id) DO UPDATE SET status='pending' ''', (mid, now()))
-                chains.register(conn, mid, gated['proposals'])
-    if tagger_only and gated['proposals']:
+                chains.register(conn, mid, legacy_proposals(gated))
+    if tagger_only and legacy_proposals(gated):
         return {'message_id': mid, 'status': 'routing_pending'}
-    return (yield from route_steps(db, message, model, gated=gated))
+    return (yield from route_steps(db, message, model, gated=gated, dual_store=dual_store))
 
 
 def finish_route_failure(db, mid, input_fp, item, kind, error, routed_count, *, inbox_sequence=None):
@@ -294,7 +352,7 @@ def finish_route_failure(db, mid, input_fp, item, kind, error, routed_count, *, 
             'stage': 'route', 'error': error, **details}
 
 
-def route_steps(db, message, model, *, gated=None):
+def route_steps(db, message, model, *, gated=None, dual_store=None):
     if hasattr(model, 'bind_audit'):
         model.bind_audit(db.path)
     mid = message['id']
@@ -304,7 +362,8 @@ def route_steps(db, message, model, *, gated=None):
     set_stage(db, mid, 'route', 'running', input_fingerprint=input_fp)
     # Evidence commits per proposal, so retries can resume after the last successful link.
     routed = {_proposal_key(row) for row in _routed_evidence(db, mid) if row['ticket_id'] is not None}
-    for item in gated['proposals']:
+    proposals = legacy_proposals(gated)
+    for item in proposals:
         key = _proposal_key(item)
         if key in routed:
             continue
@@ -319,7 +378,7 @@ def route_steps(db, message, model, *, gated=None):
         routed.add(key)
     with db.transaction(immediate=True) as conn:
         set_stage(db, mid, 'route', 'completed', input_fingerprint=input_fp,
-                  result={'proposal_count': len(gated['proposals'])}, commit=False)
+                  result=route_result(gated), commit=False)
         conn.execute("UPDATE tagger_handoffs SET status='completed' WHERE message_id=?", (mid,))
     handoff = finish_intake(db, mid, gated, input_fp)
     status = db.one('SELECT status FROM messages WHERE id=?',(mid,))['status']
@@ -327,7 +386,11 @@ def route_steps(db, message, model, *, gated=None):
             'proposals':gated['proposals'],'handoff':handoff}
 
 def finish_intake(db, mid, gated, input_fp):
-    if not gated['proposals'] and not stage_row(db, mid, 'worker'):
+    worker = stage_row(db, mid, 'worker')
+    if gated.get('typed_paths') and (not worker or worker['status'] != 'completed'):
+        set_stage(db, mid, 'worker', 'pending', input_fingerprint=input_fp,
+                  result={'typed_path_ticket_ids': [row['ticket_id'] for row in gated['typed_paths']]})
+    elif not gated['proposals'] and not worker:
         set_stage(db, mid, 'worker', 'completed', input_fingerprint=input_fp, result={'skipped': 'no proposals'})
     handoff = refresh_handoff(db, mid)
     archive_session(db, mid)

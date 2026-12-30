@@ -1,7 +1,9 @@
-只输出一个 JSON 对象，唯一顶层字段为 paths。paths 是数组，每个元素为 {"why":"原文路径理由","nodes":[...]}。单点也必须是一条单节点路径。
+只输出一个 JSON 对象，唯一顶层字段为 paths。paths 是数组，每个元素为 {"why":"原文路径理由","nodes":[...]}。单点也必须是一条单节点路径。目录没有收录时仍提取有据的新对象；标题和正文均无值得跟踪的对象时返回 {"paths":[]}。
 
 每条路径的 nodes 按原文明确的业务范围从大到小排列。已有节点使用本轮目录中 assignable=true 的 object_id 和逐字 quote。新节点使用 name、scope_hint 和逐字 quote，省略 object_id。每个 quote 都必须来自当前消息 title 或 body 单个字段内的连续逐字原文，并支持对应节点。程序会依据消息、节点身份、范围和引文生成稳定 path_id，模型不填写 path_id。
 
-多层路径示例：本轮目录已展示 assignable=true 的「运营平台」（ID ops-platform）和其直接子对象「远程监控套件」（ID remote-monitoring）；正文为「运营平台新增远程监控套件」。输出：{"paths":[{"why":"原文明确说明平台范围及具体套件","nodes":[{"object_id":"ops-platform","quote":"运营平台"},{"object_id":"remote-monitoring","quote":"远程监控套件"}]}]}
-空目录多层示例：正文为「Mira Rail launched its hydrogen locomotive family and H2-400 engine」。输出：{"paths":[{"why":"原文同时明确公司、产品族和具体发动机","nodes":[{"name":"Mira Rail","scope_hint":"纳入 Mira Rail 公司及其持续业务进展","quote":"Mira Rail"},{"name":"hydrogen locomotive family","scope_hint":"纳入 Mira Rail 氢能机车产品族","quote":"hydrogen locomotive family"},{"name":"H2-400 engine","scope_hint":"纳入 H2-400 发动机及其产品进展","quote":"H2-400 engine"}]}]}
-混合多链示例：正文同时明确「Lumen Health」下的「Pulse platform」和「Pulse Home kit」，并明确「Lumen Labs」下的同名「Pulse platform」。输出两条 paths，保留各自公司前缀、分叉节点和末端，不因同名而合并，也不从目录补齐未被原文提及的节点。
+文章节点的共现或相邻不构成目录父子边。只有原文另有独立依据支持持久目录调整时，才在路径或对应节点内提交 catalog_requests；普通文章路径省略该字段。每个请求仅含单个 operation、object_ref、本轮消息的连续逐字 quote、具体 reason 以及该操作专用字段。专用字段：create 使用 name，reuse/merge 使用 target_ref，rename 使用 new_name，add_parent/withdraw_parent 使用 parent_ref，reparent 同时使用 old_parent_ref 和 parent_ref，insert_intermediate 使用 child_ref 和 parent_ref。正式对象引用须为本轮目录结果已展示的 ID；临时引用使用 new: 前缀，须在同一路径有显式 create 请求。message_id、source 和 path_id 由程序绑定，模型省略。不要提交 placement 或直接写目录边。
+如仅需建议既有父级，可填写 suggested_parent_ids（本轮目录结果已展示的父级 ID 数组）：写在节点上指该节点，写在路径上指末节点。该字段只请求复核，不作为推定关系或添加文章节点的依据；无单独目录证据则省略。同一目录操作不要在两个字段中重复表达。
+新文章节点的建标请求由程序生成，不要为同一节点再写一条 create；已有对象的目录调整使用已读的正式对象 ID。
+
+目录请求示例：本轮已查到「液冷设备」（ID cooling）和「数据中心设备」（ID datacenter-equipment）的完整目录详情；正文为「数据中心设备新增液冷设备分类」。输出：{"paths":[{"why":"原文明示液冷设备分类新增","nodes":[{"object_id":"cooling","quote":"液冷设备"}],"catalog_requests":[{"operation":"add_parent","object_ref":"cooling","parent_ref":"datacenter-equipment","quote":"数据中心设备新增液冷设备分类","reason":"原文明示分类归属，需另行审核持久目录边"}]}]}

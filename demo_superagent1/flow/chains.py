@@ -52,14 +52,70 @@ def _resolve_inspections(conn):
         JOIN tickets a ON a.id=p.ticket_id JOIN tickets b ON b.id=p.inspected_ticket_id''')
 
 
+def _typed_message_ids(db):
+    """Return messages with durable typed-worker checkpoints, if present."""
+    if db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dual_tickets'") is None:
+        return set()
+    return {row['message_id'] for row in db.all(
+        """SELECT DISTINCT message_id FROM dual_tickets
+           WHERE ticket_type IN ('TAGGER_AW','TAGGER_CW','AW_CHILD_CW')""")}
+
+
+def _proposal_key(item):
+    path = item.get('path') or {}
+    return item.get('name'), item.get('kind'), item.get('quote'), \
+        path.get('path_id') or item.get('path_id')
+
+
+def _legacy_keys(value):
+    if not isinstance(value, list):
+        return None
+    keys = set()
+    for key in value:
+        if isinstance(key, (list, tuple)) and len(key) == 4:
+            keys.add(tuple(key))
+        else:
+            return None
+    return keys
+
+
+def _typed_recovery_proposals(db, mid, tagger_result, typed_messages):
+    """Keep legacy proposals while excluding typed object work on restart."""
+    proposals = tagger_result.get('proposals', [])
+    route = db.one("""SELECT status,result_json FROM stage_ledger
+                      WHERE message_id=? AND stage='route'""", (mid,))
+    route_result = None
+    if route and route['status'] == 'completed' and route['result_json']:
+        try:
+            decoded = json.loads(route['result_json'])
+        except (TypeError, json.JSONDecodeError):
+            decoded = None
+        if isinstance(decoded, dict) and 'typed_paths' in decoded:
+            route_result = decoded if isinstance(decoded['typed_paths'], list) else {}
+
+    typed = mid in typed_messages or 'typed_paths' in tagger_result or route_result is not None
+    if not typed:
+        return proposals
+
+    if route_result is not None:
+        keys = _legacy_keys(route_result.get('legacy_proposal_keys'))
+        if keys is not None:
+            return [item for item in proposals if _proposal_key(item) in keys]
+
+    return [item for item in proposals if item.get('kind') != 'object']
+
+
 def recover(db, retry_failed=False):
     with db.transaction(immediate=True) as conn:
+        typed_messages = _typed_message_ids(db)
         stages = db.all("""SELECT s.message_id,s.result_json FROM stage_ledger s
             LEFT JOIN tagger_handoffs h ON h.message_id=s.message_id
             WHERE s.stage='tagger' AND s.status='completed' AND s.result_json IS NOT NULL
             ORDER BY h.sequence,s.updated_at,s.message_id""")
         for stage in stages:
-            register(conn, stage['message_id'], json.loads(stage['result_json']).get('proposals', []))
+            result = json.loads(stage['result_json'])
+            register(conn, stage['message_id'],
+                     _typed_recovery_proposals(db, stage['message_id'], result, typed_messages))
         # Legacy routed evidence is authoritative even when Tagger checkpoints are absent.
         for row in db.all('''SELECT e.ticket_id,e.message_id,e.quote,e.why,p.id AS pid,p.raw_json,
                 p.proposed_name,p.kind,p.source,t.group_id FROM ticket_evidence e

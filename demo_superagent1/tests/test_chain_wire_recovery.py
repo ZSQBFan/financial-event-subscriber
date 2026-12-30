@@ -1,4 +1,4 @@
-"""Check the actual Chat request sequence and recovery after a detail read."""
+"""Typed Router transport, failure isolation and durable recovery checkpoints."""
 from contextlib import closing
 import json
 import os
@@ -10,13 +10,15 @@ from unittest.mock import patch
 
 from demo_superagent1.db import Database
 from demo_superagent1.durable_pipeline import enqueue, run_pipeline, sqlite_delivery
-from demo_superagent1.flow import chains
-from demo_superagent1.flow.routing import RouteError
-from demo_superagent1.model import ModelAdapter, ModelResult
-from demo_superagent1.tests.chain_acceptance_fixture import (
-    ChainAcceptanceFixture, ChainAcceptanceModel, message, proposal,
+from demo_superagent1.flow.dual_scheduler import DualTicketStore
+from demo_superagent1.paths import load_paths
+from demo_superagent1.tests.paths_acceptance_fixture import (
+    TypedPathsAcceptanceModel, approve_article, article, existing, path, proposed, seed_object,
 )
-from demo_superagent1.tests.citation_fixture import fixture_citation, mock_fetch_trace
+from demo_superagent1.tests.test_chain_acceptance import ConfirmingModel, result
+from demo_superagent1.tests.test_inspection_pipeline import (
+    chat_context, chat_reply, chat_tool, create_catalog_object, live_chat_model,
+)
 
 
 class InterruptedAfterRead(BaseException):
@@ -24,216 +26,281 @@ class InterruptedAfterRead(BaseException):
 
 
 class ChainWireRecoveryTests(unittest.TestCase):
-    def test_head_delivery_does_not_wait_for_another_messages_tail(self):
+    def setUp(self):
         directory = Path(self.enterContext(TemporaryDirectory()))
-        fixture = self.enterContext(closing(ChainAcceptanceFixture(directory)))
-        delivered = Event()
+        self.source, self.sink = directory / 'source.sqlite', directory / 'sink.sqlite'
+        self.deliveries = []
 
-        def plan(item, incoming, context):
-            if incoming['id'] == 'head':
-                fixture.wait_for_route('tail', state='routed', action='group')
-                return {'action': 'new'}
-            target, = context['group_candidate_ids']
-            return {'action': 'group', 'ticket_id': target}
+    def deliver(self, payload):
+        self.deliveries.append(payload)
+        return sqlite_delivery(self.sink, payload)
 
-        def review(ticket, evidence):
-            if ticket['proposed_name'] == 'Rack':
-                self.assertTrue(delivered.wait(5), 'head delivery waited for the tail to commit')
+    def run_pipeline(self, db, model, **kwargs):
+        return run_pipeline(db, model, kwargs.pop('deliver', self.deliver), poll_interval=.001, **kwargs)
 
-        def deliver(payload):
-            receipt = sqlite_delivery(fixture.sink_path, payload)
-            if payload['message_id'] == 'head':
-                delivered.set()
-            return receipt
+    def assert_no_legacy_object_work(self, db):
+        for table in ('tickets', 'proposal_routes', 'ticket_inspections', 'ticket_evidence'):
+            self.assertEqual(db.one(f'SELECT count(*) FROM {table}')[0], 0, table)
+        self.assertEqual(db.all('PRAGMA foreign_key_check'), [])
 
-        model = ChainAcceptanceModel({'head': [proposal('Chip')], 'tail': [proposal('Rack')]},
-                                     plan=plan, review=review)
-        fixture.enqueue(message('head', 'Chip'), message('tail', 'Rack'))
-        stats = fixture.run(model, taggers=1, multiplier=1, router_concurrency=2, reviewers=1, deliver=deliver)
-        self.assertEqual((stats['reviews'], stats['delivered']), (2, 2))
-        self.assertEqual(fixture.db.one('SELECT count(DISTINCT chain_id) FROM proposal_routes')[0], 1)
+    def test_head_delivery_does_not_wait_for_another_messages_grouped_tail(self):
+        with closing(Database(self.source)) as db:
+            chip, rack = seed_object(db, 'Chip'), seed_object(db, 'Rack')
+            head_route, tail_entered, head_delivered = Event(), Event(), Event()
 
-    def test_first_error_survives_later_success_and_message_settlement(self):
-        for kind, expected in [('transport_timeout', 'failed'), ('routing_semantic', 'needs_review')]:
-            with self.subTest(kind=kind), TemporaryDirectory() as directory, \
-                    closing(ChainAcceptanceFixture(Path(directory))) as fixture:
-                def plan(item, incoming, context):
-                    if item['name'] == 'Chip':
-                        raise RouteError('fixture error', kind)
-                    return {'action': 'new'}
+            class Model(ConfirmingModel):
+                def tag(self, incoming, index, feedback=None):
+                    if incoming['id'] == 'tail' and not head_route.wait(5):
+                        raise AssertionError('head did not enter its CW Router')
+                    return super().tag(incoming, index, feedback)
 
-                model = ChainAcceptanceModel({'m': [proposal('Chip'), proposal('Rack')]}, plan=plan)
-                fixture.enqueue(message('m', 'Chip', 'Rack'))
-                stats = fixture.run(model, router_concurrency=1, multiplier=1)
-                self.assertEqual((stats['intake_failed'], stats['reviews']), (1, 0))
-                self.assertEqual(fixture.db.one('SELECT status FROM messages')[0], expected)
-                stage = fixture.db.one("SELECT error,result_json FROM stage_ledger WHERE stage='route'")
-                self.assertIn('fixture error', stage['error'])
-                details = json.loads(stage['result_json'])
-                self.assertEqual(details['failure_kind'], kind)
-                self.assertEqual(details['proposal']['name'], 'Chip')
-                self.assertEqual(details['routed_proposals'], 1)
-                self.assertEqual(fixture.db.one('SELECT count(*) FROM session_archives')[0], 1)
+                def review_aw(self, ticket, message, context, previous_result=None):
+                    if 'provisional_catalog_snapshot' in context:
+                        if message['id'] == 'head':
+                            if not tail_entered.wait(5):
+                                raise AssertionError('tail AW did not start while head AW was active')
+                        else:
+                            tail_entered.set()
+                            if not head_delivered.wait(5):
+                                raise AssertionError('head delivery waited for the grouped tail AW')
+                    return super().review_aw(ticket, message, context, previous_result)
 
-    def test_detail_audit_and_inspection_edge_commit_together(self):
-        fixture = self.enterContext(closing(ChainAcceptanceFixture(Path(self.enterContext(TemporaryDirectory())))))
+            def route(request, incoming, routing, local_tool):
+                if incoming['id'] == 'head':
+                    head_route.set()
+                    return result({'action': 'new'})
+                target, = routing['group_candidate_ids']
+                return result({'action': 'group', 'ticket_id': target})
 
-        def plan(item, incoming, context):
-            if incoming['id'] == 'second':
-                candidate, = context['pending_query_results']
-                if 'detail' not in candidate:
-                    return {'action': 'inspect_detail', 'ticket_id': candidate['id']}
-            return {'action': 'new'}
+            def deliver(payload):
+                receipt = self.deliver(payload)
+                if payload['message_id'] == 'head':
+                    head_delivered.set()
+                return receipt
 
-        model = ChainAcceptanceModel({'first': [proposal('Chip')], 'second': [proposal('Rack')]}, plan=plan)
-        fixture.enqueue(message('first', 'Chip'))
-        self.assertEqual(fixture.run(model)['delivered'], 1)
-        fixture.enqueue(message('second', 'Rack'))
-        with patch.object(chains, '_record_inspection', side_effect=InterruptedAfterRead):
-            with self.assertRaises(InterruptedAfterRead):
-                fixture.run(model)
-        count = "SELECT count(*) FROM query_audit WHERE operation='get_tag_review_ticket_detail'"
-        self.assertEqual(fixture.db.one(count)[0], 0)
-        self.assertEqual(fixture.run(model)['delivered'], 1)
-        self.assertEqual(fixture.db.one(count)[0], 1)
-        self.assertEqual(fixture.db.one('SELECT count(*) FROM ticket_inspections')[0], 1)
+            model = Model({'head': [path(existing(chip, 'Chip'))], 'tail': [path(existing(rack, 'Rack'))]},
+                          needs_child=lambda *_: True, router=route)
+            enqueue(db, article('head', 'Chip'))
+            enqueue(db, article('tail', 'Rack'))
+            stats = self.run_pipeline(db, model, taggers=2, reviewers=2, deliver=deliver)
+            self.assertEqual((stats['dual_ticket_failed_rows'], stats['delivered']), (0, 2),
+                             (stats, [dict(row) for row in db.all("SELECT * FROM dual_tickets WHERE state='FAILED'")]))
+            self.assertTrue(tail_entered.is_set())
+            self.assertEqual([row['message_id'] for row in self.deliveries], ['head', 'tail'])
+            head, tail = [dict(row) for row in db.all("SELECT * FROM dual_tickets WHERE worker_role='CW' ORDER BY rowid")]
+            route = json.loads(tail['route_json'])
+            self.assertEqual((route['action'], route['ticket_id']), ('group', head['ticket_id']))
+            self.assertNotEqual(tail['parent_ticket_id'], head['parent_ticket_id'])
+            self.assertEqual([row['nodes'][0]['name'] for row in load_paths(db, 'head') + load_paths(db, 'tail')],
+                             ['Chip', 'Rack'])
+            self.assert_no_legacy_object_work(db)
 
-    def test_actual_router_attempts_obey_cap_with_a_long_message(self):
-        directory = Path(self.enterContext(TemporaryDirectory()))
-        self.enterContext(patch.dict(os.environ, {'LLM_API_KEY': 'fixture'}, clear=True))
+    def test_route_failure_survives_later_independent_success_and_message_settlement(self):
+        for kind, error in [('transport', 'fixture transport timeout'),
+                            ('semantic', 'CW research router selected an unavailable action')]:
+            with self.subTest(kind=kind), closing(Database(self.source.with_name(f'{kind}.sqlite'))) as db:
+                self.deliveries.clear()
+                self.sink = self.sink.with_name(f'{kind}-sink.sqlite')
+                chip, rack = seed_object(db, 'Chip'), seed_object(db, 'Rack')
+
+                def route(request, incoming, routing, local_tool):
+                    if incoming['id'] == 'bad':
+                        return result(error=error) if kind == 'transport' else result({'action': 'inspect_detail'})
+                    return result({'action': 'new'})
+
+                model = ConfirmingModel({'bad': [path(existing(chip, 'Chip'))],
+                                         'good': [path(existing(rack, 'Rack'))]},
+                                        needs_child=lambda *_: True, router=route)
+                enqueue(db, article('bad', 'Chip'))
+                enqueue(db, article('good', 'Rack'))
+                stats = self.run_pipeline(db, model, taggers=1, reviewers=1)
+                self.assertEqual((stats['dual_ticket_failed_rows'], stats['delivered']), (2, 1), stats)
+                self.assertEqual(stats['duplicate_receipts'], 0)
+                child = db.one("SELECT ticket_id,result_json FROM dual_tickets WHERE message_id='bad' AND worker_role='CW'")
+                self.assertIn(error, json.loads(child['result_json'])['error'])
+                parent = db.one("SELECT result_json FROM dual_tickets WHERE message_id='bad' AND worker_role='AW'")
+                self.assertEqual(json.loads(parent['result_json'])['failed_catalog_ticket_id'], child['ticket_id'])
+                bad_stage = db.one("SELECT status FROM stage_ledger WHERE message_id='bad' AND stage='worker'")
+                self.assertEqual(bad_stage['status'], 'failed')
+                self.assertEqual(load_paths(db, 'bad'), [])
+                self.assertEqual([row['message_id'] for row in self.deliveries], ['good'])
+                self.assertEqual([row['nodes'][0]['object_id'] for row in load_paths(db, 'good')], [rack])
+                self.assert_no_legacy_object_work(db)
+
+    def test_rejected_inspection_is_audited_but_never_creates_a_research_link(self):
+        with closing(Database(self.source)) as db:
+            chip, rack = seed_object(db, 'Chip'), seed_object(db, 'Rack')
+
+            def route(request, incoming, routing, tool):
+                if incoming['id'] == 'first':
+                    return result({'action': 'new'})
+                target, = routing['group_candidate_ids']
+                match, = tool('search_cw_tickets', {'queries': [target]})['matches'][target]
+                self.assertEqual(match['ticket_id'], target)
+                self.assertEqual(routing['legal_actions'], ['new', 'attach', 'group'])
+                return result({'action': 'inspect_detail', 'ticket_id': target})
+
+            model = ConfirmingModel({'first': [path(existing(chip, 'Chip'))],
+                                     'second': [path(existing(rack, 'Rack'))]},
+                                    needs_child=lambda *_: True, router=route)
+            enqueue(db, article('first', 'Chip'))
+            self.assertEqual(self.run_pipeline(db, model)['delivered'], 1)
+            enqueue(db, article('second', 'Rack'))
+            self.assertEqual(self.run_pipeline(db, model)['delivered'], 0)
+            audited = db.all("SELECT operation,output_json FROM query_audit WHERE message_id='second' "
+                             "AND operation IN ('search_cw_tickets','cw_research_route') ORDER BY rowid")
+            self.assertEqual([row['operation'] for row in audited], ['search_cw_tickets', 'cw_research_route'] * 2)
+            for row in audited[1::2]:
+                self.assertIn('unavailable action', json.loads(row['output_json'])['error'])
+            child = db.one("SELECT route_json,state FROM dual_tickets WHERE message_id='second' AND worker_role='CW'")
+            self.assertEqual((child['route_json'], child['state']), (None, 'FAILED'))
+            self.assertEqual([row['message_id'] for row in self.deliveries], ['first'])
+            self.assert_no_legacy_object_work(db)
+
+    def test_actual_cw_router_attempts_obey_cap_with_a_long_message(self):
         names = [f'Chip{i}' for i in range(7)]
-        model = ModelAdapter('live', model='fixture', api='openai-chat', base_url='https://fixture.invalid/v1')
-        tag = ModelResult({'tags': [], 'proposals': [
-            {'name': name, 'quote': name, 'scope_hint': name} for name in names
-        ]}, 'fake', 'fixture', '', 0)
-        self.enterContext(patch.object(model, 'tag', return_value=tag))
-        self.enterContext(patch.object(model, 'review', side_effect=ModelAdapter('fake').review))
+        known = 'Existing control'
+        model = live_chat_model()
         for cap in (1, 2):
-            barrier, lock = Barrier(cap, timeout=5), Lock()
+            # A single article serializes paths even when the transport cap is
+            # higher. Cross-article slot sharing is covered by the queue tests.
+            barrier, lock = Barrier(1, timeout=5), Lock()
             calls = active = peak = 0
 
             def transport(url, key, body, **kwargs):
                 nonlocal calls, active, peak
-                with lock:
-                    calls += 1
-                    active += 1
-                    peak = max(active, peak)
-                    first_wave = calls <= cap
-                try:
-                    if first_wave:
-                        barrier.wait()
-                    return {'choices': [{'message': {'content': '{"action":"new"}'}}]}, None, None
-                finally:
+                context = chat_context(body)
+                if body['model'] == 'router':
                     with lock:
-                        active -= 1
+                        calls += 1
+                        active += 1
+                        peak = max(active, peak)
+                        first_wave = calls <= cap
+                    try:
+                        if first_wave:
+                            barrier.wait()
+                        return chat_reply({'action': 'new'})
+                    finally:
+                        with lock:
+                            active -= 1
+                if context['ticket']['worker_role'] == 'CW':
+                    return chat_reply(create_catalog_object(context['request']))
+                if context['article_context']['path']['nodes'][0]['name'] == known:
+                    return chat_reply(approve_article(context['message']))
+                # Keep each unrelated CW proposal provisional so this request-cap
+                # test does not introduce competing directory mutations.
+                return chat_reply({'decision': 'reject'})
 
-            with self.subTest(cap=cap), closing(Database(directory / f'db-{cap}.sqlite')) as db, \
+            env = {'LLM_API_KEY': 'fixture', 'LLM_DUAL_MODEL_CONCURRENCY': str(cap),
+                   'LLM_CW_ROUTER_WINDOW': str(2 * cap)}
+            with self.subTest(cap=cap), closing(Database(self.source.with_name(f'db-{cap}.sqlite'))) as db, \
+                    patch.dict(os.environ, env, clear=True), \
                     patch.object(model, '_request_once', side_effect=transport):
-                enqueue(db, {'id': 'long', 'title': ' '.join(names)})
-                stats = run_pipeline(db, model, lambda p: sqlite_delivery(directory / f'sink-{cap}.sqlite', p),
-                                     router_concurrency=cap, multiplier=2, router_window=1, poll_interval=.005)
-                self.assertEqual((calls, peak, active), (len(names), cap, 0))
-                self.assertEqual((stats['peak_router_requests'], stats['router_requests_in_flight']), (cap, 0))
-                self.assertEqual((stats['peak_router_jobs'], stats['peak_router_tasks']), (1, 2 * cap))
-                self.assertEqual((stats['reviews'], stats['delivered']), (len(names), 1))
+                identity = seed_object(db, known)
+                tagger = TypedPathsAcceptanceModel({'long': [path(proposed(name)) for name in names]
+                                                   + [path(existing(identity, known))]})
+                self.deliveries.clear()
+                self.sink = self.sink.with_name(f'cap-{cap}-sink.sqlite')
+                enqueue(db, article('long', *names, known))
+                with patch.object(model, 'tag', side_effect=tagger.tag):
+                    stats = self.run_pipeline(db, model, router_concurrency=cap, multiplier=2, router_window=1)
+                self.assertEqual((calls, peak, active), (len(names), 1, 0))
+                self.assertEqual((stats['dual_ticket_failed_rows'], stats['delivered']), (0, 1), stats)
+                self.assertEqual(stats['duplicate_receipts'], 0)
+                self.assertEqual(db.one("SELECT count(*) FROM dual_tickets WHERE worker_role='CW' "
+                                        "AND state='PROVISIONAL_SNAPSHOT'")[0], len(names))
+                self.assertEqual(db.one("SELECT count(*) FROM dual_tickets WHERE worker_role='AW' "
+                                        "AND state='COMMITTED'")[0], len(names) + 1)
+                self.assertEqual(db.one('SELECT count(*) FROM object_nodes')[0], 1)
+                delivered, = self.deliveries
+                self.assertEqual([row['tag_name'] for row in delivered['tags']], [known])
+                self.assertEqual(delivered['tag_paths'], load_paths(db, 'long'))
+                self.assert_no_legacy_object_work(db)
 
-    def test_restart_after_last_ticket_commit_before_message_settlement(self):
-        directory = Path(self.enterContext(TemporaryDirectory()))
-        source, sink = directory / 'db.sqlite', directory / 'sink.sqlite'
-        model = ModelAdapter('fake')
-        tag = ModelResult({'tags': [], 'proposals': [
-            {'name': 'Rubin', 'quote': 'Rubin', 'scope_hint': 'Rubin'}]}, 'fake', 'fixture', '', 0)
-        persist = chains.commit_route
+    def test_restart_after_last_cw_route_commit_before_article_settlement(self):
+        persist = DualTicketStore.finish_route
 
-        def interrupt(*args, **kwargs):
-            persist(*args, **kwargs)
+        def interrupt(store, ticket_id, token, route):
+            self.assertTrue(persist(store, ticket_id, token, route))
             raise InterruptedAfterRead
 
-        def drain(db):
-            return run_pipeline(db, model, lambda p: sqlite_delivery(sink, p), poll_interval=.005)
+        with closing(Database(self.source)) as db:
+            model = TypedPathsAcceptanceModel({'restart': [path(proposed('Rubin'))]},
+                                               cw=lambda _, request, *_rest: create_catalog_object(request))
+            enqueue(db, article('restart', 'Rubin'))
+            with patch.object(DualTicketStore, 'finish_route', interrupt), self.assertRaises(InterruptedAfterRead):
+                self.run_pipeline(db, model)
+            row = db.one("SELECT ticket_id,state,route_json FROM dual_tickets WHERE worker_role='CW'")
+            self.assertEqual(row['state'], 'ROUTED_CW')
+            self.assertTrue(json.loads(row['route_json'])['model_run_id'])
+            self.assertEqual(db.one('SELECT count(*) FROM object_nodes')[0], 0)
+            self.assertEqual(load_paths(db, 'restart'), [])
 
-        with closing(Database(source)) as db:
-            enqueue(db, {'id': 'restart', 'title': 'Rubin'})
-            with patch.object(model, 'tag', return_value=tag), patch.object(chains, 'commit_route', interrupt):
-                with self.assertRaises(InterruptedAfterRead):
-                    drain(db)
-            self.assertEqual(db.one('SELECT count(*) FROM ticket_evidence')[0], 1)
-            self.assertEqual(db.one('SELECT count(*) FROM worker_decisions')[0], 0)
-
-        with closing(Database(source)) as db, patch.object(model, 'tag') as tagger, \
-                patch.object(model, 'plan_proposal') as router:
-            stats = drain(db)
+        with closing(Database(self.source)) as db, patch.object(model, 'tag') as tagger, \
+                patch.object(model, 'plan_cw_research') as router:
+            stats = self.run_pipeline(db, model)
             tagger.assert_not_called()
             router.assert_not_called()
-            self.assertEqual((stats['reviews'], stats['delivered']), (1, 1))
+            self.assertEqual((stats['dual_ticket_failed_rows'], stats['delivered']), (0, 1), stats)
             self.assertEqual(db.one('SELECT status FROM pipeline_inbox')[0], 'completed')
-            self.assertEqual(db.one('SELECT status FROM tagger_handoffs')[0], 'completed')
-            self.assertEqual(drain(db)['delivery_attempts'], 0)
-            for table in ('ticket_evidence', 'worker_decisions', 'handoff_delivery'):
+            self.assertEqual(self.run_pipeline(db, model)['delivery_attempts'], 0)
+            for table in ('message_tag_paths', 'object_nodes', 'handoff_delivery', 'dual_catalog_dependencies'):
                 self.assertEqual(db.one(f'SELECT count(*) FROM {table}')[0], 1)
+            self.assertEqual(len(model.catalog_reviews), 1)
+            self.assertEqual(len(model.article_reviews), 1)
+            self.assert_no_legacy_object_work(db)
 
-    def test_detail_persists_when_route_restarts_with_new(self):
-        directory = Path(self.enterContext(TemporaryDirectory()))
-        source, sink = directory / 'source.sqlite', directory / 'sink.sqlite'
+    def test_restart_repeats_uncommitted_cw_search_without_retaining_a_partial_route(self):
         marker = 'original-evidence-317'
-        route_calls = []
-        tagged = []
+        searched, tagged = [], []
+        model = live_chat_model()
         self.enterContext(patch.dict(os.environ, {'LLM_API_KEY': 'fixture'}, clear=True))
-        model = ModelAdapter('live', model='fixture', api='openai-chat', base_url='https://fixture.invalid/v1',
-                             stage_overrides={s: {'model': s} for s in ('tagger', 'router', 'worker')})
 
-        def respond(url, key, body, **kwargs):
-            users = [json.loads(m['content'].split('\n', 1)[1]) for m in body['messages'] if m['role'] == 'user']
-            first, last = users[0], users[-1]
+        def transport(url, key, body, **kwargs):
+            context = chat_context(body)
+            mid = context['message']['id']
             if body['model'] == 'tagger':
-                name = first['message']['title']
-                tagged.append(name)
-                payload = {'tags': [], 'proposals': [{'name': name, 'quote': name, 'scope_hint': name}]}
-            elif body['model'] == 'router':
-                payload = {'action': 'new'}
-                if first['message']['id'] == 'second':
-                    row, = last['pending_query_results']
-                    route_calls.append((row, len(users)))
-                    if len(route_calls) <= 2:
-                        action = ('inspect_outline', 'inspect_detail')[len(route_calls)-1]
-                        payload = {'action': action, 'ticket_id': row['id']}
-                    elif len(route_calls) == 3:
-                        raise InterruptedAfterRead
-            else:
-                name = first['ticket']['proposed_name']
-                payload = {'decision': 'approve', 'kind': 'object', 'tag_name': name, 'aliases': [],
-                           'one_liner': name, 'scope_hint': name, 'research_body': name + ' research',
-                           'external_citations': [fixture_citation('chain-wire', name)]}
-            return {'choices': [{'message': {'content': json.dumps(payload)}}]}, None, None
+                tagged.append(mid)
+                return chat_reply({'paths': [path(proposed(context['message']['title']))]})
+            if body['model'] == 'router':
+                if mid == 'first':
+                    return chat_reply({'action': 'new'})
+                (candidate,) = context['pending_query_results']
+                self.assertNotIn(marker, json.dumps(candidate))
+                replies = [json.loads(row['content']) for row in body['messages'] if row['role'] == 'tool']
+                if not replies:
+                    return chat_tool('search_cw_tickets', {'queries': ['Blackwell']})
+                self.assertEqual(replies[0]['matches']['Blackwell'], [candidate])
+                searched.append(candidate['ticket_id'])
+                if len(searched) == 1:
+                    raise InterruptedAfterRead
+                return chat_reply({'action': 'new'})
+            if context['ticket']['worker_role'] == 'CW':
+                return chat_reply(create_catalog_object(context['request']))
+            return chat_reply(approve_article(context['message']))
 
-        self.enterContext(patch.object(model, '_request_once', side_effect=respond))
-        self.enterContext(mock_fetch_trace())
-
-        def drain(db):
-            return run_pipeline(db, model, lambda p: sqlite_delivery(sink, p), poll_interval=.005)
-
-        with closing(Database(source)) as db:
+        self.enterContext(patch.object(model, '_request_once', side_effect=transport))
+        count = "SELECT count(*) FROM query_audit WHERE operation='search_cw_tickets' AND message_id='second'"
+        with closing(Database(self.source)) as db:
             enqueue(db, {'id': 'first', 'title': 'Blackwell', 'body': marker})
-            self.assertEqual(drain(db)['delivered'], 1)
-            enqueue(db, {'id': 'second', 'title': 'Rubin'})
+            self.assertEqual(self.run_pipeline(db, model)['delivered'], 1)
+            enqueue(db, article('second', 'Rubin'))
             with self.assertRaises(InterruptedAfterRead):
-                drain(db)
-            self.assertEqual([count for _, count in route_calls], [1, 2, 3])
-            brief, outline, detail = (row for row, _ in route_calls)
-            self.assertEqual(brief['status'], 'completed')
-            self.assertNotIn('outline', brief)
-            self.assertIn('outline', outline)
-            self.assertNotIn(marker, json.dumps([brief, outline]))
-            self.assertIn(marker, json.dumps(detail['detail']['evidence']))
-            self.assertIn('Blackwell research', detail['detail']['research_body'])
-            self.assertEqual(len({row['id'] for row, _ in route_calls}), 1)
-        with closing(Database(source)) as db:
-            self.assertEqual(drain(db)['delivered'], 1)
-            self.assertEqual(drain(db)['delivery_attempts'], 0)
-            self.assertEqual(tagged, ['Blackwell', 'Rubin'])
-            self.assertEqual(len(route_calls), 4)
-            self.assertEqual(db.one('SELECT count(*) FROM ticket_evidence')[0], 2)
-            edges = db.all('''SELECT t.proposed_name, i.inspected_ticket_id FROM ticket_inspections i
-                              JOIN tickets t ON i.ticket_id=t.id''')
-            self.assertEqual([tuple(row) for row in edges], [('Rubin', brief['id'])])
-            self.assertEqual(db.all('PRAGMA foreign_key_check'), [])
+                self.run_pipeline(db, model)
+            row = db.one("SELECT state,route_json FROM dual_tickets WHERE message_id='second' AND worker_role='CW'")
+            self.assertEqual((row['state'], row['route_json']), ('RUNNING_CW_ROUTER', None))
+            self.assertEqual(db.one(count)[0], 0)
+            self.assertEqual(load_paths(db, 'second'), [])
+
+        with closing(Database(self.source)) as db:
+            self.assertEqual(self.run_pipeline(db, model)['delivered'], 1)
+            self.assertEqual(self.run_pipeline(db, model)['delivery_attempts'], 0)
+            self.assertEqual(tagged, ['first', 'second'])
+            self.assertEqual(len(searched), 2)
+            self.assertEqual(searched[0], searched[1])
+            self.assertEqual(db.one(count)[0], 1)
+            route = json.loads(db.one("SELECT route_json FROM dual_tickets WHERE message_id='second' "
+                                     "AND worker_role='CW'")[0])
+            self.assertEqual((route['action'], route['ticket_id']), ('new', None))
+            self.assertEqual([row['message_id'] for row in self.deliveries], ['first', 'second'])
+            self.assert_no_legacy_object_work(db)

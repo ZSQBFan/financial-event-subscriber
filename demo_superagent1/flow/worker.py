@@ -131,7 +131,7 @@ def _worker_action(db: Database, ticket, decision: dict, *, live: bool, multiple
 
 
 def validate_worker_decision(db: Database, ticket, decision, *, live: bool = False, evidence=None, normalize=False,
-                             research=()):
+                              research=(), catalog_refs=(), coalesced_prefix_refs=(), terminal_matches=()):
     errors = {}
 
     def fail(path, message):
@@ -187,7 +187,7 @@ def validate_worker_decision(db: Database, ticket, decision, *, live: bool = Fal
     evidence = ticket_detail(db, ticket['id'])['evidence'] if evidence is None else evidence
     if ticket['kind'] == 'object':
         from .edge_review import edge_errors
-        errors.update(validate_path_review(db, evidence, decision, normalize=normalize))
+        errors.update(validate_path_review(db, evidence, decision, normalize=normalize, catalog_refs=catalog_refs))
         errors.update(edge_errors(decision))
     messages = {row['message_id']: row['message'] for row in evidence}
     message_ids = set(messages)
@@ -237,11 +237,14 @@ def validate_worker_decision(db: Database, ticket, decision, *, live: bool = Fal
             if not isinstance(row, dict) or row.get('action') == 'reject':
                 continue
             if row.get('action') == 'reuse' and isinstance(row.get('object_id'), str):
+                if type(row.get('position')) is int and (row['position'], row['object_id']) in terminal_matches:
+                    continue
                 obj = db.one('SELECT tag_name FROM object_nodes WHERE id=?', (row['object_id'],))
                 prefix = obj[0] if obj else None
             else:
                 prefix = row.get('name')
-            if isinstance(prefix, str) and prefix.strip().casefold() == target.strip().casefold():
+            if (isinstance(prefix, str) and prefix.strip().casefold() == target.strip().casefold()
+                    and not (row.get('action') == 'new' and row.get('ref') in coalesced_prefix_refs)):
                 fail(f'/path_review/{i}/action', '前缀与末端指向同一对象。主判决仅审核末端，分别判断上级，若重复则驳回重复前缀。')
     for field in ('research_body', 'tag_name', 'merge_to_existing', 'one_liner', 'scope_hint'):
         if field in decision or field in required:

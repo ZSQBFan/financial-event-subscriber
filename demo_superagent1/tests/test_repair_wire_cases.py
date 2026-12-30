@@ -9,16 +9,19 @@ from dataclasses import dataclass
 import io
 import json
 import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 from demo_superagent1.db import Database
-from demo_superagent1.flow.intake import ingest_message, prepare_tagger
+from demo_superagent1.durable_pipeline import enqueue, run_pipeline
 from demo_superagent1.flow.review import review_batch
-from demo_superagent1.model import ModelAdapter
+from demo_superagent1.model import ModelAdapter, ModelResult
 from demo_superagent1.objects import load_object_index
 from demo_superagent1.paths import load_paths
 from demo_superagent1.tests.paths_acceptance_fixture import seed_object
+from demo_superagent1.tests.review_tree_fixture import seed_legacy_ticket
 from fes_shared.tests.wire import PROTOCOLS
 
 
@@ -111,6 +114,12 @@ class RepairWireCasesTests(unittest.TestCase):
         self.addCleanup(db.close)
         return db
 
+    def pipeline_database(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        db = Database(directory / 'source.sqlite')
+        self.addCleanup(db.close)
+        return db
+
     @staticmethod
     def model(api):
         return ModelAdapter('live', taxonomy='hierarchical', model='wire-fixture', api=api,
@@ -119,7 +128,7 @@ class RepairWireCasesTests(unittest.TestCase):
     def test_duplicate_tagger_node_can_discover_actual_child_during_structure_repair(self):
         for api in PROTOCOLS:
             with self.subTest(api=api):
-                db = self.database()
+                db = self.pipeline_database()
                 root = seed_object(db, 'WireSector')
                 child = seed_object(db, 'WireProduct', [root])
                 source = {'id': 'duplicate-' + api, 'title': 'WireSector WireProduct'}
@@ -131,14 +140,17 @@ class RepairWireCasesTests(unittest.TestCase):
                 wire = LocalRepairWire(api, [original, ToolReply(
                     'object_children', {'parent_ids': [root]}, 'repair-child'), repair])
                 model = self.model(api)
+                aw = ModelResult({'decision': 'approve', 'message_assessments': [
+                    {'message_id': source['id'], 'applicability': 'applies',
+                     'reason': 'The source explicitly names both path objects.'}]},
+                    'fake', 'fixture', 'AW fixture', 0)
                 with patch('urllib.request.urlopen', side_effect=wire):
-                    # The concurrent production intake entry prepares first and
-                    # commits the same work item through ingest_message.
-                    prepared = prepare_tagger(model, source, load_object_index(db))
-                    self.assertGreaterEqual(len(wire.bodies), 2, prepared.attempts)
-                    self.assertIn('object_children', wire.tools(wire.bodies[1]), prepared.attempts[-1][2])
-                    self.assertEqual(wire.tools(wire.bodies[1]), {'object_children', 'object_lookup'})
-                    outcome = ingest_message(db, source, model, prepared=prepared)
+                    with patch.object(model, 'review_aw', return_value=aw):
+                        enqueue(db, source)
+                        outcome = run_pipeline(db, model,
+                                              lambda payload: {'event_id': payload['event_id']},
+                                              taggers=1, reviewers=1, poll_interval=.001)
+                self.assertEqual(outcome['delivered'], 1, outcome)
                 self.assertEqual(len(wire.bodies), 3, outcome)
                 initial = wire.messages(wire.bodies[0])
                 self.assertNotIn(child, json.dumps(initial))
@@ -158,12 +170,8 @@ class RepairWireCasesTests(unittest.TestCase):
 
     def seed_worker_ticket(self, db, model, api):
         source = {'id': 'worker-' + api, 'title': 'WirePump'}
-        tag = {'tags': [], 'proposals': [{'name': 'WirePump', 'quote': 'WirePump',
-                                        'scope_hint': 'Pump product'}]}
-        wire = LocalRepairWire(api, [tag, {'action': 'new'}])
-        with patch('urllib.request.urlopen', side_effect=wire):
-            result = ingest_message(db, source, model)
-        self.assertEqual(result['status'], 'waiting_review', result)
+        seed_legacy_ticket(db, source, {'name': 'WirePump', 'quote': 'WirePump',
+                                        'scope_hint': 'Pump product'})
         return source
 
     @staticmethod
@@ -227,15 +235,25 @@ class RepairWireCasesTests(unittest.TestCase):
     def test_ordinary_tagger_quote_repair_has_no_tools(self):
         for api in PROTOCOLS:
             with self.subTest(api=api):
-                db = self.database()
+                db = self.pipeline_database()
                 identity = seed_object(db, 'WireSector')
                 source = {'id': 'quote-' + api, 'title': 'WireSector'}
                 original = {'paths': [{'why': 'Explicit object.', 'nodes': [
                     {'object_id': identity, 'quote': 'not in this source'}]}]}
                 wire = LocalRepairWire(api, [original, {'patches': [
                     {'path': '/paths/0/nodes/0/quote', 'value': 'WireSector'}]}])
+                aw = ModelResult({'decision': 'approve', 'message_assessments': [
+                    {'message_id': source['id'], 'applicability': 'applies',
+                     'reason': 'The source explicitly names the object.'}]},
+                    'fake', 'fixture', 'AW fixture', 0)
                 with patch('urllib.request.urlopen', side_effect=wire):
-                    outcome = ingest_message(db, source, self.model(api))
+                    model = self.model(api)
+                    with patch.object(model, 'review_aw', return_value=aw):
+                        enqueue(db, source)
+                        outcome = run_pipeline(db, model,
+                                              lambda payload: {'event_id': payload['event_id']},
+                                              taggers=1, reviewers=1, poll_interval=.001)
+                self.assertEqual(outcome['delivered'], 1, outcome)
                 self.assertEqual(len(wire.bodies), 2, outcome)
                 self.assertEqual(wire.tools(wire.bodies[1]), set())
                 self.assertEqual(load_paths(db, source['id'])[0]['nodes'][0]['quote'], 'WireSector')

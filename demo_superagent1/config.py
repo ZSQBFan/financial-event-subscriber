@@ -62,6 +62,43 @@ def window_multiplier(value=None):
     return positive_int(configured_value(value, 'LLM_WINDOW_MULTIPLIER', WINDOW_MULTIPLIER))
 
 
+def dual_model_concurrency(value=None, *, fallback=None):
+    """Resolve the global transport cap without eagerly parsing unused defaults.
+
+    An explicit value wins over the environment. Otherwise the dedicated
+    environment setting wins over a caller-provided fallback, which in turn
+    wins over the normal review-concurrency default.
+    """
+    default = (lambda: fallback) if fallback is not None else review_concurrency
+    return _configured_positive_int(value, 'LLM_DUAL_MODEL_CONCURRENCY', default)
+
+
+def _configured_positive_int(value, key, default):
+    if value is not None:
+        return positive_int(value)
+    configured = os.getenv(key)
+    if configured is not None:
+        return positive_int(configured)
+    return positive_int(default())
+
+
+def dual_queue_windows(*, aw=None, cw_router=None, cw_worker=None,
+                       aw_fallback=None, cw_router_fallback=None, cw_worker_fallback=None):
+    """Independent claim windows, not per-role model request limits."""
+    multiplier = window_multiplier()
+    return {
+        'AW_QUEUE': _configured_positive_int(
+            aw, 'LLM_AW_WINDOW',
+            (lambda: aw_fallback) if aw_fallback is not None else lambda: review_concurrency() * multiplier),
+        'CW_ROUTER_QUEUE': _configured_positive_int(
+            cw_router, 'LLM_CW_ROUTER_WINDOW',
+            (lambda: cw_router_fallback) if cw_router_fallback is not None else lambda: router_concurrency() * multiplier),
+        'CW_WORKER_QUEUE': _configured_positive_int(
+            cw_worker, 'LLM_CW_WORKER_WINDOW',
+            (lambda: cw_worker_fallback) if cw_worker_fallback is not None else lambda: review_concurrency() * multiplier),
+    }
+
+
 def router_window(value=None):
     return positive_int(configured_value(value, 'LLM_ROUTER_WINDOW', ROUTER_WINDOW))
 

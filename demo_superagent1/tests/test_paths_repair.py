@@ -4,10 +4,10 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from demo_superagent1.db import Database
-from demo_superagent1.flow.intake import ingest_message
 from demo_superagent1.flow.review import ReviewCoordinator, review_batch
 from demo_superagent1.model import ModelAdapter, ModelResult
 from demo_superagent1.tests.citation_fixture import fixture_citation, fixture_fetches, live_review_result
+from demo_superagent1.tests.review_tree_fixture import seed_legacy_ticket
 
 
 class PathRepairTests(unittest.TestCase):
@@ -16,10 +16,7 @@ class PathRepairTests(unittest.TestCase):
         self.addCleanup(self.db.close)
         self.message = {'id': 'path-repair-one', 'title': 'Copper spread widened'}
         proposal = {'name': 'Copper spread', 'quote': self.message['title'], 'scope_hint': 'Copper spreads'}
-        tagger = ModelAdapter('fake')
-        tagged = ModelResult({'proposals': [proposal]}, 'fake', 'fixture', '', 0)
-        with patch.object(tagger, 'tag', return_value=tagged):
-            ingest_message(self.db, self.message, tagger)
+        seed_legacy_ticket(self.db, self.message, proposal)
         self.model = ModelAdapter('live')
 
     def test_worker_receives_exact_prefix_positions_excluding_each_terminal(self):

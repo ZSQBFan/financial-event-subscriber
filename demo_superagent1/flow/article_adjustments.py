@@ -2,17 +2,43 @@
 from ..quotes import find_quote
 
 
-def adjustment_errors(paths, decision, *, normalize=False):
-    edits = decision.get('path_adjustments', [])
-    if not isinstance(edits, list):
-        return {'/path_adjustments': '须为路径调整数组。'}
-    by_id = {p['path_id']: (ev, p) for ev, p in paths if isinstance(p.get('path_id'), str)}
+def _exclusions(decision):
     reviewed = decision.get('path_review')
     rejected = [(r.get('path_id'), r.get('position')) for r in (reviewed if isinstance(reviewed, list) else [])
                 if isinstance(r, dict) and r.get('action') == 'reject']
     assessments = decision.get('message_assessments')
     excluded = [a.get('message_id') for a in (assessments if isinstance(assessments, list) else [])
                 if isinstance(a, dict) and a.get('applicability') in ('does_not_apply', 'unresolved')]
+    return rejected, excluded
+
+
+def position_error(path, edit, decision):
+    """The wire and final review number this edit's extras after the original nodes."""
+    rejected, excluded = _exclusions(decision)
+    count = len(path['nodes'])
+    expected = {j for j in range(count) if (path['path_id'], j) not in rejected}
+    if decision.get('decision') == 'reject' or edit.get('source') in excluded:
+        expected.discard(count - 1)
+    extras = edit.get('extra_nodes', [])
+    if isinstance(extras, list):
+        expected.update(range(count, count + len(extras)))
+    groups = edit.get('paths')
+    if (not isinstance(groups, list) or not groups or
+            any(not isinstance(g, list) or not g or any(type(n) is not int or n not in expected for n in g)
+                or len(set(g)) != len(g) for g in groups) or
+            len({tuple(g) for g in groups}) != len(groups) or set().union(*groups) != expected):
+        return (f'本稿 paths 须完整且仅覆盖位置 {sorted(expected)}；非空、互异，单链不得重复，拆分可共享前缀。'
+                f'位置 {count} 起只来自本条调整的 extra_nodes，按声明顺序编号，不因驳回重排。'
+                '补充节点时须在同一稿保留 extra_nodes 的 object_id、quote，并在 paths 使用每个补充位置；'
+                '目录请求本身不分配位置，不得跨链借用。')
+
+
+def adjustment_errors(paths, decision, *, normalize=False):
+    edits = decision.get('path_adjustments', [])
+    if not isinstance(edits, list):
+        return {'/path_adjustments': '须为路径调整数组。'}
+    by_id = {p['path_id']: (ev, p) for ev, p in paths if isinstance(p.get('path_id'), str)}
+    rejected, excluded = _exclusions(decision)
     seen, errors = set(), {}
     for i, edit in enumerate(edits):
         base = f'/path_adjustments/{i}'
@@ -34,9 +60,6 @@ def adjustment_errors(paths, decision, *, normalize=False):
             edit['quote'] = quote
         if not isinstance(path.get('nodes'), list):
             continue
-        expected = {j for j in range(len(path['nodes'])) if (pid, j) not in rejected}
-        if decision.get('decision') == 'reject' or ev['message_id'] in excluded:
-            expected.discard(len(path['nodes']) - 1)
         extras = edit.get('extra_nodes', [])
         if not isinstance(extras, list):
             errors[base + '/extra_nodes'] = '补充节点须为数组。'
@@ -51,14 +74,8 @@ def adjustment_errors(paths, decision, *, normalize=False):
                 errors[loc + '/quote'] = '补充节点必须逐字引用本条标题或正文。'
             elif normalize:
                 extra['quote'] = source_quote
-            expected.add(len(path['nodes']) + offset)
-        groups = edit.get('paths')
-        if (not isinstance(groups, list) or not groups or
-                any(not isinstance(g, list) or not g or any(type(n) is not int or n not in expected for n in g)
-                    or len(set(g)) != len(g) for g in groups) or
-                len({tuple(g) for g in groups}) != len(groups) or set().union(*groups) != expected):
-            errors[base + '/paths'] = (f'须用非空、互异的位置数组，完整覆盖本链所有已批准位置 {sorted(expected)}，'
-                                       '单链不得重复，拆分可共享前缀，不得跨消息借节点或遗漏已批准节点。')
+        if error := position_error(path, edit, decision):
+            errors[base + '/paths'] = error
     # Require both source coordination and corroboration from the review.
     for pid, (ev, path) in by_id.items():
         groups = next((e.get('paths') for e in edits if isinstance(e, dict) and e.get('path_id') == pid), None)

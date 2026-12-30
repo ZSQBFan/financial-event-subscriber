@@ -10,7 +10,7 @@ from demo_superagent1.cli import main
 from demo_superagent1.db import Database
 from demo_superagent1.objects import ensure_object
 from demo_superagent1.paths import save_path
-from demo_superagent1.tests.paths_acceptance_fixture import PathsAcceptanceModel, existing, path
+from demo_superagent1.tests.paths_acceptance_fixture import TypedPathsAcceptanceModel, existing, path
 from demo_superagent1.tests.test_object_store import add_message, add_tag
 from scripts.sa1_replay import main as replay_main
 
@@ -98,7 +98,7 @@ class PathsReplaySummaryTest(unittest.TestCase):
 
                 seed_catalogue(db, catalogue.read_text(encoding='utf-8'))
                 ids = {row['tag_name']: row['id'] for row in db.all('SELECT * FROM object_nodes')}
-            model = PathsAcceptanceModel({
+            model = TypedPathsAcceptanceModel({
                 'm1': [path(*(existing(ids[name], name) for name in ('A', 'B', 'C')))],
                 'm2': [path(existing(ids['D'], 'D'))],
             })
@@ -108,6 +108,11 @@ class PathsReplaySummaryTest(unittest.TestCase):
                     redirect_stdout(StringIO()):
                 self.assertEqual(replay_main(), 0)
             summary = json.loads((output / 'run-manifest.json').read_text(encoding='utf-8'))
+            with closing(Database(output / 'sa1.sqlite')) as db:
+                self.assertEqual(db.one("SELECT count(*) FROM dual_tickets WHERE "
+                                        "ticket_type='TAGGER_AW' AND state='COMMITTED'")[0], 2)
+                self.assertEqual(db.one('SELECT count(*) FROM tickets')[0], 0)
+                self.assertEqual(db.one('SELECT count(*) FROM message_tag_paths')[0], 2)
             expected = dict(tag_path_count=2, multi_node_tag_path_count=1, isolated_object_count=2,
                             intermediate_object_count=1, object_edge_count=2)
             self.assertEqual({key: summary[key] for key in expected}, expected)
@@ -115,6 +120,28 @@ class PathsReplaySummaryTest(unittest.TestCase):
             self.assertEqual(summary['message_count'], 2)
             self.assertEqual(summary['status'], 'finished')
             self.assertEqual(len(summary['batches']), 1)
+
+    def test_replay_reports_typed_review_failure_in_exit_status_and_manifest(self):
+        with TemporaryDirectory() as temp:
+            directory = Path(temp)
+            messages, output = directory / 'messages.jsonl', directory / 'run'
+            messages.write_text(json.dumps(dict(id='m1', origin='fixture', title='A', body='A')) + '\n',
+                                encoding='utf-8')
+            model = TypedPathsAcceptanceModel({'m1': [path(dict(name='A', quote='A', scope_hint='A'))]},
+                                               cw=lambda _ticket, request, *_: {'decision': 'reject',
+                                                                       'object_ref': request['object_ref'],
+                                                                       'reason': 'Fixture rejection.'})
+            argv = ['sa1_replay', 'replay', '--messages', str(messages), '--output', str(output)]
+            with patch('sys.argv', argv), patch('scripts.sa1_replay.ModelAdapter', return_value=model), \
+                    redirect_stdout(StringIO()):
+                code = replay_main()
+            summary = json.loads((output / 'run-manifest.json').read_text(encoding='utf-8'))
+            self.assertGreater(summary['batches'][0]['pipeline']['dual_ticket_failed_rows'], 0)
+            with closing(Database(output / 'sa1.sqlite')) as db:
+                failure = db.one("SELECT result_json FROM dual_tickets WHERE worker_role='AW' AND state='FAILED'")
+                self.assertIn('unresolved terminal object', json.loads(failure[0])['error'])
+            self.assertEqual(summary['tag_path_count'], 0)
+            self.assertEqual((code, summary['status']), (1, 'pipeline_errors'))
 
 
 if __name__ == '__main__':

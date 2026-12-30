@@ -17,6 +17,7 @@ from ..objects import load_object_index
 from ..output_repair import MISSING, describe_value, pointer
 from .ledger import _json, audit, record_model
 from .tickets import ticket_detail, ticket_outline
+from .validation import ValidationIssues
 
 
 _route_claim_token = ContextVar('route_claim_token', default=None)
@@ -297,11 +298,17 @@ def _route_proposal(db: Database, mid: str, message: dict, item: dict, model: Mo
         remove_fields = _route_remove_paths(payload)
         if fields:
             allowed_paths = [path for path in fields if path.startswith('/')]
-            if payload is not None and payload.get('action') in ('inspect_outline', 'inspect_detail') \
-                    and '/ticket_id' in fields:
-                # An incomplete inspection has no executable target, so let the
-                # model choose another currently legal route action.
-                allowed_paths.append('/action')
+            if payload is not None:
+                if ('/action' in fields and '/ticket_id' not in fields
+                        and ('ticket_id' in payload or any(actions.values()))):
+                    # Fixing the action can change the target requirement; permit
+                    # a coupled edit without reporting a guessed target error.
+                    allowed_paths.append('/ticket_id')
+                if (payload.get('action') in ('inspect_outline', 'inspect_detail')
+                        and '/ticket_id' in fields and '/action' not in fields):
+                    # An incomplete inspection has no executable target, so let
+                    # the model choose another currently legal route action.
+                    allowed_paths.append('/action')
             repair_step = session.advance(
                 feedback=fields,
                 allowed_paths=allowed_paths,
@@ -386,12 +393,13 @@ def _apply_route_repair_response(draft, response, allowed_paths, *, result_key, 
 
 
 def _route_validation(payload, context, actions, inspection):
-    """Authorize conditional route fields together, preserving unrelated draft data."""
-    fields = {}
-    for key in payload.keys() - {'action', 'ticket_id', 'reason'}:
-        location = pointer(key)
-        fields[location] = (f'{location} 是多余字段，请删除或放入合法字段。'
-                             '路线响应只保留 action、ticket_id、reason')
+    """Collect independent issues without assuming an invalid action's target rules."""
+    fields = ValidationIssues()
+    for key in payload:
+        if key not in {'action', 'ticket_id', 'reason'}:
+            location = pointer(key)
+            fields[location] = (f'{location} 是多余字段，请删除或放入合法字段。'
+                                '路线响应只保留 action、ticket_id、reason')
     action, tid = payload.get('action', MISSING), payload.get('ticket_id', MISSING)
     if action is MISSING:
         wrong_keys = [f'收到键 {json.dumps(key, ensure_ascii=False)}，值为 {describe_value(payload[key])}'
@@ -400,17 +408,19 @@ def _route_validation(payload, context, actions, inspection):
         fields['/action'] = f'{json.dumps("/action")} 缺失' + detail
     elif not isinstance(action, str) or action not in context['legal_actions']:
         fields['/action'] = f'/action 收到 {describe_value(action)}，动作不在可选范围'
-    if '/action' in fields:
-        if tid is not MISSING or any(actions.values()):
-            fields['/ticket_id'] = '/ticket_id 与 /action 联动；关联动作填写对应名单的 ID，new 可填写 null'
-    elif action != 'new':
-        permitted = actions[action] if action in actions else [
-            candidate for candidate, options in inspection.items() if action in options]
-        if not isinstance(tid, str) or tid not in permitted:
-            issue = '/ticket_id 缺失' if tid is MISSING else f'/ticket_id 收到 {describe_value(tid)}'
-            fields['/ticket_id'] = f'{issue}，请选择允许执行 {action!r} 的工单 ID：{permitted!r}'
-    elif tid is not MISSING and tid is not None:
-        fields['/ticket_id'] = f'/ticket_id 收到 {describe_value(tid)}，new 动作应填写 null 或省略此字段'
+    if tid is not MISSING and tid is not None and (not isinstance(tid, str) or not tid.strip()):
+        fields['/ticket_id'] = f'/ticket_id 收到 {describe_value(tid)}，应为非空文本或 null'
+    if not fields.under('/action') and not fields.under('/ticket_id'):
+        if action != 'new':
+            permitted = actions[action] if action in actions else [
+                candidate for candidate, options in inspection.items() if action in options]
+            if tid not in permitted:
+                issue = '/ticket_id 缺失' if tid is MISSING else f'/ticket_id 收到 {describe_value(tid)}'
+                fields['/ticket_id'] = f'{issue}，请选择允许执行 {action!r} 的工单 ID：{permitted!r}'
+        elif tid is not MISSING and tid is not None:
+            fields['/ticket_id'] = f'/ticket_id 收到 {describe_value(tid)}，new 动作应填写 null 或省略此字段'
+    if payload.get('reason') is not None and not isinstance(payload['reason'], str):
+        fields['/reason'] = f'/reason 收到 {describe_value(payload["reason"])}，应为文本或 null'
     return fields
 
 

@@ -2,6 +2,7 @@ import unittest
 from copy import deepcopy
 from types import SimpleNamespace
 
+from demo_superagent1.flow.intake import prepare_tagger, prepared_is_current
 from demo_superagent1.flow.tagger_scope import build_scope, can_reuse
 from demo_superagent1.object_tagging import DirectoryView
 from demo_superagent1.model import ModelResult
@@ -124,6 +125,90 @@ class TaggerScopeTests(unittest.TestCase):
         changed = deepcopy(self.index)
         changed[2]['scope_hint'] = 'updated Hopper scope'
         self.assertFalse(can_reuse(scope, changed))
+
+    def test_all_formal_catalog_endpoint_fields_require_a_read(self):
+        for field in ('object_ref', 'target_ref', 'parent_ref', 'old_parent_ref', 'child_ref'):
+            with self.subTest(field=field):
+                path = {'why': '正式目录引用没有展开', 'catalog_requests': [{field: 'grid'}],
+                        'nodes': [{'object_id': 'semis', 'quote': '半导体'}]}
+                self.assertIsNone(self.scope(attempts=[self.attempt(payload={'paths': [path]})]))
+
+    def test_directory_query_argument_does_not_count_as_full_endpoint_read(self):
+        payload = {'paths': [{'why': '端点需要完整详情', 'nodes': [{'object_id': 'semis', 'quote': '半导体'}],
+                              'catalog_requests': [{'object_ref': 'semis', 'parent_ref': 'grid'}]}]}
+        argument_only = self.call('object_children', {'parent_ids': ['grid']})
+        self.assertEqual([], argument_only['result']['children']['grid'])
+        self.assertIsNone(self.scope(attempts=[self.attempt(calls=[argument_only], payload=payload)]))
+
+    def test_tools_expose_full_directory_detail_for_formal_endpoint(self):
+        view = DirectoryView(self.index)
+        root = next(row for row in view.roots() if row['id'] == 'power')
+        children = view.invoke('object_children', {'parent_ids': ['power']})['children']['power']
+        matches = view.invoke('object_lookup', {'queries': ['电网']})['matches']['电网']
+        self.assertEqual(self.index[3], root)
+        self.assertEqual([self.index[4]], children)
+        self.assertEqual(children, matches)
+        matches[0]['parents'].clear()
+        self.assertEqual(['power'], self.index[4]['parents'])
+
+    def test_path_and_node_catalog_intents_capture_only_formal_ids(self):
+        for location in ('path', 'node', 'nested_proposal'):
+            with self.subTest(location=location):
+                refs = [{'operation': 'create', 'object_ref': 'new:local'},
+                        {'operation': 'add_parent', 'object_ref': 'new:local', 'parent_ref': 'power'}]
+                node = {'object_id': 'semis', 'quote': '半导体'}
+                path = {'why': '原文有独立证据', 'nodes': [node]}
+                (node if location == 'node' else path)['catalog_requests'] = refs
+                payload = {'paths': [path]} if location != 'nested_proposal' else {
+                    'proposals': [{'name': '半导体', 'path': path}]}
+                scope = self.scope(attempts=[self.attempt(gated=payload)])
+                self.assertEqual({'semis', 'power'}, scope.touched_ids)
+                changed = deepcopy(self.index)
+                changed[-1]['one_liner'] = '更新电网的正式定义'
+                self.assertFalse(can_reuse(scope, changed))
+
+    def test_read_catalog_endpoint_rechecks_definition_and_parent_but_not_unrelated_tree(self):
+        disk = self.node('storage', '存储', [], has_children=True)
+        memory = self.node('ram', '内存', ['storage'])
+        index = [*self.index, disk, memory]
+        raw = {'paths': [{'why': '目录实物端点', 'nodes': [{'object_id': 'semis', 'quote': '半导体'}],
+                          'catalog_requests': [{'operation': 'add_parent', 'object_ref': 'semis',
+                                                'parent_ref': 'grid'}]}]}
+        tool = self.call('object_lookup', {'queries': ['电网']})
+        scope = self.scope(index=index, attempts=[self.attempt(calls=[tool], payload=raw)])
+        self.assertEqual({'semis', 'grid'}, scope.touched_ids)
+        for key, value in [('aliases', ['电力网络']), ('one_liner', '新定义'), ('parents', ['storage'])]:
+            with self.subTest(key=key):
+                changed = deepcopy(index)
+                changed[4][key] = value
+                self.assertFalse(can_reuse(scope, changed))
+        changed = deepcopy(index)
+        changed[-1]['one_liner'] = '无关树内的修改'
+        self.assertTrue(can_reuse(scope, changed))
+
+    def test_node_suggested_parents_are_snapshot_dependencies_too(self):
+        path = {'why': '原文支持目录变化', 'nodes': [{'object_id': 'semis', 'quote': '半导体',
+                                             'suggested_parent_ids': ['power']}]}
+        scope = self.scope(attempts=[self.attempt(payload={'paths': [path]})])
+        self.assertEqual({'semis', 'power'}, scope.touched_ids)
+
+    def test_prepared_tagger_rejects_stale_formal_endpoint_after_successful_gate(self):
+        message = {'id': 'm1', 'title': '半导体归入电网目录', 'body': ''}
+        request = {'operation': 'add_parent', 'object_ref': 'semis', 'parent_ref': 'grid',
+                   'quote': message['title'], 'reason': '原文有明确归属变更'}
+        payload = {'paths': [{'why': '主题与目录归属', 'nodes': [{'object_id': 'semis', 'quote': '半导体'}],
+                              'catalog_requests': [request]}]}
+        tool = self.call('object_lookup', {'queries': ['电网']})
+        self.model.tag = lambda *_: self.attempt(calls=[tool], payload=payload)[0]
+        prepared = prepare_tagger(self.model, message, self.index)
+        _, gated, warnings, _ = prepared.attempts[-1]
+        self.assertEqual([], warnings)
+        self.assertEqual('grid', gated['paths'][0]['catalog_requests'][0]['parent_ref'])
+        self.assertEqual({'semis', 'grid'}, prepared.scope.touched_ids)
+
+        changed = deepcopy(self.index)
+        changed[-1]['one_liner'] = '修改了电网的定义'
+        self.assertFalse(prepared_is_current(prepared, changed))
 
     def test_all_attempts_including_reconsider_empty_are_checked(self):
         first = self.attempt()

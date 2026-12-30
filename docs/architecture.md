@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 采集 | A 订阅公告与日历，B 按观察名单搜索，C 从配置的信源独立发现。各模块统一输出消息，可独立替换与调度。 | 设计，现有 A/B/C 为合成夹具 |
 | [消息树](message-tree-mvp.md) | 保存每次获取的原文，独立投递至 SA1。发现阶段提取未来候选，匹配阶段匹配活跃订阅并吸收候选，跨消息完成即提交，安排有明确时间的后续任务。任务结果回到同一入口。 | 单机 SQLite MVP，支持离线时序回放；历史补匹配暂缓 |
-| Superagent-1 | 对消息打标，路由新标签提名，由 `tag_review` Worker 审核，生成交接载荷。 | Python、SQLite、JSONL MVP |
+| Superagent-1 | 对象路径进入双职责审核：ArticleScopeWorker（AW）判文章路径与适用性，CatalogPlacementWorker（CW）判全局对象与目录；Coordinator 做 Final Gate 和原子交接。非对象旧提案仍走 `tag_review`。 | Python、SQLite、JSONL MVP |
 | Superagent-2 | 读取交接、原文和相关断言，判断证据关系，决定追加、开单或丢弃。 | 设计，现有本地回执桩 |
 | 研究与治理 | Worker 查证工单，记录证据、未决问题和断言变更。异步执行标签体检与断言矛盾扫描。 | 设计 |
 
@@ -23,8 +23,8 @@
 ## 消息与标签
 
 - **消息契约。** 保留原始 `title`、`body`、`urls`，记录 `id`、来源 `origin` / `source_name`、事件类型 `etype`、`entities`、事件时间 `t_event`、入库时间 `t_ingest`。发现理由 `why` 和多来源佐证 `corroboration` 按需附带。双时间戳属于采集契约，MVP 尚未强制校验。
-- **标签。** SA1 以有稳定 ID 的对象作为检索索引，使用目录关系组织对象范围。新增或变更经 Worker 决策。标签范围及同义词须有独立证据，逐篇挂标依据消息原文。标签可以长期没有关联断言。[SA1 运行说明](sa1.md)
-- **SA1 标签工单。** 同条消息可提出多个标签候选，每个候选单独建 `tag_review` 工单并保留独立判决。同口径的新工单可接入 `queued` / `running` 工单的共享研究，也可引用最近已结案的同口径工单开启新一轮审核。续审窗口从旧工单最后活动起算，默认 7 天（`LLM_CONCLUDED_TICKET_REUSE_DAYS=0` 关闭）。旧判决和历史挂标保留。详见 [SA1 运行说明](sa1.md)。
+- **标签。** SA1 以有稳定 ID 的对象作为检索索引，使用目录关系组织对象范围。逐篇挂标依据消息原文；文章路径相邻不自动建立目录边。标签可以长期没有关联断言。[SA1 运行说明](sa1.md)
+- **SA1 工单。** 对象路径使用独立 typed `TAGGER_AW` / `TAGGER_CW` / `AW_CHILD_CW` 工作流：AW 只判文章路径及适用性，CW 只判对象定义和目录边；CW 的 `attach` / `group` 只复用研究，不代表对象合并或目录关系。Final Gate 复核快照、证据和范围后一次性提交。实际非对象 legacy proposal 与已有 `tag_review` 仍沿用原 Router/Worker 链；两类工单不混为同一票据。[SA1 运行说明](sa1.md)
 - **保留证据。** 原文、判定、处置原因、研究记录和断言版本留存，临时会话可归档。写入处置、关系与证据时采用同一事务或可靠 outbox。后者是完整链路设计要求。
 
 ## SA2 工单（设计）

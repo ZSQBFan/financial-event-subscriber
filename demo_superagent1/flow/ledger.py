@@ -120,8 +120,13 @@ def validate_handoff_paths(payload: dict[str, Any]) -> None:
         raise ValueError('invalid direct tags')
     if len({tag['tag_name'] for tag in tags}) != len(tags):
         raise ValueError('duplicate direct tags')
-    if names != {tag['tag_name'] for tag in tags}:
-        raise ValueError('tag path nodes differ from direct tags')
+    has_kind = [isinstance(tag.get('kind'), str) and bool(tag['kind'].strip()) for tag in tags]
+    if any(has_kind) and not all(has_kind):
+        raise ValueError('invalid direct tag kinds')
+    direct_objects = ({tag['tag_name'] for tag in tags if tag['kind'] == 'object'}
+                      if all(has_kind) else {tag['tag_name'] for tag in tags})
+    if names != direct_objects:
+        raise ValueError('tag path nodes differ from direct object tags')
 
 
 def handoff_result_fingerprint(payload: dict[str, Any]) -> str:

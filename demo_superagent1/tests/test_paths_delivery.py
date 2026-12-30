@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from demo_superagent1.db import Database, content_hash, stable_id
-from demo_superagent1.flow.handoff import create_handoff, receive_handoff
+from demo_superagent1.flow.handoff import _validate_message_paths, create_handoff, receive_handoff
 from demo_superagent1.flow.ledger import (handoff_payload_hash, handoff_result_fingerprint,
                                         set_stage, validate_handoff_paths)
 from demo_superagent1.flow.scheduler import run_pipeline, sqlite_delivery
@@ -113,6 +113,31 @@ class PathDeliveryTests(unittest.TestCase):
         self.assertEqual(payload['tag_paths'], load_paths(db, 'm'))
         self.assertFalse(receive_handoff(db, payload['event_id'])['idempotent'])
         self.assertTrue(receive_handoff(db, payload['event_id'])['idempotent'])
+
+    def test_mixed_handoff_paths_cover_only_direct_object_tags(self):
+        payload = self.payload()
+        payload['tags'] = [{'tag_name': 'A', 'kind': 'object'},
+                           {'tag_name': 'Theme', 'kind': 'theme'}]
+
+        validate_handoff_paths(payload)
+
+    def test_non_object_direct_tag_cannot_authorize_an_object_path(self):
+        payload = self.payload()
+        payload['tags'] = [{'tag_name': 'A', 'kind': 'theme'}]
+
+        with self.assertRaisesRegex(ValueError, 'path nodes differ from direct object tags'):
+            validate_handoff_paths(payload)
+
+    def test_live_path_validation_joins_kind_for_mixed_legacy_tags(self):
+        db, message, ids = self.source()
+        with db.transaction() as conn:
+            conn.execute('INSERT INTO tags VALUES(?,?,?,?,?,?,?,?,?)',
+                         ('Theme', 'theme', '[]', 'Theme', 'Theme', 'active', 'test', 'now', None))
+            conn.execute('INSERT INTO message_tags VALUES(?,?,?,?,?,?,?)',
+                         ('m', 'Theme', 'test', 'theme evidence', 'Theme', None, None))
+        self.save(db, ids, names=('A',))
+
+        _validate_message_paths(db, message['id'])
 
     def test_paths_require_consistent_bijection_between_ids_and_names(self):
         for same_id in (True, False):

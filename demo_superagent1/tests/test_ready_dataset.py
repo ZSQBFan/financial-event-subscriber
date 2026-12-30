@@ -1,17 +1,26 @@
-"""Replay Chinese Tagger Ready cases through the public intake entry points."""
+"""Replay Chinese Tagger Ready cases across competing catalogue commits."""
 from __future__ import annotations
 
+from contextlib import closing
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 from demo_superagent1.db import Database
-from demo_superagent1.flow.handoff import receive_handoff, refresh_handoff
-from demo_superagent1.flow.worker import apply_worker_decision
-from demo_superagent1.flow.intake import ingest_message, prepare_tagger
+from demo_superagent1.durable_pipeline import run_pipeline
+from demo_superagent1.flow.dual_final_gate import dual_catalog_fingerprint
+from demo_superagent1.flow.dual_scheduler import DualTicketStore
+from demo_superagent1.flow.dual_worker import catalog_request_fingerprint
+from demo_superagent1.flow.handoff import receive_handoff
+from demo_superagent1.flow.intake import intake_steps, prepare_tagger
+from demo_superagent1.flow.ledger import _payload_fingerprint, stage_row
+from demo_superagent1.flow.model_wait import run_inline
 from demo_superagent1.model import ModelAdapter, ModelResult
 from demo_superagent1.objects import apply_placement, ensure_object, load_object_index, query_messages
+from demo_superagent1.paths import load_paths
+from demo_superagent1.tests.paths_acceptance_fixture import approve_article
 from scripts.sa1_replay import seed_catalogue
 
 
@@ -61,9 +70,6 @@ class OfflineDirectoryModel:
         self.tagger_calls = 0
 
     def request(self, prompt, context, *, stage=None, local_tool=None, **kwargs):
-        if stage == 'router':
-            return ModelResult({'action': 'new', 'ticket_id': None, 'reason': '独立离线夹具'},
-                               'live', 'offline-fixture', prompt, 0)
         if stage != 'tagger':
             raise AssertionError(f'Unexpected model stage: {stage}')
         self.tagger_calls += 1
@@ -114,69 +120,107 @@ class ReadyDatasetTests(unittest.TestCase):
                 self.run_scenario(case)
 
     def run_scenario(self, case):
-        db = Database(':memory:')
-        try:
+        with TemporaryDirectory() as directory, closing(Database(Path(directory) / 'source.sqlite')) as db:
             if case.get('catalogue') != 'empty':
                 seed_catalogue(db, (DATA / 'catalogue.json').read_bytes())
             model = ModelAdapter('live', taxonomy=case.get('taxonomy', 'hierarchical'))
             fixture = OfflineDirectoryModel(db, case)
             message = MESSAGES[case['message']]
+            store = DualTicketStore(db)
             with patch.object(model, 'request', side_effect=fixture.request):
                 prepared = prepare_tagger(model, message, load_object_index(db))
                 change_catalogue(db, case['change'])
-                result = ingest_message(db, message, model, prepared=prepared)
-                duplicate = ingest_message(db, message, model)
-            self.assertEqual(duplicate['status'], 'already_processed')
-            self.assertEqual(duplicate['processing_status'], result['status'])
-            self.assert_business_result(db, message, result, case)
+                catalogue = load_object_index(db)
+                tagger_version = _payload_fingerprint(catalogue)
+                catalog_fingerprint = dual_catalog_fingerprint(db)
+                # Feed the actual prepared future result into the same intake stage used by Pipeline.
+                result = run_inline(intake_steps(db, message, model, prepared=prepared, dual_store=store))
+                duplicate = run_inline(intake_steps(db, message, model, dual_store=store))
+                self.assertEqual(duplicate['status'], 'already_processed')
+                self.assertEqual(duplicate['processing_status'], result['status'])
+                self.assert_business_result(db, model, message, result, case, catalog_fingerprint, catalogue)
             self.assertEqual(fixture.tagger_calls, case['expected']['tagger_calls'],
                              f"{case['id']}: expected reuse/retag count")
-        finally:
-            db.close()
+            conflicts = db.all("SELECT output_json FROM query_audit WHERE message_id=? "
+                               "AND operation='tagger_snapshot_conflict'", (message['id'],))
+            expected_retags = case['expected']['tagger_calls'] - 1
+            self.assertEqual([json.loads(row[0]) for row in conflicts],
+                             [{'current': tagger_version, 'action': 'retag'}] * expected_retags)
+            self.assertEqual([], db.all('PRAGMA foreign_key_check'))
 
-    def assert_business_result(self, db, message, result, case):
+    def assert_business_result(self, db, model, message, result, case, catalog_fingerprint, catalogue):
         expected = case['expected']
-        partial = bool(expected['tags'] and expected['tags'][0] != expected['ancestor'])
-        if partial:
-            self.assertEqual(result['status'], 'waiting_review')
-            self.assertEqual(result['tags'], [])
-            self.assertIsNone(result['handoff'])
-            ticket, = db.all('SELECT id,proposed_name FROM tickets')
-            self.assertEqual(ticket['proposed_name'], expected['tags'][0])
-            verdict = apply_worker_decision(db, ticket['id'], {
-                'decision': 'approve', 'kind': 'object', 'tag_name': ticket['proposed_name'],
-                'aliases': [], 'path_review': [], 'research_body': '原文仅支持已存在的子级。',
-            })
-            self.assertEqual(verdict['action'], 'attach')
-        else:
-            self.assertEqual(result['tags'], expected['tags'])
+        mid = message['id']
+        # All typed paths stay provisional until AW and the Final Gate settle.
+        self.assertEqual((result['status'], result['tags'], result['handoff']), ('waiting_review', [], None))
+        for table in ('tickets', 'tag_proposals', 'ticket_evidence', 'message_tags', 'handoffs'):
+            self.assertEqual(db.all(f'SELECT * FROM {table}'), [])
+        self.assertEqual(load_paths(db, mid), [])
+        route = json.loads(stage_row(db, mid, 'route')['result_json'])
+        self.assertEqual(route['legacy_proposal_keys'], [])
+        path_route, = route['typed_paths']
+
+        # Reopen independently so the coordinator and its read tools must use persisted evidence.
+        with closing(Database(db.path)) as reader:
+            store = DualTicketStore(reader)
+            aw = store.get(path_route['ticket_id'])
+            self.assertEqual((aw['ticket_type'], aw['message_id'], aw['path_id'], aw['catalog_fingerprint']),
+                             ('TAGGER_AW', mid, path_route['path_id'], catalog_fingerprint))
+            checkpoint = aw['continuation']['checkpoint'] if expected.get('proposal') else aw['request']
+            evidence, = checkpoint['evidence']
+            node, = evidence['candidate']['path']['nodes']
+            name = expected['tags'][0] if expected['tags'] else expected['proposal']
+            self.assertEqual((node['name'], node['quote']), (name, case['quote']))
+            self.assertEqual(evidence['quote'], case['quote'])
+            ids = {row['name']: row['id'] for row in catalogue}
+            dependencies = store.catalog_dependencies(aw['ticket_id'])
+            if not expected['tags']:
+                self.assertEqual(aw['state'], 'WAITING_CATALOG')
+                self.assertIsNone(node.get('object_id'))
+                self.assertEqual(node['scope_hint'], message['body'].strip())
+                creation, *parents = dependencies
+                self.assertEqual((creation['request']['operation'], creation['request']['name']), ('create', name))
+                self.assertEqual([(row['request']['operation'], row['request']['parent_ref']) for row in parents],
+                                 [('add_parent', ids[parent]) for parent in case.get('suggested_parents', [])])
+                for cw in dependencies:
+                    request = cw['request']
+                    self.assertEqual((cw['ticket_type'], cw['state'], cw['parent_ticket_id'], cw['catalog_fingerprint']),
+                                     ('TAGGER_CW', 'READY', None, catalog_fingerprint))
+                    self.assertEqual((request['message_id'], request['path_id'], request['quote'], request['object_ref']),
+                                     (mid, aw['path_id'], case['quote'], creation['request']['object_ref']))
+                    self.assertEqual(cw['request_fingerprint'], catalog_request_fingerprint(request))
+                self.assertEqual(load_object_index(reader), catalogue)
+                return  # The dataset leaves new proposals pending, not implicitly approved.
+            self.assertEqual(dependencies, [])
+            self.assertEqual(aw['state'], 'READY')
+            self.assertEqual(node['object_id'], ids[name])
+
+            delivered = []
+            response = ModelResult(approve_article(message), 'live', 'offline-fixture', '', 0)
+            with patch.object(model, 'review_aw', return_value=response) as review:
+                stats = run_pipeline(reader, model, lambda p: delivered.append(p) or {'event_id': p['event_id']},
+                                     taggers=1, reviewers=1, poll_interval=.001)
+            self.assertEqual((stats['dual_ticket_failed_rows'], stats['delivered']), (0, 1), stats)
+            review.assert_called_once()
+            self.assertEqual(review.call_args.args[0].ticket_id, aw['ticket_id'])
+            self.assertEqual(store.get(aw['ticket_id'])['state'], 'COMMITTED')
+            self.assertEqual(load_object_index(reader), catalogue)
+            handoff, = delivered
+            self.assertEqual(receive_handoff(reader, handoff['event_id'])['result'], 'accepted')
+
         links = db.all('SELECT tag_name,quote FROM message_tags WHERE message_id=? ORDER BY tag_name',
-                       (message['id'],))
-        self.assertEqual([(row['tag_name'], row['quote']) for row in links],
-                         [(name, case['quote']) for name in expected['tags']])
-        if expected['tags']:
-            handoff = refresh_handoff(db, message['id']) if partial else result['handoff']
-            self.assertEqual(handoff['status'], 'tagged')
-            self.assertEqual([[node['name'] for node in path['nodes']] for path in handoff['tag_paths']],
-                             [expected['tags']])
-            self.assertEqual([(row['tag_name'], row['quote']) for row in handoff['tags']],
-                             [(name, case['quote']) for name in expected['tags']])
-            self.assertEqual(receive_handoff(db, handoff['event_id'])['result'], 'accepted')
-            ids = {row['name']: row['id'] for row in load_object_index(db)}
-            for field in ('ancestor', 'also_ancestor'):
-                if field in expected:
-                    self.assertEqual([row['id'] for row in query_messages(db, ids[expected[field]], True)],
-                                     [message['id']])
-            if 'excluded_ancestor' in expected:
-                self.assertEqual(query_messages(db, ids[expected['excluded_ancestor']], True), [])
-            self.assertEqual(db.one('SELECT count(*) FROM tickets')[0], int(partial))
-        else:
-            self.assertEqual(result['status'], 'waiting_review')
-            self.assertIsNone(result['handoff'])
-            evidence, = db.all('''SELECT t.proposed_name,e.quote FROM tickets t
-                                 JOIN ticket_evidence e ON e.ticket_id=t.id WHERE e.message_id=?''',
-                              (message['id'],))
-            self.assertEqual(tuple(evidence), (expected['proposal'], case['quote']))
+                       (mid,))
+        self.assertEqual([tuple(row) for row in links], [(name, case['quote'])])
+        self.assertEqual(handoff['status'], 'tagged')
+        self.assertEqual([[n['name'] for n in path['nodes']] for path in handoff['tag_paths']], [expected['tags']])
+        self.assertEqual([(row['tag_name'], row['quote']) for row in handoff['tags']], [(name, case['quote'])])
+        self.assertEqual(handoff['tag_paths'][0]['nodes'][0]['object_id'], ids[name])
+        for field in ('ancestor', 'also_ancestor'):
+            if field in expected:
+                self.assertEqual([row['id'] for row in query_messages(db, ids[expected[field]], True)], [mid])
+        if 'excluded_ancestor' in expected:
+            self.assertEqual(query_messages(db, ids[expected['excluded_ancestor']], True), [])
+        self.assertEqual(db.one('SELECT count(*) FROM tickets')[0], 0)
 
 
 if __name__ == '__main__':

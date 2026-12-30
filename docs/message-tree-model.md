@@ -50,7 +50,7 @@ During [batch analysis](message-tree-mvp.md#batch-analysis), discovery, matching
 
 The stage prompts are [discovery.md](../message_tree/prompts/discovery.md) for new-subscription discovery and [matching.md](../message_tree/prompts/matching.md) for existing-subscription matching. Adapter requests and new trace events use the lowercase `stage` values `discovery` and `matching`. Candidate IDs remain `D1`, `D2`, and so on. Historical persisted traces retain their original values.
 
-Discovery receives `message` and `now`. Its model response is a version-1 decision with empty `matches` and extracted `subscriptions`. The Python `discover` method returns that candidate list. Each candidate requires a concrete future information target, an executable time, and a continuous source quote. Discovery has its own independent conversation.
+Discovery receives `message` and `now`. Its model response contains only `schema_version: 1` and `subscriptions`. Historical `matches: []` remains readable; nonempty matches are invalid at discovery. The Python `discover` method returns the candidate list. Each candidate requires a concrete future information target, an executable time, and a continuous source quote. Discovery has its own independent conversation.
 
 ```python
 Processor.discover(message, now, *, trace_sink=None, attempt_slot=None) -> list[dict]

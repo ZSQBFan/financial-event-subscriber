@@ -1,6 +1,8 @@
 """Bind explicit scope decisions to the actual directory changes, independent of article order."""
 from __future__ import annotations
 
+from ..output_repair import MISSING, describe_value
+
 
 def _rows(value):
     return value if isinstance(value, list) else []
@@ -46,11 +48,14 @@ def intent_errors(previous, decision):
     errors, removed = {}, set()
     for i, row in enumerate(withdrawals):
         pair = _key(row)
-        if (not pair or pair in current or pair in removed or not _text(row.get('reason'))
-                or set(row) != {'child_id', 'parent_id', 'reason'}):
+        if (not pair or pair in current or pair in removed
+                or set(row) - {'reason'} != {'child_id', 'parent_id'}):
             errors[f'/withdrawn_edges/{i}'] = '撤销项须唯一，写明 child_id、parent_id、非空 reason，且不得同时提交这条边。'
         else:
             removed.add(pair)
+        if isinstance(row, dict) and not _text(row.get('reason')):
+            errors[f'/withdrawn_edges/{i}/reason'] = (
+                f'/withdrawn_edges/{i}/reason 收到 {describe_value(row.get("reason", MISSING))}。请补充撤销理由。')
     if missing := previous - current - removed:
         errors['/withdrawn_edges'] = (f'修订遗失父级意图 (child_id, parent_id)={sorted(missing)!r}。'
             '请用 placement 恢复（前缀使用 reparent.child_id 和 add_parent_ids），或在 withdrawn_edges 中逐边说明撤销理由。')
@@ -76,10 +81,12 @@ def edge_errors(decision, *, require=False):
             continue
         seen.add(key)
         if (row.get('relation_type') not in ('scope_inclusion', 'composition') or
-                row.get('fully_covered') is not True or row.get('exclusion_conflict') is not False or
-                not _text(row.get('reason'))):
+                row.get('fully_covered') is not True or row.get('exclusion_conflict') is not False):
             errors[path] = (f'{key!r} 只能以完整范围包含或经确认完全覆盖的组成关系建边；须给 reason、'
                             'fully_covered=true、exclusion_conflict=false。因果、并列、共现或范围冲突请撤销该边并说明。')
+        if not _text(row.get('reason')):
+            errors[path + '/reason'] = (
+                f'{path}/reason 收到 {describe_value(row.get("reason", MISSING))}。请补充该边的审核理由。')
     if missing := expected - seen:
         errors['/edge_reviews'] = (f'缺少逐边审核 (child_id, parent_id)={sorted(missing)!r}；末端用 target，'
             '其他对象用正式 ID 或 new: 引用。请逐一核对定义、排除项及只谈子对象时的订阅适用性并给理由。')

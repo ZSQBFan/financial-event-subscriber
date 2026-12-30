@@ -51,11 +51,13 @@ class MessageTreeRepairAcceptanceTests(ConversationAssertions, unittest.TestCase
         for api in PROTOCOLS:
             with self.subTest(api=api):
                 a = '{malformed-raw-A'
-                b = {'schema_version': 'bad-B', 'matches': [], 'subscriptions': []}
+                b = {'schema_version': 'bad-B', 'subscriptions': []}
                 c = {'patches': [{'path': '/schema_version', 'value': 1}]}
                 wire = WireReplies(api, [a, b, c])
-                self.assertEqual({**b, 'schema_version': 1}, self.analyze(wire))
+                self.assertEqual({'schema_version': 1, 'matches': [], 'subscriptions': []}, self.analyze(wire))
                 self.assert_continuous_wire(wire, error_a='JSON', error_b='bad-B')
+                self.assertIn('发现阶段的裁决顶层恰为 schema_version、subscriptions',
+                              json.dumps(wire.bodies[1], ensure_ascii=False))
 
     def test_full_draft_cannot_delete_a_valid_subscription_to_avoid_other_error(self):
         subscription = {'target_description': 'Annual report', 'scheduled_at': '2027-03-15T09:00:00+08:00',

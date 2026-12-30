@@ -198,6 +198,7 @@ def replay(args, rows, normalized, summary):
                                   max_re_reviews=max_re_reviews, multiplier=multiplier, review_order=review_order,
                                   router_window=routing_window, router_concurrency=routers)
             failed |= any(stats[key] for key in ('intake_failed', 'review_failed', 'delivery_failed'))
+            failed |= bool(stats.get('dual_ticket_failed_rows', 0))
             with closing(sqlite3.connect(output / f'batch-{number:03d}.sqlite')) as snapshot:
                 db.conn.backup(snapshot)
             summary['batches'].append(dict(index=number, size=size, pipeline=stats))
@@ -205,6 +206,7 @@ def replay(args, rows, normalized, summary):
         summary['message_statuses'] = dict(Counter(row['status'] for row in db.all('SELECT status FROM messages')))
         summary['formally_tagged'] = db.one('''SELECT count(DISTINCT mt.message_id)
             FROM message_tags mt JOIN object_nodes n ON n.tag_name=mt.tag_name''')[0]
+        # Both legacy review and typed Final Gate persist committed article paths here.
         paths = db.one('''SELECT count(*), coalesce(sum(node_count > 1), 0) FROM (
             SELECT p.path_id, count(n.position) AS node_count
             FROM message_tag_paths p LEFT JOIN message_tag_path_nodes n ON n.path_id=p.path_id

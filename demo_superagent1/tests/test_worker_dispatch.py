@@ -1,9 +1,8 @@
 """Current-directory dispatch policy, exercised without a model service."""
 import unittest
 from unittest.mock import patch
-from demo_superagent1.db import Database
-from demo_superagent1.model import ModelAdapter, ModelResult
-from demo_superagent1.pipeline import ingest_message
+import json
+from demo_superagent1.db import Database, content_hash, now
 from demo_superagent1.objects import ensure_object, apply_placement
 from demo_superagent1.flow.review_trees import DirectoryTrees, ticket_roots
 from demo_superagent1.flow import group_research
@@ -130,11 +129,21 @@ class TicketRootTests(unittest.TestCase):
                 self.ids[name] = ensure_object(conn, name)
             for child, parents in [('A1', ['A']), ('A2', ['A']), ('B1', ['B']), ('Both', ['A', 'B'])]:
                 apply_placement(conn, self.ids[child], {'parent_ids': [self.ids[p] for p in parents]}, 'fixture')
-        model = ModelAdapter('fake')
-        proposal = {'name': 'Novel', 'quote': 'Novel', 'scope_hint': 'Novel'}
-        result = ModelResult({'tags': [], 'proposals': [proposal]}, 'fake', 'fixture', '', 0)
-        with patch.object(model, 'tag', return_value=result):
-            ingest_message(self.db, {'id': 'm', 'title': 'Novel'}, model)
+            stamp = now()
+            message = {'id': 'm', 'title': 'Novel', 'body': ''}
+            conn.execute('''INSERT INTO messages(id,origin,etype,title,body,raw_json,content_hash,created_at)
+                            VALUES(?,?,?,?,?,?,?,?)''',
+                         ('m', 'fixture', 'event', 'Novel', '', json.dumps(message), content_hash(message), stamp))
+            conn.execute('''INSERT INTO tag_proposals(id,proposed_name,kind,why,quote,source,status,raw_json,created_at)
+                            VALUES(?,?,?,?,?,?,?,?,?)''',
+                         ('proposal-m', 'Novel', 'object', 'Novel is explicitly discussed.', 'Novel', 'fixture',
+                          'pending', json.dumps({'name': 'Novel', 'kind': 'object', 'scope_hint': 'Novel',
+                                                 'quote': 'Novel'}), stamp))
+            conn.execute('''INSERT INTO tickets(id,type,status,title,question,proposed_name,kind,created_at,last_activity_at)
+                            VALUES(?,'tag_review','queued',?,?,?,?,?,?)''',
+                         ('ticket-m', 'Review Novel', 'Is Novel a distinct object?', 'Novel', 'object', stamp, stamp))
+            conn.execute('INSERT INTO ticket_evidence VALUES(?,?,?,?,?,?)',
+                         ('ticket-m', 'm', 'proposal-m', 'Novel', 'Novel is explicitly discussed.', stamp))
         self.ticket = dict(self.db.one('SELECT * FROM tickets'))
 
     def attach(self, names, source='superagent-1'):
